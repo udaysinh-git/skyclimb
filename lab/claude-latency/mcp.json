@@ -1,0 +1,1 @@
+{"mcpServers":{"sky":{"type":"stdio","command":"node","args":["E:/Projects/skyclimb/lab/claude-latency/stub-mcp.mjs"],"env":{"STUB_LOG":"E:/Projects/skyclimb/lab/claude-latency/runs/dry.log"}}}}

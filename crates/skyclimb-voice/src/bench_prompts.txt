@@ -1,0 +1,23 @@
+# Prompts for `skyclimb-voice bench`, one per line. Lines starting with # are ignored.
+# Avoid "then", "next" and "after that": the local backend splits clauses on them and drops
+# the word, which would count against it as a recognition error.
+open settings and go to personalization
+turn on dark mode
+don't close this window
+switch to chrome and open a new tab
+scroll down a little
+delete the last paragraph
+set the volume to forty percent
+open the downloads folder and sort by date modified
+go back
+type hello world in notepad
+close the second tab
+cancel that
+do not send the email yet
+open calculator and add twelve and thirty five
+zoom in to one hundred and fifty percent
+minimize all windows except spotify
+open outlook and reply to the last email
+never empty the recycle bin without asking
+move this window to the left half of the screen
+open word and create a new document
