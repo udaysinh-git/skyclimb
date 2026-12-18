@@ -1,0 +1,86 @@
+name: Release
+
+# Builds the Windows binaries and publishes them as a GitHub release.
+# Runs when a tag like v0.0.1 is pushed, or by hand from the Actions tab.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release, for example v0.0.1 (created if missing)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins stable msvc; rustup installs it on first use.
+      - name: Show toolchain
+        run: rustc --version && cargo --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-${{ runner.os }}-
+
+      - name: Build
+        run: cargo build --release --workspace --locked
+
+      - name: Unit tests
+        run: cargo test --release --workspace --locked --lib --bins
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "skyclimb-$env:TAG-windows-x64"
+          $dir = Join-Path $env:RUNNER_TEMP $name
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item target\release\skyclimb*.exe $dir
+          Copy-Item README.md $dir
+          if (Test-Path LICENSE) { Copy-Item LICENSE $dir }
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Compress-Archive -Path $dir -DestinationPath $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Set-Content (Join-Path $env:RUNNER_TEMP "$name.zip.sha256")
+          "ZIP=$zip" | Add-Content $env:GITHUB_ENV
+          "SUM=$zip.sha256" | Add-Content $env:GITHUB_ENV
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = @"
+          Windows x64 build of skyclimb.
+
+          Unzip anywhere and run ``skyclimb.exe up``. The speech model and any
+          reply voices are downloaded on first use, after asking. Claude Code
+          must be installed and logged in.
+
+          Early development build: see the README for what works and the known gaps.
+          "@
+          gh release view $env:TAG 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG $env:ZIP $env:SUM --clobber
+          } else {
+            gh release create $env:TAG $env:ZIP $env:SUM --title "skyclimb $env:TAG" --notes $notes --prerelease --target $env:GITHUB_SHA
+          }
