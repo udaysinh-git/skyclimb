@@ -450,6 +450,7 @@ impl ElevenBackend {
             cut: Cut::Pause,
             speech_end: end,
             stable_ms: None,
+            early: true,
         })
     }
 }
@@ -617,6 +618,7 @@ impl SpeechBackend for ElevenBackend {
                         cut: Cut::Commit,
                         speech_end,
                         stable_ms: None,
+                        early: false,
                     }),
                     None => {}
                 }

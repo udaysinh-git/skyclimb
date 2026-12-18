@@ -1,0 +1,188 @@
+control	Sky: wake!	action:wake
+control	STOP LISTENING.	action:sleep
+control	Mic OFF!	action:micoff
+control	Quit skyclimb!	action:quit
+control	Start typing.	action:dictate
+control	Stop dictating.	action:enddictation
+control	Switch to act mode.	action:act
+control	Guide mode.	action:guide
+control	Repeat that?	action:repeat
+control	Hide the bar!	action:hidebar
+control	Show the bar.	action:showbar
+control	Go to sleep!	action:sleep
+control	Next microphone.	action:nextmic
+control	Voice replies off.	action:repliesoff
+control	Show grid.	action:showgrid
+control	Hide numbers!	action:hidenumbers
+control	Show numbers.	action:shownumbers
+control	Start with Windows on.	action:startupon
+control	Stop scrolling!	action:stopscrolling
+control	Open settings please	action:opensettings
+control	Please close settings	action:closesettings
+control	Please go on	action:resume
+control	use the wireless earbuds microphone	microphone:wireless earbuds
+control	use the array three microphone	microphone:array three
+control	use the meeting room B microphone	microphone:meeting room b
+control	use the lapel microphone	microphone:lapel
+control	use the Plantronics microphone	microphone:plantronics
+control	use the Bluetooth microphone	microphone:bluetooth
+control	use the monitor microphone	microphone:monitor
+control	use the USB C microphone	microphone:usb c
+control	use the Logitech webcam microphone	microphone:logitech webcam
+control	use the condenser microphone	microphone:condenser
+control	use the boom microphone	microphone:boom
+control	use the front panel microphone	microphone:front panel
+control	use the Rode microphone	microphone:rode
+control	use the rear microphone	microphone:rear
+control	use the docking station microphone	microphone:docking station
+control	use the noise cancelling microphone	microphone:noise cancelling
+control	use the webcam microphone	microphone:webcam
+control	use the office microphone	microphone:office
+control	use the cabin microphone	microphone:cabin
+control	use the Yeti microphone	microphone:yeti
+control	test microphone seven	testmicrophone:7
+control	use microphone seven	microphone:7
+control	test microphone eight	testmicrophone:8
+control	use microphone eight	microphone:8
+control	test microphone nine	testmicrophone:9
+control	use microphone nine	microphone:9
+control	test microphone ten	testmicrophone:10
+control	use microphone ten	microphone:10
+control	test microphone eleven	testmicrophone:11
+control	use microphone eleven	microphone:11
+control	test microphone twelve	testmicrophone:12
+control	use microphone twelve	microphone:12
+control	test microphone thirteen	testmicrophone:13
+control	use microphone thirteen	microphone:13
+control	test microphone fourteen	testmicrophone:14
+control	use microphone fourteen	microphone:14
+hint	hover eight seven	verb:hover number:87
+hint	hover six hundred	verb:hover number:600
+hint	hover fifty nine	verb:hover number:59
+hint	hover thirteen	verb:hover number:13
+hint	hover three hundred and one	verb:hover number:301
+hint	hover 2 8	verb:hover number:28
+hint	hover thirty-four	verb:hover number:34
+hint	hover 90	verb:hover number:90
+hint	hover one zero six	verb:hover number:106
+hint	hover eighteen	verb:hover number:18
+hint	hover four hundred forty six	verb:hover number:446
+hint	hover twenty five	verb:hover number:25
+hint	hover 7 4	verb:hover number:74
+hint	hover two hundred and twenty	verb:hover number:220
+hint	check eight seven	verb:check number:87
+hint	check six hundred	verb:check number:600
+hint	check fifty nine	verb:check number:59
+hint	check thirteen	verb:check number:13
+hint	check three hundred and one	verb:check number:301
+hint	check 2 8	verb:check number:28
+hint	check thirty-four	verb:check number:34
+hint	check 90	verb:check number:90
+hint	check one zero six	verb:check number:106
+hint	check eighteen	verb:check number:18
+hint	check four hundred forty six	verb:check number:446
+hint	check twenty five	verb:check number:25
+hint	check sixteen	verb:check number:16
+hint	check 7 4	verb:check number:74
+hint	check two hundred and twenty	verb:check number:220
+hint	focus eight seven	verb:focus number:87
+hint	focus six hundred	verb:focus number:600
+hint	focus fifty nine	verb:focus number:59
+hint	focus thirteen	verb:focus number:13
+hint	focus three hundred and one	verb:focus number:301
+hint	focus 2 8	verb:focus number:28
+hint	focus thirty-four	verb:focus number:34
+hint	focus 90	verb:focus number:90
+hint	focus one zero six	verb:focus number:106
+hint	focus eighteen	verb:focus number:18
+hint	focus four hundred forty six	verb:focus number:446
+hint	focus twenty five	verb:focus number:25
+hint	focus 7 4	verb:focus number:74
+hint	focus two hundred and twenty	verb:focus number:220
+hint	right click eight seven	verb:rightclick number:87
+hint	right click six hundred	verb:rightclick number:600
+hint	right click fifty nine	verb:rightclick number:59
+hint	right click thirteen	verb:rightclick number:13
+hint	right click three hundred and one	verb:rightclick number:301
+hint	right click 2 8	verb:rightclick number:28
+hint	right click thirty-four	verb:rightclick number:34
+hint	right click 90	verb:rightclick number:90
+hint	right click one zero six	verb:rightclick number:106
+hint	right click eighteen	verb:rightclick number:18
+hint	right click four hundred forty six	verb:rightclick number:446
+hint	right click twenty five	verb:rightclick number:25
+hint	right click sixteen	verb:rightclick number:16
+hint	right click 7 4	verb:rightclick number:74
+hint	right click two hundred and twenty	verb:rightclick number:220
+hint	double click eight seven	verb:doubleclick number:87
+hint	double click six hundred	verb:doubleclick number:600
+hint	double click fifty nine	verb:doubleclick number:59
+hint	double click thirteen	verb:doubleclick number:13
+hint	double click three hundred and one	verb:doubleclick number:301
+hint	double click 2 8	verb:doubleclick number:28
+hint	double click thirty-four	verb:doubleclick number:34
+hint	double click 90	verb:doubleclick number:90
+hint	double click one zero six	verb:doubleclick number:106
+hint	double click eighteen	verb:doubleclick number:18
+hint	double click four hundred forty six	verb:doubleclick number:446
+hint	double click twenty five	verb:doubleclick number:25
+hint	double click sixteen	verb:doubleclick number:16
+hint	double click 7 4	verb:doubleclick number:74
+hint	double click two hundred and twenty	verb:doubleclick number:220
+hint	click eight seven	verb:click number:87
+hint	click six hundred	verb:click number:600
+hint	click fifty nine	verb:click number:59
+hint	click thirteen	verb:click number:13
+hint	click three hundred and one	verb:click number:301
+hint	click 2 8	verb:click number:28
+hint	click thirty-four	verb:click number:34
+hint	click 90	verb:click number:90
+hint	click one zero six	verb:click number:106
+hint	click eighteen	verb:click number:18
+hint	click four hundred forty six	verb:click number:446
+hint	click twenty five	verb:click number:25
+hint	click 7 4	verb:click number:74
+hint	click two hundred and twenty	verb:click number:220
+hint	what is eight seven	verb:explain number:87
+hint	what is six hundred	verb:explain number:600
+hint	what is fifty nine	verb:explain number:59
+hint	what is thirteen	verb:explain number:13
+hint	what is three hundred and one	verb:explain number:301
+hint	what is 2 8	verb:explain number:28
+hint	what is thirty-four	verb:explain number:34
+hint	what is 90	verb:explain number:90
+hint	what is one zero six	verb:explain number:106
+hint	what is eighteen	verb:explain number:18
+hint	what is four hundred forty six	verb:explain number:446
+hint	what is twenty five	verb:explain number:25
+hint	what is 7 4	verb:explain number:74
+hint	what is two hundred and twenty	verb:explain number:220
+hint	open eight seven	verb:open number:87
+hint	open six hundred	verb:open number:600
+hint	open fifty nine	verb:open number:59
+hint	open thirteen	verb:open number:13
+hint	open three hundred and one	verb:open number:301
+hint	open 2 8	verb:open number:28
+hint	open thirty-four	verb:open number:34
+hint	open 90	verb:open number:90
+hint	open one zero six	verb:open number:106
+hint	open eighteen	verb:open number:18
+hint	open four hundred forty six	verb:open number:446
+hint	open twenty five	verb:open number:25
+hint	open sixteen	verb:open number:16
+hint	open 7 4	verb:open number:74
+hint	open two hundred and twenty	verb:open number:220
+edit	type draft only	inserttext:draft only
+edit	type cap monday	inserttext:monday
+edit	type seven hundred and nine	inserttext:709
+edit	type no caps LIST	inserttext:list
+edit	type answer colon yes	inserttext:answer: yes
+edit	type eighty four percent	inserttext:84%
+edit	type hello exclamation mark	inserttext:hello!
+edit	type meet at noon	inserttext:meet at noon
+edit	type literal question mark	inserttext:question mark
+edit	type eleven dot five	inserttext:11.5
+edit	type go to sleep	inserttext:go to sleep
+edit	type zero zero seven	inserttext:007
+edit	type name underscore one	inserttext:name_1
+edit	type one slash two	inserttext:1/2

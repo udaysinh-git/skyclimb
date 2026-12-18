@@ -1,0 +1,141 @@
+-	show me the code
+-	open the code
+-	go to the code
+-	show me the notes
+-	show me the photos
+-	show me the word
+-	open the camera
+-	start the clock
+-	close the second one
+-	close the first one
+-	move this to the top
+-	move this to the bottom
+snap	move it to the right
+-	this on the left
+-	that to the right
+tile	split to
+tile	split too
+key	undo that
+key	back
+key	forward
+control	continue
+-	switch to it
+-	go to it
+close	close the window
+state	maximize the window
+state	minimize the window
+close	close the window please
+state	make this one full
+focus	switch to the other
+focus	go to the other
+-	focus on this
+snap	center this
+key	select all
+undo_layout	put this back
+key	copy that
+-	cancel my meeting at three
+-	wait for the build to finish
+-	pause the video
+-	continue with the next step
+-	resume the download
+-	stop sharing my screen
+-	switch to the other account
+-	go to the other page
+-	switch to code view
+-	center this text
+-	select all the rows with zero
+-	focus on this task for an hour
+-	go to that page
+-	next tab on my list is groceries
+-	maximize this paragraph
+-	copy the link and send it to rahul
+-	zoom in on the map
+-	go to it then
+-	switch to the other tab
+-	this on the left side of the page
+-	go to that
+-	show me code
+-	open the mail
+-	show me the calendar
+-	split to windows
+-	split too windows left and right
+-	split to and search for shops
+-	close the third window
+-	stop the music
+-	switch to excel sheet two
+-	zoom in on the chart
+-	copy this paragraph into the email
+-	shut the window before you leave
+-	quit smoking
+-	kill the process
+-	push this to production
+-	dock the boat on the right
+-	page down to the footer
+-	page up twice
+-	restore down payments
+-	un maximize the score
+-	hide this window from the recording
+-	swap them tomorrow
+-	interchange the axes
+-	revert the layout changes in git
+-	undo the split transaction
+-	control c in a shell
+-	select everything except the title
+-	take me to the airport
+-	jump to line three
+-	switch over to mobile data
+-	faster than that
+-	slower playback
+-	max my's profit
+-	mini mice in the garden
+-	school down the road
+-	split the screen between work and play
+-	chrome left the building
+-	keep chrome on the left and notes in a folder
+-	put these two files next to each other
+-	put this on my other screen after lunch
+-	move the window in the drawing
+-	close the deal for me
+-	open the letter once
+-	scroll down to the link quickly
+-	copy all the rows please
+-	wait for me
+-	cancel my appointment na
+-	start the clock yaar
+-	select only
+launch	open the word app
+launch	open word
+launch	open vs code
+focus	show me the notes window
+focus	go to that excel
+state	un maximize
+swap	interchange
+snap	snap this to the bottom
+snap	move this window to the top
+snap	this window on the left
+snap	that window to the right
+state	maximize this window once
+scroll	scroll down quickly
+launch	open excel for me
+control	stop it
+tile	split these two windows left and right
+state	maximize this window
+snap	snap this window to the left half
+move	move this window to the other monitor
+tile	put chrome on the left and notepad on the right
+-	I should stop by the shop
+-	resume is attached
+-	seven clicks
+-	show me the numbers from last quarter
+-	don't switch to act mode
+-	turn on act mode tomorrow
+-	quit skyclimb after saving
+-	click 7 or 8
+-	focus for me
+-	use the headset microphone tomorrow
+control	eyes free mode on	action:eyesfreeon
+control	read back off	action:readbackoff
+control	test microphone two	testmicrophone:2
+control	keep scrolling down	keepscrolling:down
+control	stop scrolling	action:stopscrolling
+hint	open fourteen	verb:open number:14

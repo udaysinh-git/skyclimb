@@ -15,6 +15,10 @@ pub struct EvalOpts {
     pub listen: ListenOpts,
     pub stt: SttOpts,
     pub show_text: bool,
+    /// Empty the working set before each file (measures what trimming costs the next decode).
+    pub trim_ws: bool,
+    /// Score each file as an approval answer (its .txt says what was meant).
+    pub approval: bool,
 }
 
 pub fn load_wav_16k(path: &Path) -> Result<Vec<f32>, String> {
@@ -63,9 +67,20 @@ pub fn run(model_dir: &Path, wavs: &[String], o: &EvalOpts) -> Result<(), String
     // Simulated clock: audio time plus the compute spent so far on this step.
     let base = Instant::now();
     let mut clock_ms = 0.0f64;
+    let mb = |x: usize| x as f64 / 1_048_576.0;
+    let mut decoded_ws = Vec::new();
+    // Approval answers: right, unclear (asked again), wrong.
+    let mut approvals = [0u32; 3];
     for wav in wavs {
         let path = Path::new(wav);
         let audio = load_wav_16k(path)?;
+        if o.trim_ws {
+            // As the pop-up would after a quiet spell: the next decode pays the soft faults.
+            let before = crate::sys::mem_info().map_or(0.0, |m| mb(m.working_set));
+            crate::sys::trim_working_set();
+            let after = crate::sys::mem_info().map_or(0.0, |m| mb(m.working_set));
+            eprintln!("  trim: working set {before:.1} MB -> {after:.1} MB");
+        }
         let reference = std::fs::read_to_string(path.with_extension("txt")).ok();
         let mut feed = vec![0.0f32; 4800];
         feed.extend_from_slice(&audio);
@@ -115,17 +130,49 @@ pub fn run(model_dir: &Path, wavs: &[String], o: &EvalOpts) -> Result<(), String
                     first_words = Some(clock_ms + step + c);
                 }
                 if o.show_text {
-                    eprintln!("    preview {:.0} ms ({:.1} s audio, {c:.0} ms): {p}", clock_ms, job.audio_secs());
+                    eprintln!(
+                        "    preview {:.0} ms ({:.1} s audio, {c:.0} ms): {}",
+                        clock_ms,
+                        job.audio_secs(),
+                        p.text
+                    );
                 }
             }
         }
         if let Some(Heard::Clause { text, .. }) = l.cut(Cut::Flush) {
             texts.push(text);
         }
+        if let Some(m) = crate::sys::mem_info() {
+            decoded_ws.push(mb(m.working_set));
+            eprintln!(
+                "  after decode: working set {:.1} MB, private {:.1} MB",
+                mb(m.working_set),
+                mb(m.private)
+            );
+        }
         let secs = feed.len() as f64 / 16000.0;
         let rtf = live_cost / 1000.0 / secs;
         all_rtf.push(rtf);
         let hyp = texts.join(" | ");
+        if o.approval
+            && let Some(r) = reference.as_deref()
+        {
+            use crate::phrases::{Answer, answer};
+            let (want, got) = (answer(r), answer(&texts.join(" ")));
+            let k = match (want, got) {
+                (w, g) if w == g => 0,
+                (_, Answer::Unclear) => 1,
+                _ => 2,
+            };
+            approvals[k] += 1;
+            if k > 0 {
+                eprintln!(
+                    "  approval {}: said {r:?}, heard {:?} -> {got:?}",
+                    if k == 1 { "unclear" } else { "WRONG" },
+                    texts.join(" ")
+                );
+            }
+        }
         let (e, n) = reference.as_deref().map(|r| wer(r, &hyp.replace('|', " "))).unwrap_or((0, 0));
         tot_err += e;
         tot_words += n;
@@ -148,6 +195,15 @@ pub fn run(model_dir: &Path, wavs: &[String], o: &EvalOpts) -> Result<(), String
             preview_cost / secs,
             if o.show_text { hyp } else { String::new() }
         );
+    }
+    if o.approval {
+        println!(
+            "APPROVALS\tright {}\tunclear {}\twrong {}",
+            approvals[0], approvals[1], approvals[2]
+        );
+    }
+    if !decoded_ws.is_empty() {
+        eprintln!("working set after decodes p50 {:.1} MB", median(&mut decoded_ws));
     }
     println!(
         "TOTAL\tWER {:.1}% ({tot_err}/{tot_words})\tfirst words after speech start p50 {:.0} ms\tclause stable after speech end p50 {:.0} ms\tlive RTF p50 {:.3}",

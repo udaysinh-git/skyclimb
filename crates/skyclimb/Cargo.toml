@@ -12,22 +12,47 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
     "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
     "Win32_System_Ole",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
 
 [dependencies]
 skyclimb-overlay = { path = "../skyclimb-overlay" }
+skyclimb-input = { path = "../skyclimb-input" }
+skyclimb-winops = { path = "../skyclimb-winops" }
+# Number hints and the pointing grid: pure logic (which controls get tags, labels, the spoken
+# number resolver). The overlay draws them; every action goes through the act path.
+skyclimb-hints = { path = "../skyclimb-hints" }
 rmcp = { version = "3.16", default-features = false, features = ["server", "macros", "transport-io"] }
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "io-std", "time", "sync"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Deflate for the PNG encoder of `snapshot image`: pure Rust, no unsafe in its API, already in this
+# workspace's lock file through flate2; with default features off it pulls in only adler2.
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+
+[features]
+# Test-only control switches (`serve --test-control`, the `testpoint` pipe message). Release builds
+# leave them out; `mcp-check` needs them, so build it with `--features test-control`.
+test-control = []

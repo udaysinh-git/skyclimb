@@ -1,0 +1,23 @@
+[package]
+name = "skyclimb-speak"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+# Neural voices. Same version and link mode as skyclimb-voice, so both use one ONNX Runtime.
+sherpa-onnx = { version = "=2.0.4", default-features = false, features = ["static"] }
+# Phonon 31M voices: pure Rust on the CPU (xn kernels), the tokenizer without its C++ suffix-array
+# feature, no Hugging Face hub client (models come from the voice folder only).
+ptts = { version = "=0.9.0", default-features = false, features = ["hf"] }
+xn = "=0.2.16"
+windows = { version = "0.101.0", features = [
+    "Media_SpeechSynthesis", "Storage_Streams", "Media_Core", "Win32_System_Variant", "Win32_Globalization", "Win32_System_Registry",
+    "Win32_Media_Audio", "Win32_Media_Speech", "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage", "Win32_System_WinRT",
+    "Win32_System_ProcessStatus", "Win32_System_Threading",
+] }

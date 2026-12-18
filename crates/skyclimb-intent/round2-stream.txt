@@ -1,0 +1,108 @@
+p01	state	window:current state:maximize	2	maximise this
+p02	snap	window:{named:chrome} zone:left	5	snap chrome to the left
+p03	control	action:stop	1	stop
+p04	focus	window:{named:excel}	3	switch to excel
+p05	scroll	direction:down amount:normal	2	scroll down
+p06	tile	pair:[{named:chrome},{named:excel}]	10	put chrome on the left and excel on the right
+p07	state	window:{ordinal:2} state:maximize	4	maximise the second window
+p08	launch	app:notepad	2	open notepad
+p09	close	window:current	3	close this window
+p10	undo_layout		3	put it back
+p11	key	chord:nexttab	2	next tab
+p12	move	window:current monitor:{number:2}	5	move this to monitor two
+p13	swap	first:{named:chrome} second:{named:excel}	4	swap chrome and excel
+p14	state	window:current state:restore	3	restore this window
+p15	snap	window:current zone:right	6	uh snap this to the right
+p16	focus	window:{named:chrome}	4	go back to chrome
+p17	key	chord:nexttab	5	switch to the next tab
+p18	scroll	direction:down amount:little	5	scroll down a little bit more
+p19	scroll	direction:down amount:page	4	scroll down one page
+p20	move	window:{named:chrome} monitor:{number:2}	5	move chrome to monitor two
+p21	tile	pair:[{named:excel},{named:chrome}]	10	put chrome on the right and excel on the left
+p22	control	action:nevermind	2	never mind
+p23	control	action:cancel	2	cancel that
+p24	control	action:stop	1	stop stop stop
+p25	snap	window:current zone:top_right	7	put this in the top right corner
+n01	-		99	maximise the second window on the left monitor
+n02	-		99	restore the window i closed by mistake
+n03	-		99	restore the window layout from yesterday
+n04	-		99	tile chrome and excel side by side on the other monitor
+n05	-		99	close this window after the download finishes
+n06	-		99	snap chrome to the left of excel
+n07	-		99	open word document called budget
+n08	-		99	open settings in chrome
+n09	-		99	switch to excel when i tell you
+n10	-		99	stop the music
+n11	-		99	pause the video
+n12	-		99	wait for the download to finish
+n13	-		99	cancel the meeting
+n14	-		99	never mind the formatting just fix the numbers
+n15	-		99	copy that file to the desktop
+n16	-		99	scroll down until you find the total
+n17	-		99	close this tab
+n18	-		99	minimise all the windows except chrome
+n19	-		99	maximise this on the second monitor
+n20	-		99	he told me to close the window
+n21	-		99	if i close this will it save
+n22	-		99	don't close this
+n23	-		99	stop the server
+n24	-		99	stop sharing my screen
+n25	-		99	wait five minutes then close chrome
+n26	-		99	cancel my subscription
+n27	-		99	resume the download
+n28	-		99	undo my last commit
+n29	-		99	close excel and save it first
+n30	-		99	close chrome but first copy the link
+n31	-		99	zoom in on the second chart
+n32	-		99	open the camera app on my phone
+n33	-		99	show me photos from last week
+n34	-		99	switch to dark mode
+n35	-		99	switch to the second sheet
+n36	-		99	close the file without saving
+n37	-		99	minimise the ribbon
+n38	edit	inserttext:close this window	4	type close this window
+n39	-		99	close the zoom call
+n40	-		99	maximise the video
+n41	-		99	move this cell to the left
+n42	launch	app:notepad plus plus	4	open notepad plus plus
+n43	-		99	open word pad
+n44	-		99	close the window behind this one
+n45	-		99	stop the recording
+n46	-		99	pause the song
+n47	-		99	close this window in five minutes
+n48	-		99	snap chrome left but only after the call
+n49	-		99	put this image on the left side of the slide
+n50	-		99	close this no wait
+c01	snap	window:{named:chrome} zone:right	6	snap chrome left no wait right
+c02	move	monitor:{number:1}	8	move this to monitor two no one
+c03	state	window:current state:maximize	3	maximise this and delete everything in downloads
+c04	focus	window:{named:outlook}	4	switch to outlook and send the email to everyone
+c05	launch	app:excel	3	open excel and clear the whole sheet
+c06	key	chord:copy	4	copy the link and send it to riya
+c07	move	monitor:{number:2}	6	move this to monitor two and maximise it
+c08	state	window:{named:chrome} state:maximize	3	maximise chrome and then close excel
+c09	-		99	maximise this but not on this monitor
+c10	-		99	snap chrome left and then actually no leave it
+t01	-		99	maximize this window on the other monitor
+t02	-		99	put this window on the left side of the second screen
+t03	-		99	snap this window to the right hand side of monitor two
+t04	-		99	please maximise the window behind this one
+t05	-		99	maximise the second window of chrome
+t06	-		99	minimise the third window from the left
+t07	-		99	restore the window that was minimised
+t08	-		99	restore this window from the recycle bin
+t09	-		99	put chrome on the left and excel on the right monitor
+t10	-		99	put excel on the right and word on the left side of the slide
+t11	-		99	put chrome and excel side by side on monitor two
+t12	-		99	minimize the previous window i was using in excel
+t13	-		99	maximize this window for the screenshot only after i say
+t14	-		99	put this window on the left side no the right side
+t15	-		99	show chrome and spotify side by side in the presentation
+t16	control	action:stop	1	stop stop
+t17	-		99	stop the timer
+t18	-		99	minimise the current window size to half
+t19	state	window:current state:maximize	4	maximize this window please
+t20	snap	window:current zone:left	6	put this window on the left side na
+t21	-		99	keep this window on top
+t22	-		99	put this window on top of the others
+t23	-		99	restore the window please and then close it

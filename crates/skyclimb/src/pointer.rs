@@ -198,6 +198,8 @@ pub struct ActPointer {
 pub struct Pointer {
     settings: Settings,
     state: State,
+    /// Shared with the stop and Esc watchers, which clear and park it.
+    slot: crate::safety::OvSlot,
     /// Newest glide and the rect it heads for.
     last: Option<(Ticket, Rect)>,
     /// Total overlay errors since the server started.
@@ -205,10 +207,11 @@ pub struct Pointer {
 }
 
 impl Pointer {
-    pub fn new(settings: Settings) -> Pointer {
+    pub fn new(settings: Settings, slot: crate::safety::OvSlot) -> Pointer {
         Pointer {
             settings,
             state: State::Idle,
+            slot,
             last: None,
             errors: 0,
         }
@@ -218,11 +221,21 @@ impl Pointer {
         self.settings.mode
     }
 
-    /// The running overlay, starting it on first use. `Off` never starts anything.
+    /// The running overlay for the pointer, starting it on first use. `Off` never starts anything.
     fn overlay(&mut self) -> Option<Overlay> {
         if self.settings.mode == Mode::Off {
             return None;
         }
+        self.ensure()
+    }
+
+    /// The running overlay for annotations (marks, approval prompts), whatever the pointer mode. With the
+    /// pointer off it starts with nothing drawn; the pointer itself never shows.
+    pub fn annotations(&mut self) -> Option<Overlay> {
+        self.ensure()
+    }
+
+    fn ensure(&mut self) -> Option<Overlay> {
         if let State::Idle = self.state {
             let opts = OverlayOptions {
                 speed: self.settings.mode.speed(),
@@ -252,7 +265,12 @@ impl Pointer {
                 Err(RecvTimeoutError::Disconnected) => Some(Err(skyclimb_overlay::Error::Closed)),
             };
             match got {
-                Some(Ok(ov)) => self.state = State::Ready(ov),
+                Some(Ok(ov)) => {
+                    if let Ok(mut g) = self.slot.lock() {
+                        *g = Some(ov.clone());
+                    }
+                    self.state = State::Ready(ov);
+                }
                 Some(Err(_)) => {
                     self.errors += 1;
                     self.state = State::Failed;
@@ -377,7 +395,7 @@ mod tests {
 
     #[test]
     fn off_starts_nothing() {
-        let mut p = Pointer::new(Settings::default());
+        let mut p = Pointer::new(Settings::default(), Default::default());
         p.settings.mode = Mode::Off;
         let (plan, ap) = p.begin(Some([0, 0, 10, 10]), "x");
         assert!(plan.is_none());

@@ -1,0 +1,874 @@
+[
+  {
+    "id": "phonon-31m-en",
+    "title": "Phonon",
+    "summary": "Conversational voices: Juniper, Easton, Maeve, and Shreya and Siddharth with an Indian accent.",
+    "downloads": [
+      {
+        "bytes": 4634,
+        "save_as": "config.json",
+        "sha256": "b5d0f88353638370d94035b7d73d7d6577c0554d78f8d7ecfd40490aae39ae85",
+        "kind": "file",
+        "url": "https://huggingface.co/gradium/phonon-31m-en/resolve/0a1604157a6c659480e779361a61f809451d0d49/config.json"
+      },
+      {
+        "bytes": 277967,
+        "save_as": "tokenizer.json",
+        "sha256": "691a00068fa7b989f2f3e5ae5daa2d1a5bb319f2d5360deafcfb19a8bb6e7936",
+        "kind": "file",
+        "url": "https://huggingface.co/gradium/phonon-31m-en/resolve/0a1604157a6c659480e779361a61f809451d0d49/tokenizer.json"
+      },
+      {
+        "bytes": 64512352,
+        "save_as": "model.q8.gguf",
+        "sha256": "a7d9aad2cd6dc66473f24a08bc6d2939030ef4d751ef82349361fbef3272dbae",
+        "kind": "file",
+        "url": "https://huggingface.co/gradium/phonon-31m-en/resolve/0a1604157a6c659480e779361a61f809451d0d49/model.q8.gguf"
+      },
+      {
+        "bytes": 256136,
+        "save_as": "voices/NIWIOv5vTi5eRMj8.safetensors",
+        "sha256": "444378eb06b7c492b86e8fc7d13e4db1a3c0cf3e68891a960bf6f0a41a13ef35",
+        "kind": "file",
+        "url": "https://huggingface.co/gradium/phonon-voices/resolve/48cc4f312168a83651a71485b58640f09ad4bc36/voices/NIWIOv5vTi5eRMj8.safetensors"
+      },
+      {
+        "bytes": 256136,
+        "save_as": "voices/LMDIYE0Oa377Qh6Z.safetensors",
+        "sha256": "45c582673cb20edb04ddcca2b5a8865ddfb0a82599efadb269021e87d20fbdd4",
+        "kind": "file",
+        "url": "https://huggingface.co/gradium/phonon-voices/resolve/48cc4f312168a83651a71485b58640f09ad4bc36/voices/LMDIYE0Oa377Qh6Z.safetensors"
+      },
+      {
+        "bytes": 256136,
+        "save_as": "voices/6PWnV0Nq4wu7RVBT.safetensors",
+        "sha256": "56494ee67d533ad227ff0dfd0b1c13ff5aa91f1ad6e596e66c2986ba3005e844",
+        "kind": "file",
+        "url": "https://huggingface.co/gradium/phonon-voices/resolve/48cc4f312168a83651a71485b58640f09ad4bc36/voices/6PWnV0Nq4wu7RVBT.safetensors"
+      },
+      {
+        "bytes": 256136,
+        "save_as": "voices/kZLaGesrIKfpKwyV.safetensors",
+        "sha256": "8f7ffc3bc7c4c924cf93b857cec09eebb7a263c92ca03a32aa666d3d739183ab",
+        "kind": "file",
+        "url": "https://huggingface.co/gradium/phonon-voices/resolve/48cc4f312168a83651a71485b58640f09ad4bc36/voices/kZLaGesrIKfpKwyV.safetensors"
+      },
+      {
+        "bytes": 256136,
+        "save_as": "voices/Rvx7upiOiOQ1q1mC.safetensors",
+        "sha256": "220bfa27601395abafcc9fa789688a1e912100cab1a9058b9fd61f8561bd0840",
+        "kind": "file",
+        "url": "https://huggingface.co/gradium/phonon-voices/resolve/48cc4f312168a83651a71485b58640f09ad4bc36/voices/Rvx7upiOiOQ1q1mC.safetensors"
+      }
+    ],
+    "take": {},
+    "manifest": {
+      "name": "phonon-31m-en",
+      "engine": "phonon",
+      "sample_rate": 24000,
+      "licence": "Apache-2.0 (model and voices)",
+      "description": "Phonon 31M",
+      "roles": {
+        "config": "config.json",
+        "tokenizer": "tokenizer.json",
+        "weights": "model.q8.gguf"
+      },
+      "files": [],
+      "voices": [
+        {
+          "id": "NIWIOv5vTi5eRMj8",
+          "sid": 0,
+          "name": "Juniper",
+          "gender": "female",
+          "accent": "en-US",
+          "reference": "voices/NIWIOv5vTi5eRMj8.safetensors"
+        },
+        {
+          "id": "LMDIYE0Oa377Qh6Z",
+          "sid": 1,
+          "name": "Easton",
+          "gender": "male",
+          "accent": "en-US",
+          "reference": "voices/LMDIYE0Oa377Qh6Z.safetensors"
+        },
+        {
+          "id": "6PWnV0Nq4wu7RVBT",
+          "sid": 2,
+          "name": "Maeve",
+          "gender": "female",
+          "accent": "en-GB",
+          "reference": "voices/6PWnV0Nq4wu7RVBT.safetensors"
+        },
+        {
+          "id": "kZLaGesrIKfpKwyV",
+          "sid": 3,
+          "name": "Shreya",
+          "gender": "female",
+          "accent": "hi-IN",
+          "reference": "voices/kZLaGesrIKfpKwyV.safetensors"
+        },
+        {
+          "id": "Rvx7upiOiOQ1q1mC",
+          "sid": 4,
+          "name": "Siddharth",
+          "gender": "male",
+          "accent": "hi-IN",
+          "reference": "voices/Rvx7upiOiOQ1q1mC.safetensors"
+        }
+      ],
+      "default_voice": "NIWIOv5vTi5eRMj8",
+      "tuning": {}
+    }
+  },
+  {
+    "id": "supertonic-2-int8",
+    "title": "Supertonic 2",
+    "summary": "Clear read-aloud voice, ten speakers. Reads every word, names included.",
+    "downloads": [
+      {
+        "bytes": 84692981,
+        "sha256": "8c74359f63edd5045d47747f65331f0f6dbcbc91d7e898dd756d631295fe3259",
+        "kind": "archive",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-tts-int8-2026-03-06.tar.bz2"
+      }
+    ],
+    "take": {
+      "duration_predictor.int8.onnx": "duration_predictor.int8.onnx",
+      "text_encoder.int8.onnx": "text_encoder.int8.onnx",
+      "vector_estimator.int8.onnx": "vector_estimator.int8.onnx",
+      "vocoder.int8.onnx": "vocoder.int8.onnx",
+      "tts.json": "tts.json",
+      "unicode_indexer.bin": "unicode_indexer.bin",
+      "voice.bin": "voice.bin"
+    },
+    "manifest": {
+      "name": "supertonic-2-int8",
+      "engine": "supertonic",
+      "sample_rate": 44100,
+      "licence": "MIT code; OpenRAIL-M weights (use restrictions apply)",
+      "roles": {
+        "duration_predictor": "duration_predictor.int8.onnx",
+        "text_encoder": "text_encoder.int8.onnx",
+        "tts_json": "tts.json",
+        "unicode_indexer": "unicode_indexer.bin",
+        "vector_estimator": "vector_estimator.int8.onnx",
+        "vocoder": "vocoder.int8.onnx",
+        "voice_style": "voice.bin"
+      },
+      "files": [],
+      "voices": [
+        {
+          "id": "m1",
+          "sid": 0,
+          "gender": "male"
+        },
+        {
+          "id": "m2",
+          "sid": 1,
+          "gender": "male"
+        },
+        {
+          "id": "m3",
+          "sid": 2,
+          "gender": "male"
+        },
+        {
+          "id": "m4",
+          "sid": 3,
+          "gender": "male"
+        },
+        {
+          "id": "m5",
+          "sid": 4,
+          "gender": "male"
+        },
+        {
+          "id": "f1",
+          "sid": 5,
+          "gender": "female"
+        },
+        {
+          "id": "f2",
+          "sid": 6,
+          "gender": "female"
+        },
+        {
+          "id": "f3",
+          "sid": 7,
+          "gender": "female"
+        },
+        {
+          "id": "f4",
+          "sid": 8,
+          "gender": "female"
+        },
+        {
+          "id": "f5",
+          "sid": 9,
+          "gender": "female"
+        }
+      ],
+      "default_voice": "f2",
+      "tuning": {
+        "num_steps": 5,
+        "extra": {
+          "lang": "en"
+        }
+      }
+    }
+  },
+  {
+    "id": "kokoro-int8-multi-lang-v1_0",
+    "title": "Kokoro",
+    "summary": "Many American, British and Hindi-accented speakers. Slow to start on this class of CPU.",
+    "downloads": [
+      {
+        "bytes": 132353410,
+        "sha256": "72c347230107ef8a31098ec4d468a605244beef5f1ed00db97efa13518800653",
+        "kind": "archive",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2"
+      }
+    ],
+    "take": {
+      "model.int8.onnx": "model.int8.onnx",
+      "voices.bin": "voices.bin",
+      "tokens.txt": "tokens.txt",
+      "lexicon-us-en.txt": "lexicon-us-en.txt"
+    },
+    "manifest": {
+      "name": "kokoro-int8-multi-lang-v1_0",
+      "engine": "kokoro",
+      "sample_rate": 24000,
+      "licence": "Apache-2.0",
+      "lang": "en-us",
+      "roles": {
+        "lexicon": "lexicon-us-en.txt",
+        "model": "model.int8.onnx",
+        "tokens": "tokens.txt",
+        "voices": "voices.bin"
+      },
+      "files": [],
+      "voices": [
+        {
+          "id": "af_alloy",
+          "sid": 0,
+          "name": "Alloy",
+          "gender": "female",
+          "accent": "en-US"
+        },
+        {
+          "id": "af_aoede",
+          "sid": 1,
+          "name": "Aoede",
+          "gender": "female",
+          "accent": "en-US"
+        },
+        {
+          "id": "af_bella",
+          "sid": 2,
+          "name": "Bella",
+          "gender": "female",
+          "accent": "en-US"
+        },
+        {
+          "id": "af_heart",
+          "sid": 3,
+          "name": "Heart",
+          "gender": "female",
+          "accent": "en-US"
+        },
+        {
+          "id": "af_jessica",
+          "sid": 4,
+          "name": "Jessica",
+          "gender": "female",
+          "accent": "en-US"
+        },
+        {
+          "id": "af_kore",
+          "sid": 5,
+          "name": "Kore",
+          "gender": "female",
+          "accent": "en-US"
+        },
+        {
+          "id": "af_nicole",
+          "sid": 6,
+          "name": "Nicole",
+          "gender": "female",
+          "accent": "en-US"
+        },
+        {
+          "id": "af_nova",
+          "sid": 7,
+          "name": "Nova",
+          "gender": "female",
+          "accent": "en-US"
+        },
+        {
+          "id": "af_river",
+          "sid": 8,
+          "name": "River",
+          "gender": "female",
+          "accent": "en-US"
+        },
+        {
+          "id": "af_sarah",
+          "sid": 9,
+          "name": "Sarah",
+          "gender": "female",
+          "accent": "en-US"
+        },
+        {
+          "id": "af_sky",
+          "sid": 10,
+          "name": "Sky",
+          "gender": "female",
+          "accent": "en-US"
+        },
+        {
+          "id": "am_adam",
+          "sid": 11,
+          "name": "Adam",
+          "gender": "male",
+          "accent": "en-US"
+        },
+        {
+          "id": "am_echo",
+          "sid": 12,
+          "name": "Echo",
+          "gender": "male",
+          "accent": "en-US"
+        },
+        {
+          "id": "am_eric",
+          "sid": 13,
+          "name": "Eric",
+          "gender": "male",
+          "accent": "en-US"
+        },
+        {
+          "id": "am_fenrir",
+          "sid": 14,
+          "name": "Fenrir",
+          "gender": "male",
+          "accent": "en-US"
+        },
+        {
+          "id": "am_liam",
+          "sid": 15,
+          "name": "Liam",
+          "gender": "male",
+          "accent": "en-US"
+        },
+        {
+          "id": "am_michael",
+          "sid": 16,
+          "name": "Michael",
+          "gender": "male",
+          "accent": "en-US"
+        },
+        {
+          "id": "am_onyx",
+          "sid": 17,
+          "name": "Onyx",
+          "gender": "male",
+          "accent": "en-US"
+        },
+        {
+          "id": "am_puck",
+          "sid": 18,
+          "name": "Puck",
+          "gender": "male",
+          "accent": "en-US"
+        },
+        {
+          "id": "am_santa",
+          "sid": 19,
+          "name": "Santa",
+          "gender": "male",
+          "accent": "en-US"
+        },
+        {
+          "id": "bf_alice",
+          "sid": 20,
+          "name": "Alice",
+          "gender": "female",
+          "accent": "en-GB"
+        },
+        {
+          "id": "bf_emma",
+          "sid": 21,
+          "name": "Emma",
+          "gender": "female",
+          "accent": "en-GB"
+        },
+        {
+          "id": "bf_isabella",
+          "sid": 22,
+          "name": "Isabella",
+          "gender": "female",
+          "accent": "en-GB"
+        },
+        {
+          "id": "bf_lily",
+          "sid": 23,
+          "name": "Lily",
+          "gender": "female",
+          "accent": "en-GB"
+        },
+        {
+          "id": "bm_daniel",
+          "sid": 24,
+          "name": "Daniel",
+          "gender": "male",
+          "accent": "en-GB"
+        },
+        {
+          "id": "bm_fable",
+          "sid": 25,
+          "name": "Fable",
+          "gender": "male",
+          "accent": "en-GB"
+        },
+        {
+          "id": "bm_george",
+          "sid": 26,
+          "name": "George",
+          "gender": "male",
+          "accent": "en-GB"
+        },
+        {
+          "id": "bm_lewis",
+          "sid": 27,
+          "name": "Lewis",
+          "gender": "male",
+          "accent": "en-GB"
+        },
+        {
+          "id": "hf_alpha",
+          "sid": 31,
+          "name": "Alpha",
+          "gender": "female",
+          "accent": "hi-IN"
+        },
+        {
+          "id": "hf_beta",
+          "sid": 32,
+          "name": "Beta",
+          "gender": "female",
+          "accent": "hi-IN"
+        },
+        {
+          "id": "hm_omega",
+          "sid": 33,
+          "name": "Omega",
+          "gender": "male",
+          "accent": "hi-IN"
+        },
+        {
+          "id": "hm_psi",
+          "sid": 34,
+          "name": "Psi",
+          "gender": "male",
+          "accent": "hi-IN"
+        }
+      ],
+      "default_voice": "af_heart",
+      "tuning": {}
+    }
+  },
+  {
+    "id": "piper-en_GB-cori-medium",
+    "title": "Piper Cori (British)",
+    "summary": "Piper voice, British English, one speaker.",
+    "downloads": [
+      {
+        "bytes": 67257412,
+        "sha256": "49c9a5361bbdd95d7ca9687c4de11e5908481f65e7c7c368960df79949fdac2b",
+        "kind": "archive",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_GB-cori-medium.tar.bz2"
+      },
+      {
+        "bytes": 6305773,
+        "save_as": "lexicon-en-us.txt",
+        "sha256": "8b67ae549a465eee78f92ecb74644ad90c3c58ce65f19c68baf85878a10ef73a",
+        "kind": "file",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/lexicon-en-us.txt"
+      }
+    ],
+    "take": {
+      "en_GB-cori-medium.onnx": "en_GB-cori-medium.onnx",
+      "tokens.txt": "tokens.txt"
+    },
+    "manifest": {
+      "name": "piper-en_GB-cori-medium",
+      "engine": "vits",
+      "sample_rate": 22050,
+      "licence": "Piper voice (MIT); Cori dataset (public domain LibriVox recordings)",
+      "roles": {
+        "lexicon": "lexicon-en-us.txt",
+        "model": "en_GB-cori-medium.onnx",
+        "tokens": "tokens.txt"
+      },
+      "files": [],
+      "voices": [
+        {
+          "id": "cori",
+          "sid": 0,
+          "gender": "female",
+          "accent": "en-GB"
+        }
+      ],
+      "tuning": {}
+    }
+  },
+  {
+    "id": "piper-en_US-lessac-medium-int8",
+    "title": "Piper Lessac (US)",
+    "summary": "Piper voice, American English, one speaker.",
+    "downloads": [
+      {
+        "bytes": 20969179,
+        "sha256": "f1c6d0295cf16087b05f80fdca5b44daca5cd78e2c425d419a42ba34929805f9",
+        "kind": "archive",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-lessac-medium-int8.tar.bz2"
+      },
+      {
+        "bytes": 6305773,
+        "save_as": "lexicon-en-us.txt",
+        "sha256": "8b67ae549a465eee78f92ecb74644ad90c3c58ce65f19c68baf85878a10ef73a",
+        "kind": "file",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/lexicon-en-us.txt"
+      }
+    ],
+    "take": {
+      "en_US-lessac-medium.onnx": "en_US-lessac-medium.onnx",
+      "tokens.txt": "tokens.txt"
+    },
+    "manifest": {
+      "name": "piper-en_US-lessac-medium-int8",
+      "engine": "vits",
+      "sample_rate": 22050,
+      "licence": "Piper voice (MIT); Lessac Blizzard 2013 dataset licence applies, research use, check before shipping",
+      "roles": {
+        "lexicon": "lexicon-en-us.txt",
+        "model": "en_US-lessac-medium.onnx",
+        "tokens": "tokens.txt"
+      },
+      "files": [],
+      "voices": [
+        {
+          "id": "lessac",
+          "sid": 0,
+          "gender": "female",
+          "accent": "en-US"
+        }
+      ],
+      "tuning": {}
+    }
+  },
+  {
+    "id": "matcha-icefall-en_US-ljspeech",
+    "title": "Matcha LJSpeech",
+    "summary": "Matcha voice with the Vocos vocoder, American English, one speaker.",
+    "downloads": [
+      {
+        "bytes": 76739781,
+        "sha256": "717def62b56028ff489cbc84c769b177c861467ee79684982901a784d539260c",
+        "kind": "archive",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/matcha-icefall-en_US-ljspeech.tar.bz2"
+      },
+      {
+        "bytes": 53884024,
+        "save_as": "vocos-22khz-univ.onnx",
+        "sha256": "0574a135aa1db2de6e181050db2ec528496cacd4a4701fc5d7faf9f9804c0081",
+        "kind": "file",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-22khz-univ.onnx"
+      },
+      {
+        "bytes": 6305773,
+        "save_as": "lexicon-en-us.txt",
+        "sha256": "8b67ae549a465eee78f92ecb74644ad90c3c58ce65f19c68baf85878a10ef73a",
+        "kind": "file",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/lexicon-en-us.txt"
+      }
+    ],
+    "take": {
+      "model-steps-3.onnx": "model-steps-3.onnx",
+      "tokens.txt": "tokens.txt"
+    },
+    "manifest": {
+      "name": "matcha-icefall-en_US-ljspeech",
+      "engine": "matcha",
+      "sample_rate": 22050,
+      "licence": "Apache-2.0 (icefall); LJSpeech dataset public domain; Vocos MIT",
+      "roles": {
+        "acoustic_model": "model-steps-3.onnx",
+        "lexicon": "lexicon-en-us.txt",
+        "tokens": "tokens.txt",
+        "vocoder": "vocos-22khz-univ.onnx"
+      },
+      "files": [],
+      "voices": [
+        {
+          "id": "ljspeech",
+          "sid": 0,
+          "gender": "female",
+          "accent": "en-US"
+        }
+      ],
+      "tuning": {}
+    }
+  },
+  {
+    "id": "kitten-nano-en-v0_8-int8",
+    "title": "Kitten nano",
+    "summary": "Small model with eight American English speakers.",
+    "downloads": [
+      {
+        "bytes": 31220690,
+        "sha256": "6fa5be852612ce761094ba74ee6123b4fc4acfefa79bf64dc63acae4a83af2fd",
+        "kind": "archive",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kitten-nano-en-v0_8-int8.tar.bz2"
+      },
+      {
+        "bytes": 6305773,
+        "save_as": "lexicon-en-us.txt",
+        "sha256": "8b67ae549a465eee78f92ecb74644ad90c3c58ce65f19c68baf85878a10ef73a",
+        "kind": "file",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/lexicon-en-us.txt"
+      }
+    ],
+    "take": {
+      "model.int8.onnx": "model.int8.onnx",
+      "voices.bin": "voices.bin",
+      "tokens.txt": "tokens.txt"
+    },
+    "manifest": {
+      "name": "kitten-nano-en-v0_8-int8",
+      "engine": "kitten",
+      "sample_rate": 24000,
+      "licence": "Apache-2.0",
+      "roles": {
+        "lexicon": "lexicon-en-us.txt",
+        "model": "model.int8.onnx",
+        "tokens": "tokens.txt",
+        "voices": "voices.bin"
+      },
+      "files": [],
+      "voices": [
+        {
+          "id": "jasper",
+          "sid": 0,
+          "name": "Jasper",
+          "gender": "male",
+          "accent": "en-US"
+        },
+        {
+          "id": "bella",
+          "sid": 1,
+          "name": "Bella",
+          "gender": "female",
+          "accent": "en-US"
+        },
+        {
+          "id": "bruno",
+          "sid": 2,
+          "name": "Bruno",
+          "gender": "male",
+          "accent": "en-US"
+        },
+        {
+          "id": "luna",
+          "sid": 3,
+          "name": "Luna",
+          "gender": "female",
+          "accent": "en-US"
+        },
+        {
+          "id": "hugo",
+          "sid": 4,
+          "name": "Hugo",
+          "gender": "male",
+          "accent": "en-US"
+        },
+        {
+          "id": "rosie",
+          "sid": 5,
+          "name": "Rosie",
+          "gender": "female",
+          "accent": "en-US"
+        },
+        {
+          "id": "leo",
+          "sid": 6,
+          "name": "Leo",
+          "gender": "male",
+          "accent": "en-US"
+        },
+        {
+          "id": "kiki",
+          "sid": 7,
+          "name": "Kiki",
+          "gender": "female",
+          "accent": "en-US"
+        }
+      ],
+      "default_voice": "bella",
+      "tuning": {}
+    }
+  },
+  {
+    "id": "pocket-tts-int8",
+    "title": "Pocket TTS",
+    "summary": "Conversational-style model with two reference voices.",
+    "downloads": [
+      {
+        "bytes": 98337865,
+        "sha256": "f4da7c7bd465f7b91e89191487fe90504396a51d6f0bcf94d0787633e2657293",
+        "kind": "archive",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-pocket-tts-int8-2026-01-26.tar.bz2"
+      }
+    ],
+    "take": {
+      "decoder.int8.onnx": "decoder.int8.onnx",
+      "encoder.onnx": "encoder.onnx",
+      "lm_flow.int8.onnx": "lm_flow.int8.onnx",
+      "lm_main.int8.onnx": "lm_main.int8.onnx",
+      "text_conditioner.onnx": "text_conditioner.onnx",
+      "token_scores.json": "token_scores.json",
+      "vocab.json": "vocab.json",
+      "bria.wav": "test_wavs/bria.wav",
+      "loona.wav": "test_wavs/loona.wav"
+    },
+    "manifest": {
+      "name": "pocket-tts-int8",
+      "engine": "pocket",
+      "sample_rate": 24000,
+      "licence": "MIT code; CC-BY-4.0 weights; per-voice reference licences",
+      "roles": {
+        "decoder": "decoder.int8.onnx",
+        "encoder": "encoder.onnx",
+        "lm_flow": "lm_flow.int8.onnx",
+        "lm_main": "lm_main.int8.onnx",
+        "text_conditioner": "text_conditioner.onnx",
+        "token_scores_json": "token_scores.json",
+        "vocab_json": "vocab.json"
+      },
+      "files": [],
+      "voices": [
+        {
+          "id": "bria",
+          "sid": 0,
+          "reference": "bria.wav"
+        },
+        {
+          "id": "loona",
+          "sid": 0,
+          "reference": "loona.wav"
+        }
+      ],
+      "tuning": {
+        "num_steps": 5
+      }
+    }
+  },
+  {
+    "id": "supertonic-3-int8",
+    "title": "Supertonic 3",
+    "summary": "Newer Supertonic, ten speakers. Slower to start than Supertonic 2.",
+    "downloads": [
+      {
+        "bytes": 128774318,
+        "sha256": "82fa96f91c4ef8abaae3a14a3f4153facf88bed821d1f7331cec2700f432c427",
+        "kind": "archive",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2"
+      }
+    ],
+    "take": {
+      "duration_predictor.int8.onnx": "duration_predictor.int8.onnx",
+      "text_encoder.int8.onnx": "text_encoder.int8.onnx",
+      "vector_estimator.int8.onnx": "vector_estimator.int8.onnx",
+      "vocoder.int8.onnx": "vocoder.int8.onnx",
+      "tts.json": "tts.json",
+      "unicode_indexer.bin": "unicode_indexer.bin",
+      "voice.bin": "voice.bin"
+    },
+    "manifest": {
+      "name": "supertonic-3-int8",
+      "engine": "supertonic",
+      "sample_rate": 44100,
+      "licence": "MIT code; OpenRAIL-M weights (use restrictions apply)",
+      "roles": {
+        "duration_predictor": "duration_predictor.int8.onnx",
+        "text_encoder": "text_encoder.int8.onnx",
+        "tts_json": "tts.json",
+        "unicode_indexer": "unicode_indexer.bin",
+        "vector_estimator": "vector_estimator.int8.onnx",
+        "vocoder": "vocoder.int8.onnx",
+        "voice_style": "voice.bin"
+      },
+      "files": [],
+      "voices": [
+        {
+          "id": "m1",
+          "sid": 0,
+          "gender": "male"
+        },
+        {
+          "id": "m2",
+          "sid": 1,
+          "gender": "male"
+        },
+        {
+          "id": "m3",
+          "sid": 2,
+          "gender": "male"
+        },
+        {
+          "id": "m4",
+          "sid": 3,
+          "gender": "male"
+        },
+        {
+          "id": "m5",
+          "sid": 4,
+          "gender": "male"
+        },
+        {
+          "id": "f1",
+          "sid": 5,
+          "gender": "female"
+        },
+        {
+          "id": "f2",
+          "sid": 6,
+          "gender": "female"
+        },
+        {
+          "id": "f3",
+          "sid": 7,
+          "gender": "female"
+        },
+        {
+          "id": "f4",
+          "sid": 8,
+          "gender": "female"
+        },
+        {
+          "id": "f5",
+          "sid": 9,
+          "gender": "female"
+        }
+      ],
+      "default_voice": "f2",
+      "tuning": {
+        "num_steps": 5,
+        "extra": {
+          "lang": "en"
+        }
+      }
+    }
+  }
+]

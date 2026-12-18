@@ -30,6 +30,8 @@ pub struct Line {
     pub rect: [i32; 4],
     /// Short text for the on-screen pointer: the name cut at LABEL_CHARS, or the role when unnamed.
     pub label: String,
+    /// Index of the node this line shows, in the read it came from.
+    pub node: usize,
 }
 
 /// Longest pointer label, in characters (the overlay's own limit).
@@ -112,7 +114,7 @@ pub fn quote(s: &str) -> String {
     quote_max(s, MAX_TEXT)
 }
 
-fn quote_max(s: &str, max: usize) -> String {
+pub fn quote_max(s: &str, max: usize) -> String {
     let mut out = String::with_capacity(s.len().min(max) + 2);
     out.push('"');
     for (count, c) in s.chars().enumerate() {
@@ -157,9 +159,7 @@ fn body(n: &Node, max: usize) -> String {
         s.push_str(&quote_max(&n.name, max));
     }
     if n.password {
-        if n.has_value {
-            s.push_str(" [password]");
-        }
+        s.push_str(" [password]");
     } else if let Some(v) = n.value.as_deref().filter(|v| !v.is_empty()) {
         s.push_str(" = ");
         s.push_str(&quote_max(v, max));
@@ -189,7 +189,7 @@ pub fn lines(nodes: &[Node]) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::with_capacity(nodes.len());
     // (source depth, rendered line index if shown) for the current ancestor chain.
     let mut chain: Vec<(u16, Option<usize>)> = Vec::with_capacity(64);
-    for n in nodes {
+    for (ni, n) in nodes.iter().enumerate() {
         while chain.last().is_some_and(|&(d, _)| d >= n.depth) {
             chain.pop();
         }
@@ -208,9 +208,24 @@ pub fn lines(nodes: &[Node]) -> Vec<Line> {
             shown: body(n, MAX_TEXT),
             rect: n.rect,
             label: label(n),
+            node: ni,
         });
     }
     out
+}
+
+/// The line for one element on its own (a targeted re-read), even when an outline would hide it.
+pub fn line_of(n: &Node) -> Line {
+    Line {
+        key: (n.runtime_id.clone(), n.control_type),
+        depth: 0,
+        parent: None,
+        body: body(n, usize::MAX),
+        shown: body(n, MAX_TEXT),
+        rect: n.rect,
+        label: label(n),
+        node: 0,
+    }
 }
 
 /// Outline text with the given ref for each line.

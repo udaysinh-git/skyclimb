@@ -7,6 +7,18 @@ description = "Voice pop-up for skyclimb: streams speech into a warm headless Cl
 publish = false
 
 [dependencies]
+# Instant local commands (window layout, focus, launch, undo) and the window operations they use.
+skyclimb-intent = { path = "../skyclimb-intent" }
+skyclimb-winops = { path = "../skyclimb-winops" }
+# Rambling speech: cleans each partial before the grammar and condenses requests for the model.
+skyclimb-ramble = { path = "../skyclimb-ramble" }
+# The settings window, its settings file and the flags it maps to.
+skyclimb-ui = { path = "../skyclimb-ui" }
+skyclimb-voiceid = { path = "../skyclimb-voiceid" }
+# The wake phrase spotter for the Asleep state (off unless the user turns it on).
+skyclimb-wake = { path = "../skyclimb-wake" }
+# Spoken replies.
+skyclimb-speak = { path = "../skyclimb-speak" }
 # Streaming recogniser. Static link pulls a prebuilt sherpa-onnx + ONNX Runtime (CPU) archive at build time.
 sherpa-onnx = { version = "=2.0.4", default-features = false, features = ["static"] }
 # WASAPI shared-mode capture.
@@ -14,6 +26,9 @@ cpal = "0.18"
 serde_json = "1"
 sha2 = "0.11"
 ureq = "2.12"
+# Voice gallery: the official release archives are .tar.bz2.
+bzip2 = "0.6"
+tar = "0.4"
 # ElevenLabs realtime STT (opt-in backend).
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 
@@ -23,14 +38,28 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[dev-dependencies]
+skyclimb-hints = { path = "../skyclimb-hints" }

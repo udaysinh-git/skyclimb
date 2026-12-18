@@ -1,0 +1,15 @@
+[package]
+name = "skyclimb-intent"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+skyclimb-winops = { path = "../skyclimb-winops" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-segmentation = "1.13"
+
+[lints.rust]
+unsafe_code = "forbid"

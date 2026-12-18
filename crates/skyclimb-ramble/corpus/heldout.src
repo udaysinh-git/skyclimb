@@ -1,0 +1,124 @@
+# Held-out rambling utterances. Written by hand from templates, fillers, markers and verbs
+# that the tuned set does not use, plus real recogniser transcripts (E:\tmp\skyclimb-stt, heera
+# and ravi takes) as heard and wrapped in rambling. Not tuned on.
+# utterance | clean | canonical ("-" handoff, "=" whatever the grammar makes of clean) | kind | target
+haan so, like, put this window on the left side na | put this window on the left side | snap this window to the left | command | focused
+ok listen, can you just move chrome over to the right | can you just move chrome over to the right | snap chrome to the right | command | chrome
+basically what i want is, put excel on the left half | what i want is put excel on the left half | snap excel to the left | command | excel
+um yeah so could you maybe close this window | could you maybe close this window | close this window | command | focused
+would you mind closing spotify | would you mind closing spotify | close spotify | command | spotify
+arey yaar, minimize this thing | minimize this thing | minimize this window | command | focused
+right so, make the outlook window bigger please | make the outlook window bigger please | maximize outlook | command | outlook
+hey could you pull up chrome for me | could you pull up chrome for me | switch to chrome | command | chrome
+so um, i need you to open calculator real quick | i need you to open calculator real quick | open calculator | command | calculator
+can you, uh, can you scroll down a little bit more | can you scroll down a little bit more | scroll down a little | command | -
+dock this to the right hand side of the screen | dock this to the right hand side of the screen | snap this window to the right | command | focused
+yank this window over to the left | yank this window over to the left | snap this window to the left | command | focused
+nudge spotify to the top left corner | nudge spotify to the top left corner | snap spotify to the top left | command | spotify
+send this to my other screen | send this to my other screen | move this window to the other monitor | command | focused
+quit out of notepad | quit out of notepad | close notepad | command | notepad
+dismiss this window | dismiss this window | close this window | command | focused
+go to the previous window | go to the previous window | = | command | -
+i want spotify on the right | i want spotify on the right | snap spotify to the right | command | spotify
+full screen this please | full screen this please | maximize this window | command | focused
+bring notepad to the front | bring notepad to the front | = | command | notepad
+put both of these side by side | put both of these side by side | put these 2 windows side by side | command | -
+flip the two windows | flip the two windows | swap them | command | -
+scroll back up to the top | scroll back up to the top | scroll to the top | command | -
+page down | page down | = | command | -
+move this down to the bottom half | move this down to the bottom half | snap this window to the bottom | command | focused
+hide spotify for now | hide spotify for now | minimize spotify | command | spotify
+launch outlook please | launch outlook please | open outlook | command | outlook
+switch over to the excel window | switch over to the excel window | switch to excel | command | excel
+take this one and throw it on the right | take this one and throw it on the right | snap this window to the right | command | focused
+grab chrome and put it on the left side | grab chrome and put it on the left side | snap chrome to the left | command | chrome
+put this on the left, oh wait, the right | put this on the right | snap this window to the right | command | focused
+open firefox, oops, i meant chrome | open chrome | open chrome | command | chrome
+snap excel to the top, my bad, the bottom half | snap excel to the bottom half | snap excel to the bottom | command | excel
+switch to the second window, no i mean the third | switch to the third | switch to the third window | command | -
+close chrome, actually no, close edge | close edge | = | command | edge
+maximize, sorry i mean minimize this window | minimize this window | = | command | focused
+move it to the right, not the left | move it to the right | snap this window to the right | command | focused
+put spotify on the left, correction, on the right | put spotify on the right | snap spotify to the right | command | spotify
+scroll up, wait wait, scroll down a lot | scroll down a lot | = | command | -
+open notepad nahi nahi calculator | open calculator | = | command | calculator
+put the chrome window, sorry, the excel window on the right | put the excel window on the right | snap excel to the right | command | excel
+minimize everything, i mean, minimize this | minimize this | = | command | focused
+switch to teams, no make it slack | switch to slack | = | command | slack
+snap this to the left third, no, the right third | snap this to the right third | = | command | focused
+move this to monitor two, i meant monitor one | move this to monitor one | = | command | focused
+close the the the window | close the window | = | command | focused
+can you snap, can you snap this to the right | can you snap this to the right | = | command | focused
+open open spotify | open spotify | = | command | spotify
+put this, put this on the left side | put this on the left side | = | command | focused
+maximize the, uh, maximize chrome | maximize chrome | = | command | chrome
+uh, can you move this paragraph to the top | can you move this paragraph to the top | - | task | selection
+close this window after the meeting ends | close this window after the meeting ends | - | task | focused
+so basically put this on top of the other windows | put this on top of the other windows | - | task | focused
+don't, um, don't close chrome | don't close chrome | - | task | chrome
+open the report i was editing yesterday | open the report i was editing yesterday | - | task | -
+minimize all windows except spotify | minimize all windows except spotify | - | task | spotify
+move the meeting to tomorrow | move the meeting to tomorrow | - | task | -
+put the left one on top | put the left one on top | - | task | -
+close it once the upload is done | close it once the upload is done | - | task | focused
+switch the language to hindi | switch the language to hindi | - | task | -
+snap a picture with the camera | snap a picture with the camera | - | task | camera
+can you like, explain what this does | can you explain what this does | - | question | focused
+how do i, um, split my screen in windows | how do i split my screen in windows | - | guide | -
+where can i find the sound settings | where can i find the sound settings | - | guide | -
+what's this, uh, this icon here | what's this icon here | - | question | pointer
+type, uh, see you at five in notepad | type see you at five in notepad | - | dictation | notepad
+write down that the meeting moved to friday | write down that the meeting moved to friday | - | dictation | -
+reply saying thanks, i'll check it tomorrow | reply saying thanks i'll check it tomorrow | - | dictation | -
+summarize, um, what's on this page | summarize what's on this page | - | task | focused
+can you read out the selected text | can you read out the selected text | - | task | selection
+translate this paragraph to english | translate this paragraph to english | - | task | selection
+find, sorry, search for flights to delhi | search for flights to delhi | - | task | -
+set brightness to seventy, no, sixty percent | set brightness to sixty percent | - | task | -
+increase the font size to eighteen, i mean twenty | increase the font size to twenty | - | task | -
+open the second, sorry, the third email | open the third email | - | task | -
+message rahul, no wait, message priya that i'm running late | message priya that i'm running late | - | task | -
+play the next song on spotify yaar | play the next song on spotify | - | task | spotify
+take a screenshot of the whole screen | take a screenshot of the whole screen | - | task | -
+pin this app to the taskbar | pin this app to the taskbar | - | task | focused
+rename this file to invoice march | rename this file to invoice march | - | task | focused
+turn off bluetooth | turn off bluetooth | - | task | -
+do not save the changes | do not save the changes | - | task | -
+close all chrome tabs except the first one | close all chrome tabs except the first one | - | task | chrome
+select the third row in excel | select the third row in excel | - | task | excel
+open whatsapp and message ruffle | open whatsapp and message ruffle | = | task | whatsapp
+zoom in one hundred and fifty percent | zoom in one hundred and fifty percent | - | task | -
+undo the last change | undo the last change | = | task | -
+set the timer for five minutes | set the timer for five minutes | - | task | -
+type hello world in not | type hello world in not | - | dictation | -
+open settings and go to personalization | open settings and go to personalization | = | - | settings
+move this window to the left half of the screen | move this window to the left half of the screen | = | command | focused
+scroll down a little | scroll down a little | = | command | -
+go back | go back | = | command | -
+cancel that | cancel that | = | control | -
+open task manager | open task manager | = | command | task manager
+switch to chrome and open a new tab | switch to chrome and open a new tab | = | command | chrome
+haan so, move this window to the left half of the screen na | move this window to the left half of the screen | = | command | focused
+um, scroll down a little, that's it | scroll down a little | = | command | -
+arre, open task manager yaar | open task manager | = | command | task manager
+uh, go back, go back | go back | = | command | -
+so like, turn off, uh, bluetooth | turn off bluetooth | - | task | -
+okay so search youtube for, um, cricket highlights | search youtube for cricket highlights | - | task | youtube
+matlab, set the volume to forty, sorry, thirty percent | set the volume to thirty percent | - | task | -
+can you, like, mute the microphone in teams na | can you mute the microphone in teams | - | task | teams
+open outlook and, hmm, reply to the last email | open outlook and reply to the last email | = | task | outlook
+please do one thing, take a screenshot of the whole screen | take a screenshot of the whole screen | - | task | -
+switch to chrome, no, to edge and open a new tab | switch to edge and open a new tab | = | - | edge
+delete the last, uh, paragraph | delete the last paragraph | - | task | -
+copy this link, and, uh, paste it in slack | copy this link and paste it in slack | = | task | slack
+never mind | never mind | = | control | -
+put this on the left. actually, never mind | put this on the left actually never mind | - | - | -
+minimize this. no wait, don't | minimize this no wait don't | - | - | -
+close the window on the left | close the window on the left | - | task | -
+could you get chrome on the right please | could you get chrome on the right please | snap chrome to the right | command | chrome
+put spotify and chrome next to each other | put spotify and chrome next to each other | put spotify and chrome side by side | command | spotify
+shut down the computer | shut down the computer | - | task | -
+close everything | close everything | - | task | -
+kill the music | kill the music | - | task | -
+open a new chrome window | open a new chrome window | - | task | chrome
+go to the top of the page | go to the top of the page | = | command | -

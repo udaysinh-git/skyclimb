@@ -1,0 +1,511 @@
+snap	snap this left
+snap	snap it right
+snap	snap the current window to the left half
+snap	snack this to the write
+snap	put this on the right side
+snap	put it on the left hand side
+snap	move that window to the right hand side
+snap	shift this to the left
+snap	snap Chrome to the top
+snap	snap Notepad to the bottom half
+snap	put the other one on the top half
+snap	snap the second window bottom
+snap	snap this top left
+snap	put this in the top right corner
+snap	snap it bottom left
+snap	move Chrome to the bottom right quarter
+snap	snap the other window to the upper left quarter
+snap	put the first window in the lower right corner
+snap	snap vs code left third
+snap	put visual studio code on the right third
+snap	move it to the middle third
+snap	snap this center third
+snap	snap this to the left two thirds
+snap	put it on the right two thirds
+snap	snap Chrome left one third
+snap	snap it right one third
+snap	centre this window
+snap	center the other one
+snap	put it in the centre of the screen
+snap	snap this to the center
+snap	please snap right
+snap	could you just snap left
+snap	okay put Crome on the write side
+snap	this on the left
+snap	that window on the right
+snap	snap the third window to the left
+snap	move Excel to the upper right
+snap	place the spreadsheet on the bottom left quarter
+snap	snap this window to the left side
+snap	snap this to the right half
+state	maximize this
+state	maximise it
+state	maximize the current window
+state	maximize that window
+state	maximise Chrome
+state	make it full
+state	make this full screen
+state	make the other one fullscreen
+state	full screen this
+state	please maximize the second window
+state	minimize this
+state	minimise it
+state	minimize the other window
+state	minimise VS Code
+state	minimize that window
+state	minimize the active window
+state	restore this
+state	restore it
+state	restore the previous window
+state	restore the first window
+state	restore Chrome
+state	toggle maximize
+state	toggle maximise this
+state	toggle this window
+state	toggle full screen
+state	could you please maximise note pad
+state	uh um now maximize this one
+state	then minimize the third window
+tile	split these two
+tile	split these two windows left and right
+tile	split two windows
+tile	split to windows
+tile	split too windows left and right
+tile	put these two side by side
+tile	put both windows side by side
+tile	split Chrome and Notepad
+tile	split crome and note pad left and right
+tile	split this and the other one
+tile	split the first window and the second window
+tile	split this and Chrome side by side
+tile	tile these three
+tile	tail these three windows
+tile	tile three windows
+tile	tile these four
+tile	tile these five in a grid
+tile	tile all windows
+tile	tile everything
+tile	arrange all windows in a grid
+tile	stack these two
+tile	stack these three windows
+tile	split these two top and bottom
+tile	this on the left and Chrome on the right
+tile	Chrome on the right and this on the left
+tile	put Notepad on the left and Excel on the right
+tile	put this on the top and Chrome on the bottom
+tile	VS Code on the left and Terminal on the right
+tile	tile this and the previous window
+tile	please put these three windows side by side
+tile	tile all the windows
+tile	split 2
+tile	tile these six windows in a grid
+tile	put this and Chrome side by side
+move	put this on the other monitor
+move	move this to the other monitor
+move	shift this to the other screen
+move	send it to the next display
+move	move this window to the next monitor
+move	move that window to the previous monitor
+move	shift it to the previous screen
+move	put Chrome on monitor two
+move	move Notepad to screen 1
+move	send vs code to display three
+move	put this on the second monitor
+move	move the other one to the first screen
+move	move the third window to monitor number two
+move	put this on the primary display
+move	move it to the third monitor
+move	move this to monitor 2
+move	shift the current window to the next screen
+move	please move this to the other display
+move	move Chrome to the previous display
+move	put the first window on the second screen
+swap	swap these two
+swap	swap these two windows
+swap	swap both windows
+swap	swap this and Chrome
+swap	swap Chrome and Notepad
+swap	swap this with the other one
+swap	swap the first window and the second window
+swap	swap Excel with Word
+swap	could you swap these windows
+swap	swap the previous window with this one
+undo_layout	undo that
+undo_layout	put it back
+undo_layout	put this back
+undo_layout	undo layout
+undo_layout	undo the last layout
+undo_layout	restore placements
+undo_layout	okay undo that
+undo_layout	please put it back
+undo_layout	can you undo that
+undo_layout	now just put this back
+focus	switch to Chrome
+focus	go to Chrome
+focus	bring up crome
+focus	show me Chrome
+focus	bring Chrome to front
+focus	bring Excel to the front
+focus	go back to the previous window
+focus	switch to the other one
+focus	switch to the previous window
+focus	previous window
+focus	switch windows
+focus	switch back to Notepad
+focus	focus on VS Code
+focus	focus Visual Studio Code
+focus	go to the last window
+focus	go to the first window
+focus	switch to the second window
+focus	show me the spreadsheet
+focus	bring up Task Manager
+focus	show me file explorer
+focus	switch to the terminal
+focus	go to Firefox
+focus	switch to the third one
+focus	please go to the other window
+focus	go to the previous window
+focus	show me the current window
+launch	open Notepad
+launch	open note pad
+launch	launch Chrome
+launch	start crome
+launch	open VS Code
+launch	launch visual studio code
+launch	start vscode
+control	open Settings
+launch	open bluetooth settings
+launch	open display settings
+launch	open Wi-Fi settings
+launch	open sound settings
+launch	open mouse settings
+launch	launch network settings
+launch	open privacy settings
+launch	open Windows Update
+launch	open the calculator
+launch	start paint
+launch	launch file explorer
+launch	open Task Manager
+launch	open Windows Terminal
+launch	open Spotify
+launch	launch Slack
+launch	please open Excel
+launch	can you start Outlook
+launch	okay just open Notepad!
+launch	open Settings and turn on dark mode
+launch	open settings and go to display
+launch	launch Chrome and search for recipes
+launch	open the control panel
+close	close this
+close	close this one
+close	close the current window
+close	close it
+close	close that window
+close	close Chrome
+close	close note pad
+close	close the second window
+close	close the first one
+close	please close the other one
+close	close the previous window
+close	close VS Code
+close	close file explorer
+close	close this window
+close	could you close the third window
+scroll	scroll up
+scroll	scroll down
+scroll	scroll left
+scroll	scroll right
+scroll	scroll up a little
+scroll	scroll down by a little
+scroll	scroll left a bit
+scroll	scroll right a little bit
+scroll	scroll up a lot
+scroll	scroll down by a lot
+scroll	scroll left a lot
+scroll	scroll right a lot
+scroll	scroll up a page
+scroll	scroll down by one page
+scroll	scroll a page up
+scroll	scroll one page down
+scroll	scroll left a page
+scroll	scroll right by a page
+scroll	scroll to top
+scroll	scroll to the bottom
+scroll	scroll up to the top
+scroll	scroll down to bottom
+scroll	please scroll down slightly
+scroll	scroll to the top
+key	go back
+key	go forward
+key	zoom in
+key	zoom out
+key	next tab
+key	previous tab
+key	new tab
+key	open a new tab
+key	switch to the next tab
+key	go to the previous tab
+key	copy
+key	paste
+key	select all
+key	save
+key	undo
+key	redo
+key	please copy that
+key	can you paste
+key	just select all
+key	okay save
+key	now undo
+key	then redo
+key	go to the next tab
+key	switch to the previous tab
+control	stop
+control	cancel
+control	wait
+control	pause
+control	resume
+control	never mind
+control	not that one
+control	go faster
+control	go slower
+control	stop now
+control	cancel that
+control	hold on
+control	nevermind
+control	speed up
+control	slow down
+control	please stop
+control	okay cancel
+control	just wait
+control	please pause
+control	now resume
+control	could you go faster
+control	can you go slower
+-	close the second tab
+-	close this tab
+-	close tab
+-	close that browser tab
+-	close this file
+-	close my account
+-	close all windows
+-	close all tabs
+-	close the deal
+-	close to the finish line
+-	close this ticket
+-	close the door
+-	close the other document
+-	close Chrome after saving everything
+-	close this one tomorrow
+-	close the meeting
+-	close the current project
+-	close this dialog
+-	close the window if it is safe
+-	close the second tab and go back
+-	open the file I was editing yesterday
+-	open my last document
+-	open a new project
+-	open this
+-	open that link
+-	open the door
+-	open the browser history
+-	open a terminal in this folder
+-	open settings for Chrome
+-	open Settings if you can
+-	open my calendar for tomorrow
+-	open a new incognito tab
+-	open the Bluetooth device
+-	open the last PDF
+-	open the second tab
+-	open the window
+-	open Chrome in incognito
+-	open source software
+-	open the app we discussed
+-	launch a new campaign
+-	launch the missile
+-	start the meeting
+-	start over
+-	start recording
+-	start a timer
+-	start by reading the file
+-	split the bill between us
+-	split the check
+-	split this string
+-	split the screen recording
+-	split this into two paragraphs
+-	split these two numbers
+-	split two files
+-	split the difference
+-	split this and that into groups
+-	split the bill left and right
+-	tile the floor
+-	tile these images
+-	tail the log
+-	put these two in a folder
+-	put it back in the box
+-	put this on the calendar
+-	put this on the right side of the document
+-	put this on the other monitor tomorrow
+-	put this in the center of the slide
+-	shift this meeting to tomorrow
+-	move on to the next slide and read it to me
+-	move this file to the desktop
+-	move this folder to monitor two
+-	move the cursor to the left
+-	move left
+-	move the mouse right
+-	move this to the next slide
+-	move this paragraph to the top
+-	move this to the right of the button
+-	move this window after the download
+-	send this to the other person
+-	swap the two columns
+-	swap these two files
+-	swap the colors
+-	swap this word with another
+-	snap a picture
+-	snap out of it
+-	snap the photo to the left
+-	snack time
+-	center this paragraph
+-	I think we should maximize profits
+-	maximize profits
+-	maximize the return on investment
+-	maximize this function
+-	maximize this later
+-	minimize the risks
+-	minimise latency
+-	restore the latest backup
+-	restore my session
+-	restore the file
+-	make it full of color
+-	make this full width
+-	toggle dark mode
+-	toggle Wi-Fi
+-	show desktop
+-	show the desktop
+-	show me the desktop
+-	go to desktop
+-	go left at the next junction
+-	go to the next slide
+-	go back to the article
+-	go back to the previous page
+-	go forward with the plan
+-	go to my inbox
+-	switch to dark mode
+-	switch to Chrome after I say so
+-	switch to the other tab
+-	switch the lights off
+-	bring up the latest report
+-	bring Chrome to the meeting
+-	show me how to open Chrome
+-	show me the weather
+-	focus on writing
+-	scroll through the page and find my name
+-	scroll down until you see the image
+-	scroll up to the heading
+-	scroll down to the second paragraph
+-	scroll right past the chart
+-	zoom in on the map
+-	zoom out a little
+-	next slide
+-	previous page
+-	new tab for each link
+-	copy the text
+-	copy this file
+-	copy that link
+-	paste into the address bar
+-	select all rows
+-	save as PDF
+-	save this for later
+-	undo the change to the file
+-	undo that edit
+-	redo the layout from yesterday
+-	stop the music
+-	stop recording
+-	stop by the shop
+-	cancel my subscription
+-	cancel the meeting
+-	wait for me
+-	wait a minute
+-	pause the video
+-	resume playback
+-	never mind the details
+-	not that one on the right
+-	go faster than before
+-	slow down the animation
+-	please do not close this
+-	don't open Chrome
+-	if I say maximize this what will happen
+-	how do I split these two windows
+-	can you tell me how to open Notepad
+-	could you explain what go back does
+-	okay just a moment
+-	it is on the right side
+-	the left hand side is blank
+-	I want you to open Chrome
+-	we need to save money
+-	this is the previous window
+-	what is on the other monitor
+-	there is a window on the left
+-	my screen is too bright
+-	open
+-	move this
+-	put this on
+-	close
+-	switch to
+-	split these
+-	scroll to the
+-	please
+state	maximize
+-	go back to
+-	bring up
+-	open bluetooth
+-	could you
+control	go on
+control	stop listening
+control	go to sleep
+control	mic off
+control	Sky, wake up
+control	switch to guide mode
+control	switch to act mode
+control	repeat that
+control	say that again
+control	hide the bar
+control	show the bar
+control	close settings
+control	go to voice settings
+control	use the headset microphone
+control	next microphone
+control	voice replies off
+control	voice replies brief
+control	voice replies full
+control	speak faster
+control	speak slower
+control	what can I say
+control	quit skyclimb
+control	show numbers
+control	hide numbers
+control	show numbers for buttons
+control	show grid
+control	hide grid
+control	start typing
+control	dictate
+control	stop dictating
+hint	click 7
+hint	double click 12
+hint	right click 3
+hint	focus 5
+hint	hover 9
+hint	click twenty one
+hint	click two one
+edit	type hello comma world
+-	don't do it for me
+-	quit
+-	wake
+-	go on with your work
+-	click too
+-	for
+-	seven
+-	show grid lines
+-	no
+-	yes send it

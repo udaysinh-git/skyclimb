@@ -107,6 +107,7 @@ impl ClipOut {
                 cut,
                 speech_end,
                 stable_ms,
+                ..
             } => {
                 self.first_words.get_or_insert(now);
                 self.clauses.push(text.clone());
@@ -565,7 +566,7 @@ fn wait_key(console: &RawConsole, rx: &Receiver<Ev>, hint: &str) -> Key {
 fn record_takes(prompts: &[String]) -> Result<Vec<Take>, String> {
     let console = RawConsole::new()?;
     let (tx, rx): (Sender<Ev>, Receiver<Ev>) = mpsc::channel();
-    let cap = crate::audio::start(tx)?;
+    let cap = crate::audio::start(tx, &crate::settings::MicChoice::Default, 0)?;
     eprintln!("Microphone: {} ({} Hz, {} ch)", cap.device, cap.native_rate, cap.channels);
     let mut takes = Vec::new();
     'prompts: for (i, p) in prompts.iter().enumerate() {
@@ -695,10 +696,10 @@ fn truncate(s: &str, n: usize) -> String {
 /// Scores per clip group: the label up to the first '_' ("cv_03" is in group "cv").
 fn groups(takes: &[Take], scored: &[Scored]) -> Value {
     let mut m = serde_json::Map::new();
-    let mut names: Vec<String> = takes
-        .iter()
-        .map(|t| t.label.split('_').next().unwrap_or("").to_string())
-        .collect();
+    if !takes.iter().all(|t| t.label.contains('_')) {
+        return Value::Object(m);
+    }
+    let mut names: Vec<String> = takes.iter().map(|t| t.label.split('_').next().unwrap_or("").to_string()).collect();
     names.sort();
     names.dedup();
     if names.len() < 2 {
@@ -935,9 +936,15 @@ pub fn run(o: BenchOpts) -> Result<(), String> {
     row("private: max while running", &|i| mem(i, "private_max_running_mb"));
     row("private: peak incl. load", &|i| mem(i, "peak_private_incl_load_mb"));
     row("private: after unload", &|i| mem(i, "private_unloaded_mb"));
-    row("reload (ms)", &|i| runs[i].summary["mem"]["reload_ms"].as_f64().map_or("-".into(), |m| format!("{m:.0}")));
+    row("reload (ms)", &|i| {
+        runs[i].summary["mem"]["reload_ms"]
+            .as_f64()
+            .map_or("-".into(), |m| format!("{m:.0}"))
+    });
     row("CPU while speaking", &|i| {
-        runs[i].summary["cpu_take_percent"].as_f64().map_or("-".into(), |c| format!("{c:.1}%"))
+        runs[i].summary["cpu_take_percent"]
+            .as_f64()
+            .map_or("-".into(), |c| format!("{c:.1}%"))
     });
     for (g, _) in groups(&takes, &scored[0]).as_object().cloned().unwrap_or_default() {
         row(&format!("[{g}] WER / exact / critical"), &|i| {

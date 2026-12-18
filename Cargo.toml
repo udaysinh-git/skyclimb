@@ -1,5 +1,14 @@
 [workspace]
-members = ["crates/skyclimb", "crates/skyclimb-voice", "crates/skyclimb-overlay", "crates/skyclimb-winops"]
+members = ["crates/skyclimb", "crates/skyclimb-voice", "crates/skyclimb-overlay", "crates/skyclimb-winops",
+    "crates/skyclimb-intent",
+    "crates/skyclimb-input",
+    "crates/skyclimb-speak",
+    "crates/skyclimb-wake",
+    "crates/skyclimb-ramble",
+    "crates/skyclimb-hints",
+    "crates/skyclimb-ui",
+    "crates/skyclimb-voiceid",
+]
 resolver = "3"
 
 [profile.release]

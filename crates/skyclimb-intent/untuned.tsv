@@ -1,0 +1,113 @@
+snap	dock the active window on the right half	window:current zone:right
+snap	snap firefox into the lower left corner	named:firefox zone:bottom_left
+snap	put teams on the left third please	named:teams zone:left_third
+snap	slide this window over to the left	window:current zone:left
+snap	move the previous window into the upper right quarter	window:previous zone:top_right
+snap	centre the current window for me	window:current zone:center
+snap	push excel to the right two thirds	named:excel zone:right_two_thirds
+state	maximise outlook for me	named:outlook state:maximize
+state	minimise the last window quickly	window:previous state:minimize
+state	make firefox fullscreen please	named:firefox state:maximize
+state	bring this window back to normal size	window:current state:restore
+state	hide the active window	window:current state:minimize
+state	un maximise the other window	window:previous state:restore
+tile	split the screen between teams and outlook	pair:[{named:teams},{named:outlook}] layout:side_by_side
+tile	put excel on the bottom and firefox on the top	pair:[{named:firefox},{named:excel}] layout:stacked
+tile	arrange these four windows in a grid	windows:{recent:4} layout:grid
+tile	place notepad and paint next to each other	named:notepad named:paint layout:side_by_side
+tile	tile the two most recent windows	windows:{recent:2}
+tile	keep edge on the right and slack on the left	pair:[{named:slack},{named:edge}] layout:side_by_side
+move	shift the active window to display number three	window:current monitor:{number:3}
+move	move slack to my other screen	named:slack monitor:next
+move	send the other window to the previous screen	window:previous monitor:previous
+move	put paint on the primary monitor	named:paint monitor:{number:1}
+move	move this window over to screen two	window:current monitor:{number:2}
+swap	exchange firefox with outlook	named:firefox named:outlook
+swap	swap these two around	first:current second:previous
+swap	interchange both windows please	first:current second:previous
+undo_layout	please undo the split once	undolayout
+undo_layout	go back to the old layout	undolayout
+undo_layout	revert the layout for me	undolayout
+focus	take me to firefox please	named:firefox
+focus	bring up the word app	named:word
+focus	jump to the previous window	window:previous
+focus	switch back to slack	named:slack
+focus	go to that powerpoint window	named:powerpoint
+focus	could you show me the mail window	named:mail
+launch	run calculator please	app:calculator
+launch	open up visual studio code	app:vscode
+launch	start windows terminal for me	app:windows terminal
+launch	launch the photos app	app:photos
+launch	fire up spotify	app:spotify
+close	shut the current window please	window:current
+close	quit spotify quickly	named:spotify
+close	close the firefox window	named:firefox
+close	exit notepad	named:notepad
+scroll	scroll left by a little bit	direction:left amount:little
+scroll	scroll up by one page	direction:up amount:page
+scroll	page up please	direction:up amount:page
+scroll	scroll to bottom once	direction:down amount:toedge
+scroll	scroll down just a bit	direction:down amount:little
+key	control c please	chord:copy
+key	go to the previous tab for me	chord:previoustab
+key	select everything quickly	chord:selectall
+key	press control z	chord:undo
+key	zoom out once	chord:zoomout
+key	open a new tab yaar	chord:newtab
+control	please slow down	action:slower
+control	hold on please	action:wait
+control	okay never mind	action:nevermind
+control	carry on	action:resume
+-	stop syncing my photos
+-	cancel that last payment
+-	wait until the prompt disappears
+-	continue the playback
+-	resume my last session
+-	pause for a second
+-	show me the paint
+-	open the calendar
+-	switch to the camera
+-	jump to the notes on page six
+-	show me the word count
+-	take me to the edge
+-	show me the spreadsheet formula
+-	open the mail from tuesday
+-	close the fourth one please
+-	kill the second window
+-	quit the game without saving
+-	shut this window if the room gets cold
+-	hide this from the taskbar
+-	snap the photo again
+-	push the release to production
+-	move the picture into the top left corner
+-	move that to the bottom please
+-	this to the right of the logo
+-	split too many cells
+-	swap them with the first two rows
+-	exchange the dollars for euros
+-	restore the previous layout in my document
+-	undo the split in the spreadsheet
+-	launch chrome then go to the site and buy tickets
+-	switch to outlook and check my password
+-	open excel and remove duplicate rows
+-	scroll down and read the heading
+-	select everything in column a
+-	control c means copy
+-	page down through all the results
+-	zoom out to see the entire map
+-	faster builds would help
+-	go to that folder again
+-	no please do not quit excel
+control	which microphone	action:currentmic
+control	show activity	action:activity
+control	move the bar to the bottom	action:barbottom
+control	start dictation	action:dictate
+control	go to safety settings	section:safety
+control	voice replies on	action:replieson
+hint	what is fifteen	verb:explain number:15
+hint	check eighty nine	verb:check number:89
+-	show numbers for the income statement
+-	the grid will show all rows
+-	go to sleep at midnight
+-	I can't switch to guide mode
+-	you can start typing now

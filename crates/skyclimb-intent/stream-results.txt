@@ -1,0 +1,46 @@
+close_tab ok final@3 None | close this tab
+settings_dark MISMATCH final@7 Some(Launch { app: "settings" }) | open settings and turn on dark mode
+move_file ok final@5 None | move this file to desktop
+split_columns ok final@4 None | split these two columns
+close_chrome_tabs ok final@5 None | close chrome tabs from yesterday
+chrome_history ok final@3 None | open chrome history
+max_font ok final@4 None | maximize the font size
+left_no_right ok final@9 None | put this on the left no wait the right
+excel_sheet ok final@5 None | switch to excel sheet two
+copy_para ok final@6 None | copy this paragraph into the email
+save_pdf ok final@3 None | save as pdf
+scroll_comments ok final@5 None | scroll down to the comments
+back_home ok final@6 None | go back to the home page
+stop_music ok final@3 None | stop the music
+close_window_cold ok final@8 None | close the window it is cold in here
+undo_three ok final@5 None | undo the last three changes
+zoom_chart ok final@5 None | zoom in on the chart
+notepad_password ok final@6 None | open notepad and type my password
+close_delete ok final@6 None | close this and delete the file
+close_window_other ok final@8 None | close this window and the other one too
+dont_close ok final@3 None | don't close this
+do_not_close ok final@5 None | do not close this window
+open_up ok final@8 None | i will open up to her about it
+maximize_savings ok final@5 None | we should maximize our savings
+how_split ok final@6 None | how do i split the screen
+put_para ok final@6 None | put this paragraph at the top
+switch_dark ok final@4 None | switch to dark mode
+switch_theme ok final@5 None | switch the theme to dark
+open_report ok final@7 None | open the report i was editing yesterday
+right_monitor ok final@6 None | put this on the right monitor
+left_screen ok final@6 None | move this to the left screen
+open_word_doc ok final@5 None | open word document from desktop
+snap_two ok partial@6 Some(Tile { windows: Pair(Current, Named("chrome")), layout: SideBySide }) | snap this left and chrome right
+chrome_notepad ok partial@10 Some(Tile { windows: Pair(Named("chrome"), Named("notepad")), layout: SideBySide }) | put chrome on the left and notepad on the right
+split_between ok partial@7 Some(Tile { windows: Pair(Named("chrome"), Named("notepad")), layout: SideBySide }) | split the screen between chrome and notepad
+max_window ok partial@3 Some(State { window: Current, state: Maximize }) | maximize this window
+calc_na ok final@3 Some(Launch { app: "calculator" }) | open calculator na
+other_monitor ok partial@7 Some(Move { window: Current, monitor: Next }) | move this to the other monitor please
+switch_chrome ok partial@3 Some(Focus { window: Named("chrome") }) | switch to chrome
+move_chrome ok partial@6 Some(Move { window: Named("chrome"), monitor: Next }) | move chrome to the other monitor
+go_excel ok partial@4 Some(Focus { window: Named("excel") }) | go to that excel
+tile_two ok partial@4 Some(Tile { windows: Recent(2), layout: SideBySide }) | tile these two windows
+scroll_little ok final@4 Some(Scroll { direction: Up, amount: Little }) | scroll up a little
+next_tab ok final@3 Some(Key { chord: NextTab }) | next tab please
+never_mind MISMATCH final@5 None | never mind don't open chrome
+45 cases, 9 partial fires, 0 wrong early, 9 correct early, 0 lost texts, 2 mismatches

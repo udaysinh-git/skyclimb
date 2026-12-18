@@ -1,6 +1,7 @@
 //! UI Automation client: lives on one dedicated MTA thread (`Worker`).
 //! COM objects never leave that thread; callers get plain `Node` data back.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -25,7 +26,7 @@ use super::win32::{self, Hwnd};
 /// `automation_id`, `rect` and `has_text` are part of the M0 cache request and kept for
 /// later milestones; the outline does not print them.
 #[allow(dead_code)]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Node {
     pub depth: u16,
     pub runtime_id: Vec<i32>,
@@ -52,6 +53,95 @@ pub struct Node {
     pub has_expand: bool,
     pub has_selection_item: bool,
     pub has_text: bool,
+    pub has_scroll_item: bool,
+    pub has_scroll: bool,
+    /// IsKeyboardFocusable: the element takes focus as a control of its own.
+    pub focusable: bool,
+    /// Value.IsReadOnly, when the element has a Value pattern and the read succeeded.
+    pub read_only: Option<bool>,
+    /// Every pattern-availability read and the RuntimeId read succeeded: a missing pattern is known
+    /// to be missing, not unknown (R3-4).
+    pub caps_ok: bool,
+    /// The Name, ControlType or IsPassword read failed (R4-6, R5-2): `name` and `control_type` are then defaults,
+    /// not what the element is. Kept apart from the values so an empty name read correctly is
+    /// not mistaken for one that could not be read.
+    pub props_failed: bool,
+}
+
+/// R5-2: an IsPassword read as (password, failed). A failed read counts as a password field, so
+/// the name stays hidden and nothing is typed, and as a failed property read, so the hidden name
+/// is never evidence that the element has no consequential name.
+pub fn password_read(read: Option<bool>) -> (bool, bool) {
+    match read {
+        Some(p) => (p, false),
+        None => (true, true),
+    }
+}
+
+/// How many ancestors of the element under a point are read to find what a click there operates.
+pub const OWNER_HOPS: usize = 8;
+
+/// Element identity: (RuntimeId, ControlType).
+pub type ElKey = (Vec<i32>, i32);
+
+/// Why an element is no longer the one a step was decided on, if it is not.
+pub fn changed(before: &Node, now: &Node) -> Option<String> {
+    if before.name != now.name || before.control_type != now.control_type {
+        return Some("the element changed before the action (name or role); nothing was sent".into());
+    }
+    if before.enabled && !now.enabled {
+        return Some("the element became disabled before the action; nothing was sent".into());
+    }
+    if !before.password && now.password {
+        return Some("the element is now a password field; nothing was sent".into());
+    }
+    None
+}
+
+/// Direction for the Scroll pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollDir {
+    Up,
+    Down,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Result of re-reading one element that an earlier read remembered.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fresh {
+    Node(Node),
+    /// The provider says the element is no longer available, or its identity changed.
+    Gone,
+    /// No live element remembered for this key (never read, duplicated, or the UIA thread restarted).
+    NotCached,
+    Error(String),
+}
+
+/// Which part of a window to read.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Part {
+    /// A top-level window (an owned dialog or popup).
+    Hwnd(Hwnd),
+    /// The subtree under a remembered element.
+    Key(ElKey),
+    /// The form or dialog a remembered element sits in, read fresh (R3-5): the nearest ancestor
+    /// window below the top-level root when there is one (a dialog), else the ancestor two levels up.
+    Context(ElKey),
+    /// A remembered element and its ancestors, nearest first, up to and including the top-level
+    /// root (no subtrees): who owns a part clicked by mouse (R3-4).
+    Ancestors(ElKey),
+    /// The elements selected now in window `main` (SelectionItem.IsSelected), read live: what an
+    /// approval is bound to (R3-6).
+    Selected,
+}
+
+pub struct LiveAct<H> {
+    pub node: Option<Node>,
+    pub dispatch: Dispatch,
+    pub hook: Option<H>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,13 +172,13 @@ impl Strategy {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Limits {
     pub node_budget: usize,
     pub deadline: Duration,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Acquired {
     pub nodes: Vec<Node>,
     /// "budget" or "deadline" if the walk stopped early.
@@ -104,6 +194,8 @@ pub struct Acquired {
     pub call_us: u64,
     /// Total acquire time (calls + local extraction from the cache).
     pub total_us: u64,
+    /// For `Part::Context`: the subtree read is a dialog (a window below the top-level root).
+    pub dialog: bool,
 }
 
 /// A UIA pattern call. Chosen by the caller from the element's pre-action state.
@@ -116,6 +208,8 @@ pub enum Pattern {
     Collapse,
     SetValue(String),
     Focus,
+    ScrollIntoView,
+    Scroll(ScrollDir),
 }
 
 impl Pattern {
@@ -128,11 +222,24 @@ impl Pattern {
             Pattern::Collapse => "ExpandCollapse.Collapse",
             Pattern::SetValue(_) => "Value.SetValue",
             Pattern::Focus => "SetFocus",
+            Pattern::ScrollIntoView => "ScrollItem.ScrollIntoView",
+            Pattern::Scroll(_) => "Scroll",
         }
     }
 }
 
-#[derive(Debug)]
+thread_local! {
+    /// The stop word the running UIA job's operation started at (see `bind_stop`).
+    static STOP_BOUND: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Binds the mutating calls of the job running on this thread to the stop word `expect`
+/// (`running_word(generation)`); None unbinds, and an unbound call sends nothing.
+pub fn bind_stop(expect: Option<u64>) {
+    STOP_BOUND.with(|b| b.set(expect));
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Dispatch {
     /// No element with that identity in a complete fresh read.
     Stale,
@@ -308,7 +415,15 @@ const CACHED_PROPS: &[UIA_PROPERTY_ID] = &[
     UIA_IsExpandCollapsePatternAvailablePropertyId,
     UIA_IsSelectionItemPatternAvailablePropertyId,
     UIA_IsTextPatternAvailablePropertyId,
+    UIA_IsScrollItemPatternAvailablePropertyId,
+    UIA_IsScrollPatternAvailablePropertyId,
+    UIA_IsKeyboardFocusablePropertyId,
+    UIA_ValueIsReadOnlyPropertyId,
 ];
+
+/// Live elements remembered per window, so a later step can re-read or act on one element without a
+/// full read. `None` marks a key seen more than once (never act on a guess).
+type LiveMap = HashMap<Hwnd, HashMap<ElKey, Option<IUIAutomationElement>>>;
 
 pub struct Uia {
     auto: IUIAutomation,
@@ -320,6 +435,7 @@ pub struct Uia {
     /// Same properties, subtree scope, filtered to control view AND IsValuePatternAvailable AND NOT IsPassword.
     req_value_tree: IUIAutomationCacheRequest,
     walker: IUIAutomationTreeWalker,
+    live: RefCell<LiveMap>,
 }
 
 impl Uia {
@@ -374,6 +490,7 @@ impl Uia {
                 req_value,
                 req_value_tree,
                 walker,
+                live: RefCell::new(HashMap::new()),
             })
         }
     }
@@ -381,15 +498,31 @@ impl Uia {
     fn extract(&self, el: &IUIAutomationElement, depth: u16) -> Node {
         unsafe {
             let b = |id| cached(el, id).and_then(|v| v.as_bool()).unwrap_or(false);
+            let caps = [
+                UIA_IsInvokePatternAvailablePropertyId,
+                UIA_IsValuePatternAvailablePropertyId,
+                UIA_IsTogglePatternAvailablePropertyId,
+                UIA_IsExpandCollapsePatternAvailablePropertyId,
+                UIA_IsSelectionItemPatternAvailablePropertyId,
+                UIA_IsTextPatternAvailablePropertyId,
+                UIA_IsKeyboardFocusablePropertyId,
+            ];
+            let caps_ok = caps.iter().all(|&id| cached(el, id).and_then(|v| v.as_bool()).is_some());
+            let ct = el.CachedControlType();
+            let name = el.CachedName();
+            // R5-2: a failed IsPassword read still counts as a password field (the name is hidden),
+            // and it also marks the node unread, so its hidden name is never taken as "no name".
+            let (password, password_failed) = password_read(el.CachedIsPassword().map(|x| x.as_bool()).ok());
+            let props_failed = ct.is_err() || name.is_err() || password_failed;
             let mut n = Node {
                 depth,
-                control_type: el.CachedControlType().map(|c| c.0).unwrap_or(0),
-                name: el.CachedName().map(|s| bstr_string(&s)).unwrap_or_default(),
+                control_type: ct.map(|c| c.0).unwrap_or(0),
+                name: name.map(|s| bstr_string(&s)).unwrap_or_default(),
+                props_failed,
                 automation_id: el.CachedAutomationId().map(|s| bstr_string(&s)).unwrap_or_default(),
                 enabled: el.CachedIsEnabled().map(|x| x.as_bool()).unwrap_or(true),
                 offscreen: el.CachedIsOffscreen().map(|x| x.as_bool()).unwrap_or(false),
-                // Fail closed: an unreadable IsPassword counts as a password field.
-                password: el.CachedIsPassword().map(|x| x.as_bool()).unwrap_or(true),
+                password,
                 focused: el.CachedHasKeyboardFocus().map(|x| x.as_bool()).unwrap_or(false),
                 rect: el
                     .CachedBoundingRectangle()
@@ -404,8 +537,24 @@ impl Uia {
                 has_expand: b(UIA_IsExpandCollapsePatternAvailablePropertyId),
                 has_selection_item: b(UIA_IsSelectionItemPatternAvailablePropertyId),
                 has_text: b(UIA_IsTextPatternAvailablePropertyId),
+                has_scroll_item: b(UIA_IsScrollItemPatternAvailablePropertyId),
+                has_scroll: b(UIA_IsScrollPatternAvailablePropertyId),
+                focusable: b(UIA_IsKeyboardFocusablePropertyId),
+                caps_ok,
                 ..Default::default()
             };
+            if n.runtime_id.is_empty() {
+                n.caps_ok = false;
+            }
+            if n.has_value {
+                n.read_only = cached(el, UIA_ValueIsReadOnlyPropertyId).and_then(|v| v.as_bool());
+            }
+            // A field that says it is a password field never shows its name: some apps put the secret,
+            // or a hint about it, there.
+            // An IsPassword that cannot be read counts as a password field here too.
+            if n.password {
+                n.name.clear();
+            }
             if n.has_toggle {
                 n.toggle = cached(el, UIA_ToggleToggleStatePropertyId).and_then(|v| v.as_i32());
             }
@@ -668,19 +817,22 @@ impl Uia {
     // Act by identity (MCP `act`). UIA patterns only: no SendInput, no mouse.
     // -----------------------------------------------------------------------
 
-    /// Fresh subtree read, resolve (RuntimeId, ControlType) to exactly one element, let `decide`
-    /// pick the pattern from its current state, run `before` (the on-screen pointer), then make that one
-    /// pattern call. Never falls back.
+    /// Fresh read of the window and its `extra` surfaces, resolve (RuntimeId, ControlType) to exactly
+    /// one element, let `decide` pick the pattern from its current state, run `before` (the on-screen
+    /// pointer), then make that one pattern call. Never falls back.
+    #[allow(clippy::too_many_arguments)]
     pub fn act<H>(
         &self,
         h: Hwnd,
+        extra: &[Hwnd],
         runtime_id: &[i32],
         control_type: i32,
         limits: Limits,
-        decide: impl FnOnce(&Node) -> Result<Pattern, String>,
+        decide: impl Fn(&Node, bool) -> Result<Pattern, String>,
         before: impl FnOnce(&Node) -> H,
+        recheck: bool,
     ) -> Result<ActRead<H>, String> {
-        let (pre, els) = self.acquire_inner(h, Strategy::Subtree, limits, true)?;
+        let (pre, els) = self.read_window_els(h, extra, limits)?;
         let hits: Vec<usize> = if runtime_id.is_empty() {
             Vec::new()
         } else {
@@ -697,12 +849,20 @@ impl Uia {
             [] => (None, Dispatch::Stale),
             [i] => {
                 let node = pre.nodes[*i].clone();
-                let d = match (decide(&node), els.get(*i)) {
+                // The last decision before the dispatch is the final one (an approval is used there).
+                let d = match (decide(&node, !recheck), els.get(*i)) {
                     (Err(why), _) => Dispatch::NotSent(why),
                     (Ok(_), None) => Dispatch::NotSent("no live element for the match".into()),
                     (Ok(p), Some(el)) => {
                         hook = Some(before(&node));
-                        self.dispatch(el, p)
+                        match if recheck {
+                            self.recheck(el, &(runtime_id.to_vec(), control_type), &node, &decide)
+                        } else {
+                            Ok(p)
+                        } {
+                            Ok(p) => self.dispatch(el, p),
+                            Err(d) => d,
+                        }
                     }
                 };
                 (Some(node), d)
@@ -710,6 +870,583 @@ impl Uia {
             many => (None, Dispatch::Ambiguous(many.len())),
         };
         Ok(ActRead { pre, node, dispatch, hook })
+    }
+
+    /// Re-reads the remembered element, then decides and dispatches exactly like `act`, without a
+    /// full read. None when there is no remembered element or it could not be re-read: the caller
+    /// then uses `act`, which decides from a full read.
+    pub fn act_live<H>(
+        &self,
+        main: Hwnd,
+        key: &ElKey,
+        decide: impl Fn(&Node, bool) -> Result<Pattern, String>,
+        before: impl FnOnce(&Node) -> H,
+        recheck: bool,
+    ) -> Option<LiveAct<H>> {
+        let el = self.live_el(main, key)?;
+        let Fresh::Node(n) = self.refresh_el(&el, key) else {
+            return None;
+        };
+        let mut hook = None;
+        let dispatch = match decide(&n, !recheck) {
+            Err(why) => Dispatch::NotSent(why),
+            Ok(p) => {
+                hook = Some(before(&n));
+                match if recheck { self.recheck(&el, key, &n, &decide) } else { Ok(p) } {
+                    Ok(p) => self.dispatch(&el, p),
+                    Err(d) => d,
+                }
+            }
+        };
+        Some(LiveAct {
+            node: Some(n),
+            dispatch,
+            hook,
+        })
+    }
+
+    /// After the pointer moved (which can take a while): the element again, which must be the same
+    /// one in the same state, decided again (the gate, with the stop flag, runs inside `decide`).
+    fn recheck(
+        &self,
+        el: &IUIAutomationElement,
+        key: &ElKey,
+        before: &Node,
+        decide: &dyn Fn(&Node, bool) -> Result<Pattern, String>,
+    ) -> Result<Pattern, Dispatch> {
+        match self.refresh_el(el, key) {
+            Fresh::Node(n) => {
+                if let Some(why) = changed(before, &n) {
+                    return Err(Dispatch::NotSent(why));
+                }
+                decide(&n, true).map_err(Dispatch::NotSent)
+            }
+            Fresh::Gone => Err(Dispatch::Stale),
+            Fresh::NotCached | Fresh::Error(_) => Err(Dispatch::NotSent("the element could not be re-read after the pointer moved".into())),
+        }
+    }
+
+    /// The first half of `act_live`, for the worker process: the remembered element's fresh state, or
+    /// None when it is not remembered or cannot be re-read on its own.
+    pub fn resolve_live(&self, main: Hwnd, key: &ElKey) -> Option<Node> {
+        let el = self.live_el(main, key)?;
+        match self.refresh_el(&el, key) {
+            Fresh::Node(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// The second half: one pattern call on the remembered element with this key.
+    pub fn dispatch_key(&self, main: Hwnd, key: &ElKey, p: Pattern, expect: u64) -> Dispatch {
+        bind_stop(Some(expect));
+        let d = match self.live_el(main, key) {
+            Some(el) => self.dispatch(&el, p),
+            None => Dispatch::NotSent("no live element for the match".into()),
+        };
+        bind_stop(None);
+        d
+    }
+
+    /// Asks a window for its UIA root and document the way a screen reader would. Chromium turns its
+    /// accessibility tree on when a client queries it like this. Returns how many queries answered.
+    pub fn poke(&self, h: Hwnd) -> u32 {
+        let mut answered = 0;
+        let mut hs = vec![h];
+        hs.extend(
+            win32::child_windows(h)
+                .into_iter()
+                .filter(|&c| win32::class_name(c) == "Chrome_RenderWidgetHostHWND")
+                .take(4),
+        );
+        unsafe {
+            for x in hs {
+                let Ok(root) = self.auto.ElementFromHandle(HWND(x as *mut core::ffi::c_void)) else {
+                    continue;
+                };
+                answered += u32::from(root.CurrentName().is_ok());
+                let Ok(cond) = self
+                    .auto
+                    .CreatePropertyCondition(UIA_ControlTypePropertyId, &Var::i4(UIA_DocumentControlTypeId.0).0)
+                else {
+                    continue;
+                };
+                if let Ok(Some(doc)) = opt(root.FindFirst(TreeScope_Subtree, &cond)) {
+                    answered += 1;
+                    let _ = doc.CurrentName();
+                    let _ = doc.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId);
+                }
+            }
+        }
+        answered
+    }
+
+    /// The element under a physical screen point, then up to eight of its ancestors (below the desktop),
+    /// and the top-level window that holds it. Elements of `skip_pid` (skyclimb's own overlay) are looked
+    /// through. Values are read only for elements whose IsPassword reads false. Every element is
+    /// remembered under that window, so a ref to it can be acted on without a full read.
+    ///
+    /// `only_pid` (test points only, 0 otherwise): resolve within that process's windows even when another
+    /// window covers the point (a locked session's lock screen covers everything).
+    pub fn element_at(&self, x: i32, y: i32, skip_pid: u32, only_pid: u32) -> Result<Pointed, String> {
+        unsafe {
+            let mut top = win32::root_window_at_physical(x, y);
+            let mut searched = false;
+            let el = if only_pid != 0 && win32::window_pid(top) != only_pid {
+                searched = true;
+                let (t, el) = self.beneath(x, y, &|w| win32::window_pid(w) == only_pid)?;
+                top = t;
+                el
+            } else {
+                let pt = windows::Win32::Foundation::POINT { x, y };
+                let el = self
+                    .auto
+                    .ElementFromPointBuildCache(pt, &self.req_element)
+                    .map_err(|e| format!("element from point: {e}"))?;
+                let pid = el.CurrentProcessId().map(|p| p as u32).unwrap_or(0);
+                if pid == skip_pid || (top != 0 && win32::window_pid(top) == skip_pid) {
+                    searched = true;
+                    let (t, el) = self.beneath(x, y, &|w| win32::window_pid(w) != skip_pid)?;
+                    top = t;
+                    el
+                } else {
+                    el
+                }
+            };
+            if top == 0 {
+                return Err("no window under the point".into());
+            }
+            // The fence: skyclimb's pop-up takes clicks, so a point on it is on it; nothing there
+            // is read, and a click there would not reach the window behind.
+            if win32::is_own_ui_window(top) {
+                return Err("the point is on skyclimb's own window; nothing there is read or clicked".into());
+            }
+            let desktop = self.auto.GetRootElement().map_err(|e| e.to_string())?;
+            let mut chain = vec![self.with_value(&el)];
+            let mut els = vec![el.clone()];
+            let mut cur = el;
+            // R4-18 follow-up: eight ancestors, so an actionable owner a few wrappers up is found;
+            // a chain that ends without one still fails closed (keys::click_owner).
+            for _ in 0..OWNER_HOPS {
+                let Ok(Some(p)) = opt(self.walker.GetParentElementBuildCache(&cur, &self.req_element)) else {
+                    break;
+                };
+                if self.auto.CompareElements(&p, &desktop).map(|b| b.as_bool()).unwrap_or(true) {
+                    break;
+                }
+                chain.push(self.extract(&p, 0));
+                els.push(p.clone());
+                cur = p;
+            }
+            self.remember(top, &chain, &els, false);
+            Ok(Pointed { top, chain, searched })
+        }
+    }
+
+    /// The element with keyboard focus, when its top-level window is `main` or owned by it (a dialog).
+    /// Remembered under `main`, so its key can be compared with a ref's. The value is not read.
+    pub fn focused(&self, main: Hwnd) -> Option<Node> {
+        unsafe {
+            let el = self.auto.GetFocusedElementBuildCache(&self.req_element).ok()?;
+            // Keyboard focus is in the foreground window; it counts when that is `main` or its dialog.
+            let pid = el.CurrentProcessId().map(|p| p as u32).unwrap_or(0);
+            let fg = win32::foreground();
+            let mine = (fg == main || win32::owner(fg) == main) && pid != 0 && pid == win32::window_pid(fg);
+            if !mine {
+                return None;
+            }
+            let n = self.extract(&el, 0);
+            self.remember(main, std::slice::from_ref(&n), std::slice::from_ref(&el), false);
+            Some(n)
+        }
+    }
+
+    /// The topmost window under the point that `keep` accepts, and its smallest element there.
+    fn beneath(&self, x: i32, y: i32, keep: &dyn Fn(Hwnd) -> bool) -> Result<(Hwnd, IUIAutomationElement), String> {
+        let top = win32::top_level_windows()
+            .into_iter()
+            .find(|&w| {
+                if !keep(w) || win32::is_click_through(w) {
+                    return false;
+                }
+                let i = win32::info(w);
+                i.visible && !i.cloaked && win32::window_rect(w).is_some_and(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+            })
+            .ok_or("no window under the point")?;
+        // The fence: the first window that takes clicks there is skyclimb's own, so a click at the
+        // point would land on it, never on what is behind it.
+        if win32::is_own_ui_window(top) {
+            return Err("the point is on skyclimb's own window; nothing there is read or clicked".into());
+        }
+        unsafe {
+            let root = self
+                .auto
+                .ElementFromHandleBuildCache(HWND(top as *mut core::ffi::c_void), &self.req_element)
+                .map_err(|e| format!("root: {e}"))?;
+            let cond = self.auto.ControlViewCondition().map_err(|e| e.to_string())?;
+            let mut best = (i64::MAX, root.clone());
+            if let Ok(Some(all)) = opt(root.FindAllBuildCache(TreeScope_Descendants, &cond, &self.req_element)) {
+                for i in 0..all.Length().unwrap_or(0) {
+                    let Ok(e) = all.GetElement(i) else { continue };
+                    let n = self.extract(&e, 0);
+                    let r = n.rect;
+                    let area = (r[2] - r[0]) as i64 * (r[3] - r[1]) as i64;
+                    if !n.offscreen && x >= r[0] && x < r[2] && y >= r[1] && y < r[3] && area > 0 && area < best.0 {
+                        best = (area, e);
+                    }
+                }
+            }
+            Ok((top, best.1))
+        }
+    }
+
+    /// `extract` plus the value, read only when this element says it is not a password field.
+    fn with_value(&self, el: &IUIAutomationElement) -> Node {
+        let mut n = self.extract(el, 0);
+        if n.has_value
+            && !n.password
+            && let Ok(v) = unsafe { el.BuildUpdatedCache(&self.req_value) }
+        {
+            n.value = value_if_not_password(&v);
+        }
+        n
+    }
+
+    /// Screen rects of the first match of `phrase` in the remembered element's text (TextPattern
+    /// FindText, case sensitive). Ok(None) when the element has no TextPattern; an empty list when the
+    /// phrase is not there.
+    pub fn text_rects(&self, main: Hwnd, key: &ElKey, phrase: &str) -> Result<Option<Vec<[i32; 4]>>, String> {
+        let el = self.live_el(main, key).ok_or("the element is not remembered: snapshot first")?;
+        unsafe {
+            let Ok(tp) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) else {
+                return Ok(None);
+            };
+            let doc = tp.DocumentRange().map_err(|e| format!("text range: {e}"))?;
+            let Some(found) = opt(doc.FindText(&BSTR::from(phrase), false, false)).map_err(|e| format!("FindText: {e}"))? else {
+                return Ok(Some(Vec::new()));
+            };
+            let sa = found.GetBoundingRectangles().map_err(|e| format!("text rects: {e}"))?;
+            Ok(Some(doubles_to_rects(sa)))
+        }
+    }
+
+    /// V-5: the `n` characters right before the caret in the remembered element, and whether the
+    /// selection is a bare caret (one empty range). Ok(None) when the element has no TextPattern.
+    pub fn before_caret(&self, main: Hwnd, key: &ElKey, n: u32) -> Result<Option<(String, bool)>, String> {
+        let el = self.live_el(main, key).ok_or("the element is not remembered: snapshot first")?;
+        unsafe {
+            let Ok(tp) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) else {
+                return Ok(None);
+            };
+            let sel = tp.GetSelection().map_err(|e| format!("selection: {e}"))?;
+            if sel.Length().map_err(|e| format!("selection: {e}"))? != 1 {
+                return Ok(Some((String::new(), false)));
+            }
+            let caret = sel.GetElement(0).map_err(|e| format!("selection: {e}"))?;
+            let bare = caret
+                .CompareEndpoints(TextPatternRangeEndpoint_Start, &caret, TextPatternRangeEndpoint_End)
+                .map_err(|e| format!("selection: {e}"))?
+                == 0;
+            let back = caret.Clone().map_err(|e| format!("text range: {e}"))?;
+            back.MoveEndpointByRange(TextPatternRangeEndpoint_End, &caret, TextPatternRangeEndpoint_Start)
+                .map_err(|e| format!("text range: {e}"))?;
+            back.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -(n.min(100_000) as i32))
+                .map_err(|e| format!("text range: {e}"))?;
+            let text = bstr_string(&back.GetText(n.min(100_000) as i32 * 2 + 8).map_err(|e| format!("text: {e}"))?);
+            Ok(Some((text, bare)))
+        }
+    }
+
+    /// Subtree under one element: one BuildUpdatedCache call, then the value pass.
+    fn read_under(&self, el: &IUIAutomationElement) -> Result<(Acquired, Vec<IUIAutomationElement>), String> {
+        self.read_under_with(el, true)
+    }
+
+    /// `read_under`; `values`: also read Value.Value of fields that are not password fields.
+    fn read_under_with(&self, el: &IUIAutomationElement, values: bool) -> Result<(Acquired, Vec<IUIAutomationElement>), String> {
+        let start = Instant::now();
+        let mut acq = Acquired::default();
+        let mut els = Vec::new();
+        let root = unsafe { el.BuildUpdatedCache(&self.req_subtree) }.map_err(|e| format!("subtree: {e}"))?;
+        acq.call_us = start.elapsed().as_micros() as u64;
+        acq.uia_calls = 1;
+        self.walk_cached(&root, 0, &mut acq, &mut els, true);
+        if values {
+            self.fill_values(&root, &mut acq, &els);
+        }
+        acq.partial = acq.node_errors > 0 || acq.truncated.is_some();
+        acq.total_us = start.elapsed().as_micros() as u64;
+        Ok((acq, els))
+    }
+
+    /// Full read of `main` plus the `extra` top-level windows (owned dialogs, popups) whose root is not
+    /// already in the main tree; their trees are appended one level below the main root.
+    /// Remembers every uniquely keyed element for `refresh` and `act_live`.
+    fn read_window_els(&self, main: Hwnd, extra: &[Hwnd], limits: Limits) -> Result<(Acquired, Vec<IUIAutomationElement>), String> {
+        let start = Instant::now();
+        let (mut acq, mut els) = self.acquire_inner(main, Strategy::Subtree, limits, true)?;
+        for &x in extra {
+            if x == main {
+                continue;
+            }
+            match self.acquire_inner(x, Strategy::Subtree, limits, true) {
+                Ok((a, e)) => {
+                    acq.uia_calls += a.uia_calls;
+                    acq.call_us += a.call_us;
+                    let dup = a.nodes.first().is_some_and(|r| {
+                        !r.runtime_id.is_empty()
+                            && acq
+                                .nodes
+                                .iter()
+                                .any(|n| n.runtime_id == r.runtime_id && n.control_type == r.control_type)
+                    });
+                    if dup {
+                        continue;
+                    }
+                    acq.partial |= a.partial;
+                    acq.node_errors += a.node_errors;
+                    acq.nodes.extend(a.nodes.into_iter().map(|mut n| {
+                        n.depth += 1;
+                        n
+                    }));
+                    els.extend(e);
+                }
+                // A surface that closed meanwhile is simply not there; any other failure leaves a gap.
+                Err(_) if win32::is_window(x) => {
+                    acq.partial = true;
+                    acq.node_errors += 1;
+                }
+                Err(_) => {}
+            }
+        }
+        acq.total_us = start.elapsed().as_micros() as u64;
+        self.remember(main, &acq.nodes, &els, true);
+        Ok((acq, els))
+    }
+
+    /// `read_window_els` without the live elements.
+    pub fn read_window(&self, main: Hwnd, extra: &[Hwnd], limits: Limits) -> Result<Acquired, String> {
+        self.read_window_els(main, extra, limits).map(|(a, _)| a)
+    }
+
+    /// Reads one part of the window `main`. Ok(None) when `part` names an element that is not remembered.
+    pub fn read_part(&self, main: Hwnd, part: &Part, limits: Limits) -> Result<Option<Acquired>, String> {
+        let (acq, els) = match part {
+            Part::Hwnd(h) => self.acquire_inner(*h, Strategy::Subtree, limits, true)?,
+            Part::Key(k) => {
+                let Some(el) = self.live_el(main, k) else { return Ok(None) };
+                self.read_under(&el)?
+            }
+            Part::Context(k) => {
+                let Some(el) = self.live_el(main, k) else { return Ok(None) };
+                let (root, dialog) = self.context_of(main, &el)?;
+                // Names, roles and capabilities only: the context never needs values (R4-2 speed).
+                let (mut acq, els) = self.read_under_with(&root, false)?;
+                acq.dialog = dialog;
+                (acq, els)
+            }
+            Part::Ancestors(k) => {
+                let Some(el) = self.live_el(main, k) else { return Ok(None) };
+                return self.ancestors_of(&el).map(Some);
+            }
+            Part::Selected => return self.selected_in(main).map(Some),
+        };
+        self.remember(main, &acq.nodes, &els, false);
+        Ok(Some(acq))
+    }
+
+    /// The elements of `main` whose SelectionItem.IsSelected is true: one FindAll call.
+    pub(crate) fn selected_in(&self, main: Hwnd) -> Result<Acquired, String> {
+        let start = Instant::now();
+        let mut acq = Acquired::default();
+        unsafe {
+            let root = self
+                .auto
+                .ElementFromHandle(HWND(main as *mut core::ffi::c_void))
+                .map_err(|e| format!("root: {e}"))?;
+            let view = self.auto.ControlViewCondition().map_err(|e| e.to_string())?;
+            let sel = self
+                .auto
+                .CreatePropertyCondition(UIA_SelectionItemIsSelectedPropertyId, &Var::boolean(true).0)
+                .map_err(|e| e.to_string())?;
+            let cond = self.auto.CreateAndCondition(&view, &sel).map_err(|e| e.to_string())?;
+            acq.uia_calls = 1;
+            if let Some(all) =
+                opt(root.FindAllBuildCache(TreeScope_Descendants, &cond, &self.req_element)).map_err(|e| format!("selection: {e}"))?
+            {
+                for i in 0..all.Length().map_err(|e| e.to_string())? {
+                    let e = all.GetElement(i).map_err(|e| e.to_string())?;
+                    acq.nodes.push(self.extract(&e, 0));
+                }
+            }
+        }
+        acq.total_us = start.elapsed().as_micros() as u64;
+        Ok(acq)
+    }
+
+    /// `el` and its ancestors up to the top-level root, nearest first. A failed parent read makes
+    /// the chain partial.
+    fn ancestors_of(&self, el: &IUIAutomationElement) -> Result<Acquired, String> {
+        let start = Instant::now();
+        let mut acq = Acquired::default();
+        unsafe {
+            let desktop = self.auto.GetRootElement().map_err(|e| e.to_string())?;
+            let fresh = el.BuildUpdatedCache(&self.req_element).map_err(|e| format!("element: {e}"))?;
+            acq.nodes.push(self.extract(&fresh, 0));
+            let mut cur = fresh;
+            // R6-10: the chain is complete only when the walk positively reached the desktop (or
+            // the top of the tree). A failed comparison or a walk that ran out of steps leaves it
+            // partial, so neither a click owner nor the passive drag fallback is taken from it.
+            let mut reached = false;
+            for _ in 0..24 {
+                acq.uia_calls += 1;
+                let p = match opt(self.walker.GetParentElementBuildCache(&cur, &self.req_element)) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => {
+                        reached = true;
+                        break;
+                    }
+                    Err(_) => break,
+                };
+                match self.auto.CompareElements(&p, &desktop).map(|b| b.as_bool()) {
+                    Ok(true) => {
+                        reached = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
+                acq.nodes.push(self.extract(&p, 0));
+                cur = p;
+            }
+            acq.partial |= !reached;
+        }
+        acq.total_us = start.elapsed().as_micros() as u64;
+        Ok(acq)
+    }
+
+    /// The form or dialog `el` sits in (`Part::Context`): its ancestors up to the top-level root,
+    /// then the nearest window among them that is not the root (a dialog), else two levels up.
+    fn context_of(&self, main: Hwnd, el: &IUIAutomationElement) -> Result<(IUIAutomationElement, bool), String> {
+        unsafe {
+            let desktop = self.auto.GetRootElement().map_err(|e| e.to_string())?;
+            let mut chain: Vec<(IUIAutomationElement, i32)> = Vec::new();
+            let mut cur = el.clone();
+            // R6-3: the walk must positively reach the desktop (or the top of the tree). A failed
+            // comparison, an unreadable ancestor role or a walk that runs out of steps is unknown
+            // context, never a complete one: the caller then asks before a submission.
+            let mut reached = false;
+            for _ in 0..32 {
+                let p = match opt(self.walker.GetParentElementBuildCache(&cur, &self.req_element)) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => {
+                        reached = true;
+                        break;
+                    }
+                    Err(e) => return Err(format!("parent: {e}")),
+                };
+                let is_desktop = self.auto.CompareElements(&p, &desktop).map(|b| b.as_bool());
+                #[cfg(feature = "test-control")]
+                let is_desktop = if std::env::var_os("SKYCLIMB_TEST_FAIL_CONTEXT_COMPARE").is_some() {
+                    Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_4005u32 as i32)))
+                } else {
+                    is_desktop
+                };
+                match is_desktop {
+                    Ok(true) => {
+                        reached = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(e) => return Err(format!("context: comparing an ancestor with the desktop failed: {e}")),
+                }
+                let ct = p
+                    .CachedControlType()
+                    .map(|c| c.0)
+                    .map_err(|e| format!("context: an ancestor's control type could not be read: {e}"))?;
+                chain.push((p.clone(), ct));
+                cur = p;
+            }
+            if !reached {
+                return Err("context: the ancestors were not walked to the desktop within the limit".into());
+            }
+            // The last ancestor is the top-level root; a window below it is a dialog or a modal surface.
+            let below_root = chain.len().saturating_sub(1);
+            if let Some((d, _)) = chain[..below_root].iter().find(|(_, ct)| *ct == UIA_WindowControlTypeId.0) {
+                return Ok((d.clone(), true));
+            }
+            // The top-level root itself is a dialog when it is another window than `main` (an owned
+            // dialog), a dialog class, or an owned window.
+            if let Some((root, _)) = chain.last() {
+                let rh = root.CurrentNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0);
+                if rh == 0 || rh != main || win32::class_name(rh) == "#32770" || win32::owner(rh) != 0 {
+                    return Ok((root.clone(), true));
+                }
+            }
+            match chain.get(1).or(chain.first()) {
+                Some((f, _)) => Ok((f.clone(), false)),
+                None => Ok((el.clone(), false)),
+            }
+        }
+    }
+
+    /// Current state of one remembered element: one or two cross-process calls.
+    pub fn refresh(&self, main: Hwnd, key: &ElKey) -> Fresh {
+        match self.live_el(main, key) {
+            None => Fresh::NotCached,
+            Some(el) => self.refresh_el(&el, key),
+        }
+    }
+
+    fn refresh_el(&self, el: &IUIAutomationElement, key: &ElKey) -> Fresh {
+        unsafe {
+            match el.BuildUpdatedCache(&self.req_element) {
+                Ok(u) => {
+                    let mut n = self.extract(&u, 0);
+                    if n.runtime_id != key.0 || n.control_type != key.1 {
+                        return Fresh::Gone;
+                    }
+                    // Same password rule as a full read: the value only if this response says IsPassword is false.
+                    if n.has_value
+                        && !n.password
+                        && let Ok(v) = u.BuildUpdatedCache(&self.req_value)
+                    {
+                        n.value = value_if_not_password(&v);
+                    }
+                    Fresh::Node(n)
+                }
+                Err(e) if e.code().0 as u32 == UIA_E_ELEMENTNOTAVAILABLE => Fresh::Gone,
+                Err(e) => Fresh::Error(e.to_string()),
+            }
+        }
+    }
+
+    fn live_el(&self, main: Hwnd, key: &ElKey) -> Option<IUIAutomationElement> {
+        self.live.borrow().get(&main)?.get(key)?.clone()
+    }
+
+    /// Keeps the live element of every uniquely keyed node. `replace` drops what was remembered for `main`.
+    fn remember(&self, main: Hwnd, nodes: &[Node], els: &[IUIAutomationElement], replace: bool) {
+        if nodes.len() != els.len() {
+            return;
+        }
+        let mut fresh: HashMap<ElKey, Option<IUIAutomationElement>> = HashMap::with_capacity(nodes.len());
+        for (n, el) in nodes.iter().zip(els) {
+            if n.runtime_id.is_empty() {
+                continue;
+            }
+            fresh
+                .entry((n.runtime_id.clone(), n.control_type))
+                .and_modify(|e| *e = None)
+                .or_insert_with(|| Some(el.clone()));
+        }
+        let mut live = self.live.borrow_mut();
+        live.retain(|h, _| win32::is_window(*h));
+        let m = live.entry(main).or_default();
+        if replace {
+            *m = fresh;
+        } else {
+            m.extend(fresh);
+        }
     }
 
     fn dispatch(&self, el: &IUIAutomationElement, p: Pattern) -> Dispatch {
@@ -724,6 +1461,8 @@ impl Uia {
             Expand(IUIAutomationExpandCollapsePattern, bool),
             SetValue(IUIAutomationValuePattern, String),
             Focus,
+            ScrollItem(IUIAutomationScrollItemPattern),
+            Scroll(IUIAutomationScrollPattern, ScrollDir),
         }
         let call = match &p {
             Pattern::Invoke => get(el, UIA_InvokePatternId, "Invoke").map(Call::Invoke),
@@ -739,11 +1478,28 @@ impl Uia {
                 })
             }
             Pattern::Focus => Ok(Call::Focus),
+            Pattern::ScrollIntoView => get(el, UIA_ScrollItemPatternId, "ScrollItem").map(Call::ScrollItem),
+            Pattern::Scroll(d) => get(el, UIA_ScrollPatternId, "Scroll").map(|x| Call::Scroll(x, *d)),
         };
         let call = match call {
             Ok(c) => c,
             Err(why) => return Dispatch::NotSent(why),
         };
+        // A test build can make getting the pattern slow, so a check can trip STOP meanwhile.
+        #[cfg(feature = "test-control")]
+        if let Some(ms) = std::env::var("SKYCLIMB_TEST_PATTERN_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        // R3-3B: the last thing before the COM call. Getting the pattern can take seconds in a slow
+        // app; a stop (or a stop and a resume) in that time keeps the call from going out.
+        match STOP_BOUND.with(|b| b.get()) {
+            Some(expect) if crate::stopcell::ok(expect) => {}
+            Some(expect) => return Dispatch::NotSent(crate::stopcell::refusal(expect)),
+            None => return Dispatch::NotSent("this call is not bound to a stop generation, so nothing was sent".into()),
+        }
         let t = Instant::now();
         let r = unsafe {
             match &call {
@@ -754,6 +1510,18 @@ impl Uia {
                 Call::Expand(x, false) => x.Collapse(),
                 Call::SetValue(x, v) => x.SetValue(&BSTR::from(v.as_str())),
                 Call::Focus => el.SetFocus(),
+                Call::ScrollItem(x) => x.ScrollIntoView(),
+                Call::Scroll(x, d) => {
+                    let (no, inc, dec) = (ScrollAmount_NoAmount, ScrollAmount_LargeIncrement, ScrollAmount_LargeDecrement);
+                    match d {
+                        ScrollDir::Up => x.Scroll(no, dec),
+                        ScrollDir::Down => x.Scroll(no, inc),
+                        ScrollDir::Left => x.Scroll(dec, no),
+                        ScrollDir::Right => x.Scroll(inc, no),
+                        ScrollDir::Top => x.SetScrollPercent(UIA_ScrollPatternNoScroll, 0.0),
+                        ScrollDir::Bottom => x.SetScrollPercent(UIA_ScrollPatternNoScroll, 100.0),
+                    }
+                }
             }
         };
         Dispatch::Sent {
@@ -1116,7 +1884,49 @@ impl Uia {
     }
 }
 
-/// Up to this many value-capable elements, values are fetched one element at a time.
+/// What `Uia::element_at` found.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Pointed {
+    /// The top-level window under the point.
+    pub top: Hwnd,
+    /// The element under the point, then its ancestors, nearest first.
+    pub chain: Vec<Node>,
+    /// Found by searching windows rather than by hit testing (over the overlay, or a covered test point).
+    pub searched: bool,
+}
+
+/// A SAFEARRAY of doubles (left, top, width, height per rect) to rects; the array is destroyed.
+fn doubles_to_rects(sa: *mut SAFEARRAY) -> Vec<[i32; 4]> {
+    let mut out = Vec::new();
+    if sa.is_null() {
+        return out;
+    }
+    unsafe {
+        let n = match (SafeArrayGetLBound(sa, 1), SafeArrayGetUBound(sa, 1)) {
+            (Ok(lo), Ok(hi)) if hi >= lo && SafeArrayGetDim(sa) == 1 => (hi - lo + 1) as usize,
+            _ => 0,
+        };
+        let mut data: *mut core::ffi::c_void = std::ptr::null_mut();
+        if n > 0 && n <= 4 * 1024 && SafeArrayAccessData(sa, &mut data).is_ok() {
+            let lock = ArrayLock(sa);
+            if !data.is_null() {
+                // SAFETY: a one-dimensional array of n doubles (VT_R8), locked until `lock` drops.
+                let v = std::slice::from_raw_parts(data as *const f64, n);
+                for q in v.as_chunks::<4>().0 {
+                    let (l, t) = (q[0].round() as i32, q[1].round() as i32);
+                    out.push([l, t, l + q[2].round() as i32, t + q[3].round() as i32]);
+                }
+            }
+            drop(lock);
+        }
+        let _ = windows::Win32::System::Ole::SafeArrayDestroy(sa);
+    }
+    out
+}
+
+/// Up to this many value-capable elements, values are fetched one element at a time. Measured on
+/// the guide's test window (156 nodes, 8 values): 8 element calls cost less than one filtered
+/// subtree call, which walks the whole tree again.
 const PER_ELEMENT_VALUES: usize = 64;
 
 /// The cached value, only if the same response says IsPassword is false.
@@ -1212,6 +2022,21 @@ pub struct Worker {
 pub enum RunError {
     Timeout,
     WorkerGone,
+    /// The user stopped while the call was in flight; the worker process was killed.
+    Stopped,
+}
+
+/// Runs `f` with a UIA client on the calling thread (the worker process's main thread), after COM
+/// is initialised as MTA. COM is uninitialised when `f` returns.
+pub fn run_here<R>(connection_ms: u32, transaction_ms: u32, f: impl FnOnce(&Uia) -> R) -> Result<R, String> {
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+        .ok()
+        .map_err(|e| format!("CoInitializeEx: {e}"))?;
+    let _com = ComGuard;
+    let uia = Uia::new(connection_ms, transaction_ms)?;
+    let r = f(&uia);
+    drop(uia);
+    Ok(r)
 }
 
 impl Worker {

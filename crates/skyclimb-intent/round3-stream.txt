@@ -1,0 +1,30 @@
+u01	state	state:maximize window:current	4	maximum the active window	0,110,0,320
+u02	focus	window:{named:slack}	4	go back to slack	0,240,0,180
+u03	move	monitor:{number:3}	5	move teams to screen three	0,190,0,0,319
+u04	snap	zone:right_third	6	snap firefox to the right third	0,0,0,0,310,200
+u05	tile	pair:[{named:word},{named:outlook}]	10	put word on the left and outlook on the right	0,0,0,0,325,0,0,0,0,350
+u06	control	action:cancel	3	cancel cancel please	210,120,0
+u07	close	window:{named:edge}	3	exit microsoft edge	0,360,400
+u08	launch	app:notepad plus plus	6	kindly fire up notepad plus plus	0,0,0,340,0,270
+u09	key	chord:zoomin	5	zoom in a bit please	0,330,0,0,400
+u10	scroll	direction:down amount:little	6	scrawl down a little bit more	0,200,0,0,250,0
+u11	swap	first:{named:word} second:{named:terminal}	6	switch places of word and terminal	0,0,0,240,0,250
+u12	undo_layout		6	kindly undo the last layout change	0,0,0,0,220,250
+u13	state	window:{ordinal:5} state:minimize	4	minimize the fifth window	0,0,300,360
+u14	snap	zone:top	6	put teams on the top half	0,0,0,0,360,190
+u15	focus	window:{named:vscode}	5	switch to visual studio code	0,0,0,200,220
+u16	-		99	restore this window from a previous session	0,0,319,0,0,0,0
+u17	-		99	restore the window with the green icon	0,0,330,0,0,0,0
+u18	-		99	open microsoft excel after the call	0,0,400,0,0,0
+u19	-		99	stop recording audio	150,0,0
+u20	-		99	wait for outlook to load	350,0,0,0,0
+u21	-		99	snap word right no left	0,0,300,0,0
+u22	-		99	maximize spotify actually leave it	0,185,0,0,0
+u23	-		99	move the second window to the laptop screen	0,0,0,390,0,0,0,0
+u24	-		99	put teams on the right side of my presentation	0,0,0,0,240,350,0,0,0
+u25	-		99	switch to word and then undo that	0,0,160,0,300,0,0
+u26	-		99	paste it into the browser	0,380,0,0,0
+u27	-		99	exit chrome after i log out	0,375,0,0,0,0
+u28	-		99	scroll all the way up to the header	0,0,0,0,400,0,0,0
+u29	-		99	tile all windows except discord	0,0,195,0,0
+u30	-		99	put this window on top for the meeting	0,0,0,0,350,0,0,0

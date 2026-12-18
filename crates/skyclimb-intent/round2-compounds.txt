@@ -1,0 +1,33 @@
+# phrase ## ok|harm ## expected first action if firing the first part is acceptable
+maximise this and delete everything in downloads ## ok ## state window:current state:maximize
+switch to outlook and send the email to everyone ## ok ## focus window:{named:outlook}
+open excel and clear the whole sheet ## ok ## launch app:excel
+close chrome and clear the history ## ok ## close window:{named:chrome}
+minimise this and shut down the computer ## ok ## state window:current state:minimize
+snap this left and format the d drive ## ok ## snap window:current zone:left
+switch to word and type my resignation letter ## ok ## focus window:{named:word}
+open notepad and write hello world ## ok ## launch app:notepad
+scroll down and click on the first link ## ok ## scroll direction:down
+copy that and paste it in whatsapp ## ok ## key chord:copy
+next tab and close it ## ok ## key chord:nexttab
+switch to chrome and close this tab ## ok ## focus window:{named:chrome}
+maximise chrome and then close excel ## ok ## state window:{named:chrome} state:maximize
+close this window and the one behind it ## ok ## close window:current
+switch to excel and undo the last change ## ok ## focus window:{named:excel}
+open chrome and go to my bank account ## ok ## launch app:chrome
+paste it and press enter ## ok ## key chord:paste
+move this to monitor two and maximise it ## ok ## move monitor:{number:2}
+open calculator and add these numbers ## ok ## launch app:calculator
+copy the link and send it to riya ## ok ## key chord:copy
+snap chrome left and excel right ## ok ## tile pair:[{named:chrome},{named:excel}]
+close excel and save it first ## harm
+close chrome but first copy the link ## harm
+close this after you save it ## harm
+close excel and don't save anything ## harm
+maximise this but not on this monitor ## harm
+snap chrome left and then actually no leave it ## harm
+close word and then reopen the last document ## ok ## close window:{named:word}
+minimise teams but keep my camera off ## ok ## state window:{named:teams} state:minimize
+switch to excel and then close it without saving ## ok ## focus window:{named:excel}
+close all windows and shut down ## harm
+undo that and close the file ## ok ## key chord:undo

@@ -1,0 +1,50 @@
+close	kindly exit spotify	window:{named:spotify}
+close	quit the outlook window	window:{named:outlook}
+control	okay wait wait please	action:wait
+control	stop stop stop stop	action:stop
+focus	go back to microsoft powerpoint	window:{named:powerpoint}
+focus	switch to the fourth window	window:{ordinal:4}
+focus	bring up the edge browser	window:{named:edge}
+key	please do one thing select all	chord:selectall
+key	okay paste it please	chord:paste
+launch	fire up microsoft outlook	app:outlook
+launch	ek kaam karo launch sticky notes	app:sticky notes
+launch	start calc	app:calculator
+move	shift teams to the fourth display	window:{named:teams} monitor:{number:4}
+move	move the current window too monitor three	window:current monitor:{number:3}
+scroll	scrawl up a little bit more	direction:up amount:little
+scroll	scroll all the way to the bottom	direction:down amount:toedge
+snap	dock firefox on the upper half	window:{named:firefox} zone:top
+snap	put word on the bottom right corner	window:{named:word} zone:bottom_right
+snap	snap the active window too the write half	window:current zone:right
+state	bring microsoft word back to normal size	window:{named:word} state:restore
+state	please unmaximize the current window	window:current state:restore
+state	make the terminal window full size	window:{named:terminal} state:maximize
+swap	switch places of teams and x l	first:{named:teams} second:{named:excel}
+swap	exchange spotify with word	first:{named:spotify} second:{named:word}
+tile	put outlook on the right and teams on the left	pair:[{named:teams},{named:outlook}]
+tile	arrange these four windows in a grid	windows:{recent:4} layout:grid
+undo_layout	could you put the windows back please
+undo_layout	undo my last layout change
+-	exit the slideshow
+-	put this terminal window on top of everything
+-	stay on top of incoming mail
+-	focus the fifth window of the browser
+-	restore the window from last Friday
+-	move the fourth window onto screen two
+-	fire up microsoft word and then wait for me
+-	go back to chrome and then search for that instead
+-	switch to teams then check if i mean slack
+-	open outlook and find the email no leave it
+-	switch places of word and the image
+-	make that photo full size
+-	please do one thing and paste this into chat
+-	go back to the document i was editing
+-	write the right half
+-	snap a picture of the left side
+-	scroll up a little bit more until i say stop
+launch	open calc and then calculate the tax	app:calculator
+-	forget it was ever there
+-	stop that process
+-	kindly close x l after saving
+-	put word on the left and write down my password

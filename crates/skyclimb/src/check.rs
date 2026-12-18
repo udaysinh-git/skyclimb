@@ -1,5 +1,6 @@
 //! `mcp-check`: speaks MCP over stdio to a child `skyclimb serve`, the way Claude Code would, and
-//! drives only windows this command launched (Calculator, then a Notepad scratch tab).
+//! drives only windows this command launched: Calculator, Character Map, the crate's own test window
+//! and, only with `--notepad`, a Notepad scratch tab.
 //!
 //! With `--pointer a,b,c` the Calculator flow runs once per pointer mode, each against a fresh server and
 //! a fresh Calculator, while a sampler checks that the real pointer and the foreground window are left alone.
@@ -8,15 +9,40 @@
 //! lines that mention our scratch file or the text we wrote are printed, the rest are counted.
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// `mcp-check --in-process`: every server this check starts runs UI Automation on a thread.
+static IN_PROCESS: AtomicBool = AtomicBool::new(false);
+
+/// Live cases a flow did not run, with why. Printed in the summary; in an unlocked session any of
+/// them fails the run, so a skip can never pass for a pass.
+static SKIPPED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Records a live case that did not run.
+pub fn skip(why: impl Into<String>) {
+    let why = why.into();
+    println!("  [SKIPPED] {why}");
+    SKIPPED.lock().unwrap_or_else(|e| e.into_inner()).push(why);
+}
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+#[path = "check_extras.rs"]
+mod extras;
+#[path = "check_features.rs"]
+mod features;
+#[path = "check_guide.rs"]
+mod guide;
+#[path = "check_hang.rs"]
+mod hang;
+#[path = "check_safety.rs"]
+mod safety;
 
 use crate::apps;
 use crate::mutate;
@@ -37,13 +63,49 @@ struct Reply {
     wall: Duration,
 }
 
+/// This run's pairing secret, made once and set for every pipe message the checks send.
+pub fn check_pair() -> String {
+    static PAIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PAIR.get_or_init(|| {
+        let s = crate::sys::win32::random_hex32();
+        crate::sys::pipe::set_pair(Some(s.clone()));
+        s
+    })
+    .clone()
+}
+
+/// Ends the engine's stop the way the pop-up does: `resume` naming the stop it ends.
+pub fn resume(pipe_name: &str) -> Result<String, String> {
+    let status = crate::sys::pipe::send(pipe_name, "status")?;
+    let g = status
+        .split_whitespace()
+        .skip_while(|w| *w != "stopped")
+        .nth(1)
+        .unwrap_or("g0")
+        .to_string();
+    crate::sys::pipe::send(pipe_name, &format!("resume {g}"))
+}
+
 impl Client {
-    fn start(args: &[&str]) -> Result<Client, String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    fn start(exe: &Path, args: &[&str]) -> Result<Client, String> {
+        Client::start_env(exe, args, &[])
+    }
+
+    /// `start` with extra environment variables for the server.
+    fn start_env(exe: &Path, args: &[&str], env: &[(&str, &std::ffi::OsStr)]) -> Result<Client, String> {
+        // Every test server is paired with this run, the way the pop-up pairs with its engine: the
+        // secret goes in the environment, never on the command line, and every pipe message carries it.
+        let pair = check_pair();
         let mut child = Command::new(exe)
             .arg("serve")
+            .env("SKYCLIMB_PAIR", &pair)
+            .envs(env.iter().copied())
             .args(args)
+            .args(IN_PROCESS.load(Ordering::Relaxed).then_some("--in-process"))
             .env_remove("SKYCLIMB_POINTER")
+            .env_remove("SKYCLIMB_APPROVALS")
+            .env_remove("SKYCLIMB_MODE")
+            .env_remove("SKYCLIMB_STOP_KEY")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -169,6 +231,99 @@ fn find_ref(outline: &str, role: &str, name: Option<&str>) -> Result<String, Str
     }
 }
 
+/// The ref of the one password field in an outline. Its name is never shown, only the role and mark.
+pub(crate) fn password_ref(outline: &str) -> Result<String, String> {
+    let hits: Vec<&str> = outline
+        .lines()
+        .filter_map(|l| {
+            let (r, rest) = l.trim_start().split_once(' ')?;
+            (r.starts_with('e') && rest.starts_with("edit") && rest.contains("[password]")).then_some(r)
+        })
+        .collect();
+    match hits.as_slice() {
+        [r] => Ok(r.to_string()),
+        [] => Err("no password field line".into()),
+        many => Err(format!("{} password field lines", many.len())),
+    }
+}
+
+/// Approval requests the server sent on its control pipe (`approval` events), as the pop-up gets them.
+pub(crate) struct Approvals {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+}
+
+impl Approvals {
+    pub(crate) fn start(pipe_name: &str) -> Result<Approvals, String> {
+        let rx = crate::sys::pipe::subscribe(pipe_name, "guide subscribe")?;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let v = seen.clone();
+        thread::spawn(move || {
+            while let Ok(l) = rx.recv() {
+                let Ok(j) = serde_json::from_str::<Value>(&l) else { continue };
+                if matches!(j["event"].as_str(), Some("approval" | "approval_done"))
+                    && let Ok(mut v) = v.lock()
+                {
+                    v.push(j);
+                }
+            }
+        });
+        Ok(Approvals { seen })
+    }
+
+    /// The `approval` event for request `id` (waits up to 2 s for it).
+    pub(crate) fn event(&self, id: &str) -> Option<Value> {
+        let t = Instant::now();
+        loop {
+            let hit = self
+                .seen
+                .lock()
+                .ok()
+                .and_then(|v| v.iter().find(|e| e["event"] == "approval" && e["id"].as_str() == Some(id)).cloned());
+            if hit.is_some() || t.elapsed() > Duration::from_secs(2) {
+                return hit;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Whether an `approval_done` event with `state` arrived for `id` (waits up to 2 s).
+    pub(crate) fn done(&self, id: &str, state: &str) -> bool {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(2) {
+            let hit = self.seen.lock().is_ok_and(|v| {
+                v.iter()
+                    .any(|e| e["event"] == "approval_done" && e["id"].as_str() == Some(id) && e["state"].as_str() == Some(state))
+            });
+            if hit {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// Approves `id` the way the pop-up does: with the request's nonce from its event.
+    pub(crate) fn approve(&self, pipe_name: &str, id: &str) -> Result<String, String> {
+        let nonce = self
+            .event(id)
+            .and_then(|e| e["nonce"].as_str().map(String::from))
+            .ok_or_else(|| format!("no approval event for {id}"))?;
+        let r = crate::sys::pipe::send(pipe_name, &format!("approve {id} {nonce}"))?;
+        println!("pipe approve {id} (with nonce): {r}");
+        Ok(r)
+    }
+}
+
+/// Where a test window goes: on the secondary monitor at x=2560 when there is one, `dx` to the right
+/// of the first window's place.
+pub(crate) fn spot(dx: i32) -> (i32, i32) {
+    let mons = skyclimb_overlay::diag::monitors();
+    match mons.iter().find(|m| m.rect.left == 2560) {
+        Some(m) => (m.rect.left + 60 + dx, m.rect.top + 80),
+        None => (60 + dx, 60),
+    }
+}
+
 fn ms(d: Duration) -> String {
     format!("{:.1}", d.as_secs_f64() * 1000.0)
 }
@@ -241,14 +396,19 @@ fn watch(server_pid: u32, stop: Arc<AtomicBool>) -> thread::JoinHandle<Watch> {
     })
 }
 
-/// Pointer lines of the newest `runs/*-serve.jsonl` (written by the child with `--log`).
-fn pointer_summary() -> Option<String> {
-    let newest = std::fs::read_dir("runs")
+/// The newest `runs/*-serve.jsonl` (written by a child started with `--log`).
+fn newest_serve_log() -> Option<PathBuf> {
+    std::fs::read_dir("runs")
         .ok()?
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().ends_with("-serve.jsonl"))
-        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())?;
-    let text = std::fs::read_to_string(newest.path()).ok()?;
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .map(|e| e.path())
+}
+
+/// Pointer lines of one server log.
+fn pointer_summary(log: Option<&Path>) -> Option<String> {
+    let text = std::fs::read_to_string(log?).ok()?;
     let mut out = String::new();
     for l in text.lines() {
         let v: Value = serde_json::from_str(l).ok()?;
@@ -272,15 +432,21 @@ fn pointer_summary() -> Option<String> {
     Some(out)
 }
 
-fn start_client(mode: Mode) -> Result<(Client, Vec<Timed>), String> {
+fn start_client(exe: &Path, mode: Mode, quiet: bool) -> Result<(Client, Vec<Timed>), String> {
     let mut timings = Vec::new();
-    let mut c = Client::start(&["--log", "--pointer", mode.name()])?;
+    let mut c = Client::start(exe, &["--log", "--pointer", mode.name()])?;
     let init = c.request(
         "initialize",
         json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mcp-check","version":"0"}}),
     )?;
     timings.push(timed("initialize", init.wall));
     let instr = init.result["instructions"].as_str().unwrap_or_default();
+    c.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+    let list = c.request("tools/list", json!({}))?;
+    timings.push(timed("tools/list", list.wall));
+    if quiet {
+        return Ok((c, timings));
+    }
     println!(
         "initialize: {} ms, response {} bytes; instructions {} bytes, {} words (~{} tokens)",
         ms(init.wall),
@@ -289,9 +455,6 @@ fn start_client(mode: Mode) -> Result<(Client, Vec<Timed>), String> {
         instr.split_whitespace().count(),
         instr.len().div_ceil(4)
     );
-    c.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
-    let list = c.request("tools/list", json!({}))?;
-    timings.push(timed("tools/list", list.wall));
     let tools_json = list.result.to_string();
     println!(
         "tools/list: {} ms, response line {} bytes, result {} bytes (~{} tokens), tools: {}",
@@ -304,47 +467,95 @@ fn start_client(mode: Mode) -> Result<(Client, Vec<Timed>), String> {
             .map(|a| a.iter().filter_map(|t| t["name"].as_str()).collect::<Vec<_>>().join(","))
             .unwrap_or_default()
     );
+    if let Some(tools) = list.result["tools"].as_array() {
+        for t in tools {
+            println!("  {:<9} {:>4} bytes", t["name"].as_str().unwrap_or("?"), t.to_string().len());
+        }
+    }
     Ok((c, timings))
 }
 
+pub struct Opts {
+    pub notepad: bool,
+    pub modes: Vec<Mode>,
+    pub gap: Duration,
+    /// Another skyclimb.exe whose `act` is timed on the same flows, for before/after numbers.
+    pub baseline: Option<PathBuf>,
+    /// calc, charmap, testwin, features, hang, extras, guide (default: all).
+    pub flows: Vec<String>,
+    /// Start every server with `--in-process`.
+    pub in_process: bool,
+}
+
 /// `gap`: pause before each act, standing in for the agent's think time between calls.
-pub fn run(notepad: bool, modes: &[Mode], gap: Duration) -> Result<(), String> {
-    let modes = if modes.is_empty() { &[Mode::Off][..] } else { modes };
+pub fn run(o: Opts) -> Result<(), String> {
+    let modes = if o.modes.is_empty() { vec![Mode::Off] } else { o.modes.clone() };
+    IN_PROCESS.store(o.in_process, Ordering::Relaxed);
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let want = |f: &str| o.flows.is_empty() || o.flows.iter().any(|x| x == f);
     let ts_before = tab_state();
-    if notepad {
+    // The window that was in front, put back at the end where Windows allows (only its handle is
+    // kept; nothing of it is read).
+    let fg_before = win32::foreground();
+    if o.notepad {
         println!("notepad TabState before: {} files, {} bytes", ts_before.0, ts_before.1);
     }
     let mut runs: Vec<(Mode, Vec<Timed>, Watch, Option<String>)> = Vec::new();
-    let mut result = Ok(());
+    let mut failures: Vec<String> = Vec::new();
     for (i, &mode) in modes.iter().enumerate() {
         println!();
         println!("===== pointer {} =====", mode.name());
-        let (mut c, mut timings) = start_client(mode)?;
+        let (mut c, mut timings) = start_client(&exe, mode, false)?;
+        // This server's own log (a baseline server started later writes another one).
+        let log = newest_serve_log();
         let stop = Arc::new(AtomicBool::new(false));
         let watcher = watch(c.child.id(), stop.clone());
-        let calc = calculator_flow(&mut c, &mut timings, gap);
-        if let Err(e) = &calc {
-            println!("[calculator] FAILED: {e}");
+        let first = i == 0;
+        let base = if first { o.baseline.as_deref() } else { None };
+        let mut flows: Vec<(&str, Result<(), String>)> = Vec::new();
+        if want("calc") {
+            flows.push(("calculator", calculator_flow(&mut c, &mut timings, o.gap, base)));
         }
-        let note = if notepad && i == 0 {
+        if first && want("charmap") {
+            flows.push(("charmap", charmap_flow(&mut c, &mut timings)));
+        }
+        if first && want("testwin") {
+            flows.push(("testwin", testwin_flow(&mut c, &mut timings, base)));
+        }
+        if first && want("features") {
+            flows.push(("features", features::run(&exe)));
+        }
+        if first && want("hang") {
+            flows.push(("hang", hang::run(&exe, o.in_process)));
+        }
+        if first && want("extras") {
+            flows.push(("extras", extras::run(&exe)));
+        }
+        if first && want("guide") {
+            flows.push(("guide", guide::run(&exe)));
+        }
+        if first && want("safety") {
+            flows.push(("safety", safety::run(&exe)));
+        }
+        if first && o.notepad {
             let worker = Worker::spawn(2000, 5000)?;
-            notepad_flow(&mut c, &worker, &mut timings)
-        } else {
-            Ok(())
-        };
-        if let Err(e) = &note {
-            println!("[notepad] FAILED: {e}");
+            flows.push(("notepad", notepad_flow(&mut c, &worker, &mut timings)));
+        }
+        for (name, r) in &flows {
+            if let Err(e) = r {
+                println!("[{name}] FAILED: {e}");
+                failures.push(format!("{name}: {e}"));
+            }
         }
         c.stop();
         stop.store(true, Ordering::Relaxed);
         let w = watcher.join().unwrap_or_default();
-        runs.push((mode, timings, w, pointer_summary()));
-        result = result.and(calc).and(note);
+        runs.push((mode, timings, w, pointer_summary(log.as_deref())));
         // The server log name has one-second resolution; keep runs in separate files.
         thread::sleep(Duration::from_millis(1100));
     }
 
-    if notepad {
+    if o.notepad {
         let ts_after = tab_state();
         println!("notepad TabState after: {} files, {} bytes", ts_after.0, ts_after.1);
     }
@@ -360,7 +571,7 @@ pub fn run(notepad: bool, modes: &[Mode], gap: Duration) -> Result<(), String> {
                 .as_ref()
                 .map(|(e, p)| format!("   engine {e}{}", if p.is_empty() { String::new() } else { format!(", +ptr {p}") }))
                 .unwrap_or_default();
-            println!("  {:<34} {:>8} ms{extra}", t.name, ms(t.wall));
+            println!("  {:<44} {:>8} ms{extra}", t.name, ms(t.wall));
         }
         println!(
             "  watch: {} samples, foreground on a skyclimb window in {}, foreground changes {}, real cursor changes {}",
@@ -389,11 +600,125 @@ pub fn run(notepad: bool, modes: &[Mode], gap: Duration) -> Result<(), String> {
             println!();
         }
     }
-    result
+    if fg_before != 0 && win32::foreground() != fg_before && win32::is_window(fg_before) && !win32::session_locked() {
+        let r = skyclimb_winops::focus(fg_before);
+        println!(
+            "\nforeground put back: {}",
+            if win32::foreground() == fg_before {
+                "yes".to_string()
+            } else {
+                format!("no ({:?})", r.status)
+            }
+        );
+    }
+    let skipped = std::mem::take(&mut *SKIPPED.lock().unwrap_or_else(|e| e.into_inner()));
+    let locked = win32::session_locked();
+    println!(
+        "\n== summary: {} flow(s) failed, {} live case(s) skipped{} ==",
+        failures.len(),
+        skipped.len(),
+        if locked { " (session locked)" } else { "" }
+    );
+    for s in &skipped {
+        println!("  SKIPPED {s}");
+    }
+    if !failures.is_empty() {
+        Err(format!("{} flow(s) failed: {}", failures.len(), failures.join("; ")))
+    } else if !skipped.is_empty() && !locked {
+        Err(format!(
+            "{} live case(s) skipped in an unlocked session: {}",
+            skipped.len(),
+            skipped.join("; ")
+        ))
+    } else {
+        Ok(())
+    }
 }
 
-fn calculator_flow(c: &mut Client, timings: &mut Vec<Timed>, gap: Duration) -> Result<(), String> {
+/// Per-step records of the newest batch in the newest server log: (step, kind, status, ms, full, part, refresh).
+fn last_batch_steps() -> Vec<(u64, String, String, f64, u64, u64, u64)> {
+    let Some(newest) = newest_serve_log() else {
+        return Vec::new();
+    };
+    let text = std::fs::read_to_string(newest).unwrap_or_default();
+    let recs: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let Some(end) = recs.iter().rposition(|v| v["op"] == "batch") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for v in recs[..end].iter().rev() {
+        if v["op"] != "batch_step" {
+            break;
+        }
+        out.push((
+            v["step"].as_u64().unwrap_or(0),
+            v["kind"].as_str().unwrap_or("?").to_string(),
+            v["status"].as_str().unwrap_or("?").to_string(),
+            v["us"].as_f64().unwrap_or(0.0) / 1000.0,
+            v["full_reads"].as_u64().unwrap_or(0),
+            v["part_reads"].as_u64().unwrap_or(0),
+            v["refreshes"].as_u64().unwrap_or(0),
+        ));
+    }
+    out.reverse();
+    if let Some(b) = recs.get(end) {
+        let reused = b["final_read_reused"].as_bool().unwrap_or(false);
+        out.push((
+            0,
+            if reused { "final read (reused)" } else { "final read" }.into(),
+            String::new(),
+            b["final_read_us"].as_f64().unwrap_or(0.0) / 1000.0,
+            1,
+            0,
+            0,
+        ));
+    }
+    out
+}
+
+fn print_step_times() {
+    for (step, kind, status, t, full, part, refresh) in last_batch_steps() {
+        if step == 0 {
+            println!("    {kind:<20} {t:>7.1} ms");
+        } else {
+            println!("    step {step:<2} {kind:<9} {status:<10} {t:>7.1} ms   reads: full {full}, part {part}, element {refresh}");
+        }
+    }
+}
+
+/// One batch call, printed and timed. Returns the result text.
+fn run_batch(c: &mut Client, timings: &mut Vec<Timed>, name: &str, w: &str, steps: Value, show_steps: bool) -> Result<String, String> {
+    let (text, err, wall) = c.tool("batch", json!({"window":w,"steps":steps}))?;
+    timings.push(timed(name, wall));
+    println!("--- batch {name}: {} ms{}", ms(wall), if err { " (error)" } else { "" });
+    println!("{}", text.trim_end());
+    if show_steps && !err {
+        print_step_times();
+    }
+    if err { Err(text) } else { Ok(text) }
+}
+
+fn expect_ok(problems: &mut Vec<String>, name: &str, text: &str, want: &str) {
+    if !text.lines().next().unwrap_or("").starts_with(want) {
+        problems.push(format!("{name}: expected {want}"));
+    }
+}
+
+fn headline(text: &str) -> &str {
+    text.lines().next().unwrap_or("").split(' ').next().unwrap_or("")
+}
+
+/// The calculator flow: one batch of six clicks and an assert, then the same six clicks as acts,
+/// then (with `baseline`) the six acts again through the other build.
+fn calculator_flow(c: &mut Client, timings: &mut Vec<Timed>, gap: Duration, baseline: Option<&Path>) -> Result<(), String> {
     println!();
+    if win32::session_locked() {
+        return Err(
+            "not run: the session is locked, and UWP apps such as Calculator get no window content \
+                    then; run again unlocked"
+                .into(),
+        );
+    }
     println!("[calculator] launching");
     let target = apps::calculator();
     let launched = apps::launch(&target)?;
@@ -419,13 +744,23 @@ fn calculator_flow(c: &mut Client, timings: &mut Vec<Timed>, gap: Duration) -> R
             outline.len(),
             outline.len().div_ceil(4)
         );
-        println!("{}", outline.trim_end());
+        const KEYS: [&str; 6] = ["Four", "Two", "Plus", "One", "Seven", "Equals"];
+        let refs = KEYS
+            .iter()
+            .map(|n| find_ref(&outline, "button", Some(n)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut steps: Vec<Value> = refs.iter().map(|r| json!({"op":"click","ref":r})).collect();
+        steps.push(json!({"op":"assert","that":{"text":"Display is 59"}}));
+        let text = run_batch(c, timings, "calc batch: 4 2 + 1 7 = assert 59", &w, Value::Array(steps), true)?;
+        let batch_ok = headline(&text) == "VERIFIED";
+        let batch_wall = timings.last().map(|t| t.wall).unwrap_or_default();
 
-        let mut display: Option<String> = None;
-        for name in ["Two", "Plus", "Three", "Equals"] {
-            let r = find_ref(&outline, "button", Some(name))?;
+        let mut act_total = Duration::ZERO;
+        let mut display = None;
+        for (name, r) in KEYS.iter().zip(&refs) {
             thread::sleep(gap);
             let (diff, err, wall) = c.tool("act", json!({"window":w,"ref":r,"op":"click"}))?;
+            act_total += wall;
             timings.push(Timed {
                 name: format!("act click {name}"),
                 wall,
@@ -435,21 +770,359 @@ fn calculator_flow(c: &mut Client, timings: &mut Vec<Timed>, gap: Duration) -> R
             println!("{}", diff.trim_end());
             for l in diff.lines() {
                 if let Some(i) = l.find("text \"Display is") {
-                    let q = &l[i + 6..];
-                    display = Some(calculator_display(q.trim_matches('"')).to_string());
+                    display = Some(calculator_display(l[i + 6..].trim_matches('"')).to_string());
                 }
             }
         }
-        match display.as_deref() {
-            Some("5") => {
-                println!("[calculator] display from diffs: 5 (ok)");
+        println!(
+            "[calculator] batch {} ms vs six acts {} ms ({:.1}x)",
+            ms(batch_wall),
+            ms(act_total),
+            act_total.as_secs_f64() / batch_wall.as_secs_f64().max(1e-6)
+        );
+        if let Some(exe) = baseline {
+            println!("[calculator] baseline build {}: same six clicks as acts", exe.display());
+            let (mut b, _) = start_client(exe, Mode::Off, true)?;
+            let r = (|| -> Result<(), String> {
+                let (text, _, _) = b.tool("windows", json!({"filter":"calculatorapp"}))?;
+                let bw = single_window(&text)?;
+                let (outline, _, _) = b.tool("snapshot", json!({"window":bw}))?;
+                let mut total = Duration::ZERO;
+                for n in KEYS {
+                    let r = find_ref(&outline, "button", Some(n))?;
+                    let (diff, _, wall) = b.tool("act", json!({"window":bw,"ref":r,"op":"click"}))?;
+                    total += wall;
+                    timings.push(Timed {
+                        name: format!("baseline act click {n}"),
+                        wall,
+                        header: header_times(&diff),
+                    });
+                }
+                println!("[calculator] baseline six acts {} ms", ms(total));
+                Ok(())
+            })();
+            b.stop();
+            r?;
+        }
+        match (batch_ok, display.as_deref()) {
+            (true, Some("59")) => {
+                println!("[calculator] batch VERIFIED, display after the acts: 59 (ok)");
                 Ok(())
             }
-            other => Err(format!("display from diffs is {other:?}, expected 5")),
+            other => Err(format!(
+                "batch verified {}, display from act diffs {:?}, expected 59",
+                other.0, other.1
+            )),
         }
     })();
     let cr = launched.close(|_| {});
     println!("[calculator] closed: {}", cr.closed);
+    r
+}
+
+/// Character Map (stock Win32): a batch that opens the advanced view and acts on controls that do not
+/// exist when it is sent, then closes the view again. No snapshot: `find` gives the one ref it needs.
+fn charmap_flow(c: &mut Client, timings: &mut Vec<Timed>) -> Result<(), String> {
+    println!();
+    println!("[charmap] launching");
+    let target = apps::charmap();
+    let launched = apps::launch(&target)?;
+    thread::sleep(target.settle);
+    let r = (|| -> Result<(), String> {
+        let (text, err, _) = c.tool("windows", json!({"filter":"charmap.exe"}))?;
+        if err {
+            return Err(text);
+        }
+        let w = single_window(&text)?;
+        let (found, _, wall) = c.tool("find", json!({"window":w,"name":"advanced"}))?;
+        timings.push(timed("charmap find", wall));
+        println!("--- find name \"advanced\": {} ms\n{}", ms(wall), found.trim_end());
+        let text = run_batch(
+            c,
+            timings,
+            "charmap: advanced view, late-bound edit",
+            &w,
+            json!([
+                {"op":"check","target":{"role":"checkbox","name":"Advanced view"}},
+                {"op":"set","target":{"role":"edit","name":"Go to Unicode"},"value":"03A9"},
+                {"op":"wait","until":{"text":"U+03A9"}},
+                {"op":"uncheck","target":{"role":"checkbox","name":"Advanced view"},"expect":{"gone":{"role":"edit","name":"Go to Unicode"}}}
+            ]),
+            true,
+        )?;
+        if headline(&text) == "VERIFIED" {
+            Ok(())
+        } else {
+            Err("charmap batch not VERIFIED".into())
+        }
+    })();
+    let cr = launched.close(|_| {});
+    println!("[charmap] closed: {}", cr.closed);
+    r
+}
+
+/// The test window (`skyclimb test-window`, launched here): an owned modal dialog flow, then each stop
+/// condition. With `baseline`, also times a few acts against both builds.
+fn testwin_flow(c: &mut Client, timings: &mut Vec<Timed>, baseline: Option<&Path>) -> Result<(), String> {
+    println!();
+    println!("[testwin] launching");
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let at = spot(0);
+    let mut child = Command::new(&exe)
+        .arg("test-window")
+        .args(["--at", &format!("{},{}", at.0, at.1)])
+        .spawn()
+        .map_err(|e| format!("spawn test-window: {e}"))?;
+    let pid = child.id();
+    let start = Instant::now();
+    let mut hwnd = 0;
+    while hwnd == 0 && start.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(50));
+        hwnd = win32::top_level_windows()
+            .into_iter()
+            .find(|&h| {
+                win32::window_pid(h) == pid
+                    && win32::class_name(h) == crate::sys::testwin::MAIN_CLASS
+                    && win32::title(h) == crate::sys::testwin::TITLE
+                    && win32::info(h).visible
+            })
+            .unwrap_or(0);
+    }
+    let r = (|| -> Result<(), String> {
+        if hwnd == 0 {
+            return Err("test window did not appear".into());
+        }
+        let (text, err, _) = c.tool("windows", json!({"filter":crate::sys::testwin::TITLE}))?;
+        if err {
+            return Err(text);
+        }
+        let w = single_window(&text)?;
+        let mut problems = Vec::new();
+
+        // Owned modal dialog: nothing of it exists when the batch is sent.
+        let t = run_batch(
+            c,
+            timings,
+            "testwin: Save As dialog flow",
+            &w,
+            json!([
+                {"op":"click","target":{"role":"button","name":"Open dialog"},"expect":{"dialog":"Save As"}},
+                {"op":"set","target":{"role":"edit","name":"File name","within":"Save As"},"value":"Q4.pdf"},
+                {"op":"click","target":{"role":"button","name":"OK","within":"Save As"},"expect":{"dialog":"Save As","gone":true}},
+                {"op":"assert","that":{"text":"Saved Q4.pdf"}}
+            ]),
+            true,
+        )?;
+        expect_ok(&mut problems, "dialog flow", &t, "VERIFIED");
+        let t = run_batch(
+            c,
+            timings,
+            "testwin: late-bound button",
+            &w,
+            json!([
+                {"op":"click","target":{"name":"Show later"}},
+                {"op":"click","target":{"role":"button","name":"Late"},"expect":{"text":"Late clicked"}}
+            ]),
+            true,
+        )?;
+        expect_ok(&mut problems, "late-bound", &t, "VERIFIED");
+        let t = run_batch(
+            c,
+            timings,
+            "testwin: check, already checked, uncheck",
+            &w,
+            json!([
+                {"op":"check","target":{"name":"Remember"}},
+                {"op":"check","target":{"name":"Remember"}},
+                {"op":"uncheck","target":{"name":"Remember"}}
+            ]),
+            false,
+        )?;
+        expect_ok(&mut problems, "check/uncheck", &t, "VERIFIED");
+        let t = run_batch(
+            c,
+            timings,
+            "testwin: stop on ambiguity",
+            &w,
+            json!([{"op":"click","target":{"name":"Dup"}}]),
+            false,
+        )?;
+        expect_ok(&mut problems, "ambiguity", &t, "STOPPED 0/1 at step 1: ambiguous");
+        let t = run_batch(
+            c,
+            timings,
+            "testwin: stop on not_found",
+            &w,
+            json!([{"op":"click","target":{"name":"Nope"},"timeout_ms":300},{"op":"click","target":{"name":"Dup"}}]),
+            false,
+        )?;
+        expect_ok(&mut problems, "not_found", &t, "STOPPED 0/2 at step 1: not_found");
+        let t = run_batch(
+            c,
+            timings,
+            "testwin: stop on unexpected dialog",
+            &w,
+            json!([{"op":"click","target":{"name":"Confirm"}},{"op":"check","target":{"name":"Remember"}}]),
+            false,
+        )?;
+        expect_ok(&mut problems, "unexpected dialog", &t, "STOPPED 1/2 at step 2: unexpected_dialog");
+        let t = run_batch(
+            c,
+            timings,
+            "testwin: answer the dialog",
+            &w,
+            json!([{"op":"click","target":{"name":"No","within":"Confirm"},"expect":{"dialog":"Confirm","gone":true}}]),
+            false,
+        )?;
+        expect_ok(&mut problems, "answer dialog", &t, "VERIFIED");
+        let t = run_batch(
+            c,
+            timings,
+            "testwin: stop on unmet expect",
+            &w,
+            json!([{"op":"click","target":{"name":"Show later"},"expect":{"text":"never shown"},"timeout_ms":250},{"op":"click","target":{"name":"Late"}}]),
+            false,
+        )?;
+        expect_ok(&mut problems, "unmet expect", &t, "STOPPED 0/2 at step 1");
+        let t = run_batch(
+            c,
+            timings,
+            "testwin: stop on wait timeout",
+            &w,
+            json!([{"op":"wait","until":{"text":"never shown"},"timeout_ms":200}]),
+            false,
+        )?;
+        expect_ok(&mut problems, "wait timeout", &t, "STOPPED 0/1 at step 1: wait timed out");
+        let (t, err, _) = c.tool(
+            "batch",
+            json!({"window":w,"steps":vec![json!({"op":"click","target":{"name":"Late"}}); 17]}),
+        )?;
+        println!("--- batch with 17 steps: {}{}", t.trim_end(), if err { " (error)" } else { "" });
+        if !err {
+            problems.push("17 steps were accepted".into());
+        }
+        let (t, err, _) = c.tool(
+            "batch",
+            json!({"window":w,"timeout_ms":150,"steps":[{"op":"wait","until":{"text":"never shown"}},{"op":"click","target":{"name":"Late"}}]}),
+        )?;
+        println!("--- batch with timeout_ms 150:\n{}", t.trim_end());
+        if err || !t.starts_with("STOPPED") {
+            problems.push("batch time limit did not stop".into());
+        }
+
+        // find, and act on the same window with this build and the baseline.
+        let (found, _, wall) = c.tool("find", json!({"window":w,"role":"button","name":"dup"}))?;
+        println!("--- find button \"dup\": {} ms\n{}", ms(wall), found.trim_end());
+        let (outline, _, _) = c.tool("snapshot", json!({"window":w}))?;
+        // Six clicks by ref and an assert, the shape of the Calculator case: one batch, then six acts.
+        let six = |outline: &str| -> Result<Vec<(String, String, &'static str)>, String> {
+            let dups: Vec<String> = outline
+                .lines()
+                .filter(|l| l.trim_start().contains(" button \"Dup\""))
+                .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+                .collect();
+            let late = find_ref(outline, "button", Some("Late"))?;
+            let remember = find_ref(outline, "checkbox", Some("Remember"))?;
+            let search = find_ref(outline, "edit", Some("Search:"))?;
+            let subject = find_ref(outline, "edit", Some("Subject:"))?;
+            let [d1, d2] = dups.as_slice() else {
+                return Err("expected two Dup buttons".into());
+            };
+            Ok(vec![
+                ("click Dup 1".into(), d1.clone(), "click"),
+                ("click Dup 2".into(), d2.clone(), "click"),
+                ("click Late".into(), late.clone(), "click"),
+                ("click Dup 1".into(), d1.clone(), "click"),
+                ("click Dup 2".into(), d2.clone(), "click"),
+                ("click Late".into(), late, "click"),
+                ("toggle Remember".into(), remember.clone(), "toggle"),
+                ("toggle Remember".into(), remember, "toggle"),
+                ("press enter in Search".into(), search, "press:enter"),
+                ("type into Subject".into(), subject, "type:latency check"),
+            ])
+        };
+        let plan = six(&outline)?;
+        let mut steps: Vec<Value> = plan[..6].iter().map(|(_, r, _)| json!({"op":"click","ref":r})).collect();
+        steps.push(json!({"op":"assert","that":{"text":"Late clicked"}}));
+        let t = run_batch(c, timings, "testwin: six clicks by ref + assert", &w, Value::Array(steps), true)?;
+        expect_ok(&mut problems, "six clicks", &t, "VERIFIED");
+        let batch_wall = timings.last().map(|t| t.wall).unwrap_or_default();
+        let mut acts = |c: &mut Client, who: &str, w: &str, plan: &[(String, String, &str)]| -> Result<Duration, String> {
+            let mut six_total = Duration::ZERO;
+            for (k, (what, r, op)) in plan.iter().enumerate() {
+                let args = match op.split_once(':') {
+                    Some((op, value)) => json!({"window":w,"ref":r,"op":op,"value":value}),
+                    None => json!({"window":w,"ref":r,"op":op}),
+                };
+                let (diff, _, wall) = c.tool("act", args)?;
+                if k < 6 {
+                    six_total += wall;
+                }
+                let head = diff.lines().next().unwrap_or("").to_string();
+                println!("  {who:<8} act {what:<16} {:>7} ms  {head}", ms(wall));
+                timings.push(Timed {
+                    name: format!("testwin {who} act {what}"),
+                    wall,
+                    header: header_times(&diff),
+                });
+            }
+            Ok(six_total)
+        };
+        println!("--- acts on the test window");
+        let this_six = acts(c, "this", &w, &plan)?;
+        // Empty Subject again, so the baseline types into the same state.
+        if let Some((_, subject, _)) = plan.iter().find(|p| p.0 == "type into Subject") {
+            let (t, _, _) = c.tool("batch", json!({"window":w,"steps":[{"op":"set","ref":subject,"value":""}]}))?;
+            println!("  cleared Subject: {}", t.lines().next().unwrap_or(""));
+        }
+        println!(
+            "[testwin] six clicks: batch {} ms vs six acts {} ms ({:.1}x)",
+            ms(batch_wall),
+            ms(this_six),
+            this_six.as_secs_f64() / batch_wall.as_secs_f64().max(1e-6)
+        );
+        if let Some(exe) = baseline {
+            let (mut b, _) = start_client(exe, Mode::Off, true)?;
+            let mut base_batch = Vec::new();
+            let r = (|| -> Result<Duration, String> {
+                let (text, _, _) = b.tool("windows", json!({"filter":crate::sys::testwin::TITLE}))?;
+                let bw = single_window(&text)?;
+                let (outline, _, _) = b.tool("snapshot", json!({"window":bw}))?;
+                let plan = six(&outline)?;
+                let mut steps: Vec<Value> = plan[..6].iter().map(|(_, r, _)| json!({"op":"click","ref":r})).collect();
+                steps.push(json!({"op":"assert","that":{"text":"Late clicked"}}));
+                run_batch(
+                    &mut b,
+                    &mut base_batch,
+                    "testwin: baseline six clicks by ref + assert",
+                    &bw,
+                    Value::Array(steps),
+                    true,
+                )?;
+                acts(&mut b, "baseline", &bw, &plan)
+            })();
+            b.stop();
+            timings.extend(base_batch);
+            println!("[testwin] baseline build: six acts {} ms", ms(r?));
+        }
+        if problems.is_empty() { Ok(()) } else { Err(problems.join("; ")) }
+    })();
+    // Close what we opened: WM_CLOSE first, then make sure the helper process is gone.
+    if hwnd != 0 {
+        win32::post_close(hwnd);
+    }
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(3) {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let closed = matches!(child.try_wait(), Ok(Some(_)));
+    if !closed {
+        let _ = child.kill();
+    }
+    println!("[testwin] closed: {closed}");
     r
 }
 
@@ -527,6 +1200,17 @@ fn notepad_flow(c: &mut Client, worker: &Worker, timings: &mut Vec<Timed>) -> Re
         cl.tab_closed, cl.window_closed, cl.other_tabs
     );
     r
+}
+
+/// `guide-demo`: a guide on the test window for a person to follow.
+pub fn guide_demo() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    guide::demo(&exe)
+}
+
+/// `test-probe`: reads or plays the user's part on a test window (see `guide::probe`).
+pub fn test_probe(args: &[String]) -> Result<(), String> {
+    guide::probe(args)
 }
 
 /// `dpi-check`: launches Calculator, puts it on the primary display if needed (without activating it) and

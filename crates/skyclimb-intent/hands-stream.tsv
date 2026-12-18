@@ -1,0 +1,40 @@
+h0	control		2	stop listening
+h1	control		2	stop scrolling
+h2	control		2	go on
+h3	control		4	switch to act mode
+h4	control		4	switch to guide mode
+h5	control		3	go to sleep
+h6	control		2	mic off
+h7	control		2	quit skyclimb
+h8	control		3	voice replies brief
+h9	control		2	show grid
+h10	control		4	show numbers for buttons
+h11	control		2	open settings
+h12	control		2	close settings
+h13	control		2	start typing
+h14	control		1	dictate
+h15	control		4	use the desk microphone
+h16	control		2	speak slower
+h17	control		3	repeat the question
+h18	control		6	move the bar to the top
+h19	control		2	hotkeys off
+h20	hint	verb:click number:7	2	click seven
+h21	hint	verb:focus number:5	2	focus 5
+h22	hint	verb:hover number:21	3	hover two one
+h23	hint	verb:doubleclick number:12	3	double click twelve
+h24	hint	verb:rightclick number:23	4	right click twenty three
+h25	edit	inserttext:hello	2	type hello
+h26	-		4	go on a trip
+h27	-		5	show numbers from last month
+h28	-		5	switch to act mode later
+h29	-		4	stop listening to him
+h30	-		3	quit skyclimb tomorrow
+h31	-		3	click seven times
+h32	-		3	focus chrome tomorrow
+h33	-		3	show grid paper
+h34	-		3	start typing lessons
+h35	-		4	repeat that after me
+h36	-		4	open settings if possible
+h37	-		4	go to sleep early
+h38	-		4	right click three times
+h39	-		4	mic off camera on

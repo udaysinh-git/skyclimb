@@ -9,19 +9,44 @@ mod audio;
 mod backend;
 mod bench;
 mod brain;
+mod commands;
+mod control;
+#[allow(unsafe_code)]
+mod cues;
+mod demo;
+mod e2e;
+mod e2e_real;
 mod eleven;
+mod enrol;
 mod eval;
+mod gallery;
+mod host;
 mod intent;
 mod listen;
+#[allow(unsafe_code)]
+mod media;
 mod model;
+mod onnx_ext;
+mod paint;
 mod paths;
+mod phrases;
+#[allow(unsafe_code)]
+mod popup;
 mod release;
 mod score;
 mod segment;
+mod settings;
+mod shots;
+mod speech;
+#[allow(unsafe_code)]
+mod startup;
 mod stt;
 #[allow(unsafe_code)]
 mod sys;
 mod timing;
+#[allow(unsafe_code)]
+mod tray;
+mod ui;
 mod vad;
 
 use std::path::PathBuf;
@@ -45,8 +70,26 @@ USAGE
   skyclimb-voice --wav FILE [options]      play a WAV file through the speech path
   skyclimb-voice download-model [--yes]    fetch the speech model (asks first, shows size)
   skyclimb-voice transcribe [--model-dir D] FILE.wav...   offline recogniser check
+  skyclimb-voice prepare-model DIR         move the weights of large .onnx files in DIR to
+                                           .weights files ONNX Runtime maps instead of copying
   skyclimb-voice print-command [options]   print the Claude Code command line and exit
+  skyclimb-voice e2e [options]             end-to-end check from generated WAV files against
+                                           helper windows, stub brain, silent speech
   skyclimb-voice stt-check [--stt B]       report whether backend B is usable (key found: yes/no)
+  skyclimb-voice voices                    the reply voices that can be installed, and which are
+  skyclimb-voice install-voice ID          download (pinned, SHA-256 checked, resumable) and install
+  skyclimb-voice remove-voice ID           delete an installed voice
+  skyclimb-voice replay FILE              route each phrase offline as the pop-up would (FILE: a
+                                           timing log kept with --debug-transcripts, or one phrase
+                                           per line); touches no window, starts no model
+  skyclimb-voice doctor                    check the speech model, microphone (by name, not opened),
+                                           hotkeys, Claude Code and its login, and the engine
+  skyclimb-voice e2e --real [--only a,b]   the same against the real engine and Claude Code
+                                           (sonnet, skyclimb tools only) in its own test window
+  skyclimb-voice shots [DIR]               render every pop-up state to PNG files offscreen
+                                           (dark and light, 100% and 150%)
+  skyclimb-voice --ui-demo                 show the pop-up and walk it through its states with
+                                           made-up events: no microphone, no Claude Code
   skyclimb-voice help [COMMAND]            this text, or the options of one command
 
 OPTIONS
@@ -55,15 +98,36 @@ OPTIONS
   --keyterm-titles       allow window titles in recogniser keyterms (default: app and
                          control names only)
   --no-perceive          do not have the session read the screen when listening starts
-  --hotkey SPEC          toggle listening (default Ctrl+Alt+Space)
-  --cancel-hotkey SPEC   cancel the agent task (default Ctrl+Alt+Backspace; 'none' to disable)
-                         Esc pressed twice within 600 ms while listening also cancels.
+  --hotkey SPEC          listen or sleep (default Ctrl+Alt+Space)
+  --no-hotkeys           register no hotkeys at all (voice, the bar and the tray only)
+  --cancel-hotkey SPEC   stop the agent (default Ctrl+Alt+Backspace; 'none' to disable)
+                         Esc pressed twice within 600 ms while it works also stops it.
+  --listen-at-start S    listening (default), asleep or off
+  --mic NAME|N|default   the microphone to use this run: part of its name, its number in
+                         `doctor`, or default (Windows' default device). Not saved.
+  --cues on|off          short sounds for heard, done, needs you and stopped (default on)
+  --font FAMILY          the pop-up's font this run, for example Tahoma (default: the
+                         font setting, else Segoe UI)
   --skyclimb EXE         skyclimb MCP server executable (default: skyclimb.exe next to this one)
   --stub-mcp FILE.mjs    use the lab stub MCP server instead (needs node)
   --stub-log FILE        where the stub logs tool calls
   --claude PATH          Claude Code executable (default: claude)
-  --model NAME           Claude model (default: sonnet)
+  --model NAME           parakeet or kroko picks the recogniser (default parakeet); any
+                         other name is the Claude model (default sonnet)
+  --speech-model M       parakeet | kroko
+  --claude-model NAME    Claude model
   --no-brain             do not start Claude Code; clauses are only logged
+  --stub-brain           in-process stand-in for Claude Code (tests; no model, no tools)
+  --stub-control         answer engine control messages locally (tests)
+  --no-instant           send every clause to the model (no local window commands)
+  --approvals LEVEL      ask before risky steps: strict (always), ask (only the dangerous
+                         ones, the default) or bypass (never); kept in the settings file
+  --bypass               the same as --approvals bypass
+  --speak off|brief|full spoken replies (default brief: approvals, errors, Done after slow
+                         or invisible tasks, guide steps)
+  --speak-silent         speech goes to the device as silent buffers (tests)
+  --barge-db X           level that counts as talking over our speech (default -32 dBFS)
+  --type-hotkey SPEC     switch the pop-up box to typing (default Ctrl+Alt+T; 'none')
   --show                 show the pop-up in --text / --wav runs too
   --debug-transcripts    include transcript text in the timing log and console
   --echo-timing          also print timing events to stderr
@@ -76,6 +140,22 @@ SPEECH OPTIONS (also accepted by listen, bench, --wav)
   --hold-max-ms N        silence before an incomplete clause is sent anyway (default 1500)
   --preview-ms N         preview decode interval while speaking, 0 = off (default 250)
   --threads N            recogniser threads (default 1; more threads spin and cost CPU)
+  --beam N               modified beam search with N paths (default 0 = greedy); needed for
+                         hotwords (screen keyterms and --hotwords)
+  --hotwords FILE        phrases to boost, one per line (beam search only)
+  --hotwords-score X     boost per token (default 1.5)
+  --ort-arena on|off     ONNX Runtime CPU memory arena (default off)
+  --ort-mem-pattern on|off  memory pattern planning (default off)
+  --ort-prepack on|off   weight pre-packing (default off; on copies mapped weights back
+                         into private memory)
+  --ort-opt N            graph optimisation level 0, 1, 2 or 99 (default: runtime default)
+  --offline-model        --model-dir holds a non-streaming model (Parakeet, SpeedASR): the
+                         open clause is re-decoded for partials and once more at the pause
+  --second-pass DIR      re-decode each finished clause with this non-streaming model
+  --second-max-secs S    longest clause the second pass takes (default 8)
+  --second-lazy          load the second-pass model at its first use
+  --unload-after-secs N  free the speech model after N s without listening (default 120,
+                         0 = never); it reloads (about 1 s) at the next toggle
 ELEVENLABS OPTIONS
   --eleven-model M       scribe_v3_live (default) or scribe_v2_realtime
   --eleven-release R     commit (default): wait for the committed transcript. partial:
@@ -134,9 +214,203 @@ const COMMANDS: &[&str] = &[
     "transcribe",
     "print-command",
     "stt-check",
+    "replay",
+    "voices",
+    "install-voice",
+    "remove-voice",
     "help",
     "bench-worker",
+    "prepare-model",
+    "e2e",
+    "e2e-helper",
+    "doctor",
+    "shots",
 ];
+
+/// `skyclimb-voice doctor`: what the pop-up needs, checked without opening the microphone or
+/// starting Claude Code's model. One line per check, `ok` or `missing`/`taken` and a hint.
+/// Exit status 1 when something the pop-up cannot run without is missing.
+/// The settings window's engine options for a session: the approvals level as the owner chose
+/// it (bypass included; the engine turns drag and paste typing on itself while bypassed and off
+/// again after), the mode and the pointer. Images, notes, the queue file and unpaired control
+/// still need their command-line flags.
+fn safe_engine_args(s: &skyclimb_ui::Settings) -> Vec<String> {
+    use skyclimb_ui::settings::AgentMode;
+    let mut out = vec!["--approvals".to_string(), s.approvals.as_str().to_string()];
+    let mode = if s.mode == AgentMode::Guide { "guide" } else { "act" };
+    out.extend([
+        "--mode".to_string(),
+        mode.to_string(),
+        "--pointer".to_string(),
+        s.pointer.as_str().to_string(),
+    ]);
+    // A fuller approval log and the agent's pointer in recordings loosen nothing.
+    if s.audit_names {
+        out.extend(["--audit-names".to_string(), "on".to_string()]);
+    }
+    if s.pointer_in_capture {
+        out.push("--pointer-visible-in-capture".into());
+    }
+    out
+}
+
+fn doctor(a: &Args) -> Result<(), String> {
+    let mut bad = false;
+    println!("skyclimb-voice {}", env!("CARGO_PKG_VERSION"));
+    // Speech model.
+    let m = speech_model(a)?;
+    let dir = m.spec().dir();
+    match stt::ModelFiles::find(&dir) {
+        Ok(_) => println!("ok       speech model {} ({})", m.name(), dir.display()),
+        Err(_) => {
+            bad = true;
+            println!(
+                "missing  speech model {}: run `skyclimb-voice download-model --yes` (or `skyclimb up`)",
+                m.name()
+            );
+        }
+    }
+    // The settings window's file: read the way the pop-up reads it (never fails; bad values reset).
+    let sp = skyclimb_ui::settings::default_path();
+    let ui = if sp.is_file() {
+        let (s, r) = skyclimb_ui::Settings::load(&sp);
+        if r.unreadable {
+            println!("note     settings file was unreadable and was set aside as settings.bad.json; defaults in use");
+        } else if !r.reset.is_empty() {
+            println!("note     settings file: reset to defaults: {}", r.reset.join(", "));
+        } else {
+            println!("ok       settings file {}", sp.display());
+        }
+        s
+    } else {
+        println!("ok       no settings file yet (defaults: always listening, Windows voice)");
+        skyclimb_ui::Settings::default()
+    };
+    // Reply voices: the Windows ones, then installed neural ones. The chosen one must exist.
+    let voices = host::all_voices();
+    let neural = voices.iter().filter(|v| v.name.starts_with(host::NEURAL_PREFIX)).count();
+    println!("ok       reply voices: {} Windows, {neural} neural", voices.len() - neural);
+    let root = skyclimb_speak::neural::manifest::voice_root();
+    for (dir, m) in gallery::installed(&root) {
+        // Sizes only (fast); the install checked every SHA-256.
+        match m.verify(&dir, false) {
+            Ok(()) => println!(
+                "ok       voice {} ({} speakers, {} MB on disk)",
+                m.name,
+                m.voices.len(),
+                m.total_bytes() / 1_000_000
+            ),
+            Err(e) => {
+                println!("broken   voice {}: {e}; remove it and install it again in Settings, Voice", m.name);
+            }
+        }
+    }
+    let mut partial: Vec<String> = Vec::new();
+    for f in gallery::catalog() {
+        let n = gallery::partial_bytes(&root, &f.id);
+        if n > 0 {
+            partial.push(format!("{} ({} MB)", f.id, n / 1_000_000));
+        }
+    }
+    if !partial.is_empty() {
+        println!("ok       unfinished voice downloads, resumed by Install: {}", partial.join(", "));
+    }
+    let vm = skyclimb_voiceid::model::DEFAULT;
+    println!(
+        "ok       voice recognition: model {}, profile {}",
+        if vm.is_installed(&vm.dir()) {
+            "installed"
+        } else {
+            "not downloaded"
+        },
+        if skyclimb_ui::settings::voice_enrolled() { "saved" } else { "none" }
+    );
+    if let Some(v) = &ui.voice {
+        if voices.iter().any(|x| &x.name == v) {
+            println!("ok       reply voice {v}");
+        } else {
+            bad = true;
+            println!("missing  reply voice {v}: pick another in Settings, Voice");
+        }
+    }
+    // The wake phrase option (off by default) needs its spotter model.
+    if ui.listen_mode == skyclimb_ui::settings::ListenMode::Wake {
+        let wd = skyclimb_wake::model::GIGASPEECH_3M.dir();
+        if skyclimb_wake::model::GIGASPEECH_3M.is_installed(&wd) {
+            println!("ok       wake phrase \"{}\" and its model ({})", ui.wake_phrase, wd.display());
+        } else {
+            bad = true;
+            println!("missing  wake phrase model: run `skyclimb-wake download-model` or turn the wake phrase off");
+        }
+    } else {
+        println!("ok       wake phrase off (always listening)");
+    }
+    // The tray icon: the notification area is there (Explorer's taskbar window exists).
+    if sys::taskbar_present() {
+        println!("ok       notification area present for the tray icon");
+    } else {
+        println!("note     no taskbar found: the tray icon will appear when Explorer starts");
+    }
+    // Microphone: the default capture device is looked up by name only, never opened.
+    match audio::default_device_name() {
+        Some(n) => println!("ok       microphone: {n}"),
+        None => {
+            bad = true;
+            println!("missing  microphone: Windows reports no default recording device");
+        }
+    }
+    let (mics, _) = audio::list();
+    for (i, m) in mics.iter().enumerate() {
+        println!("         microphone {}: {} (--mic {})", i + 1, m.name, i + 1);
+    }
+    // Hotkeys: registered and released at once, so nothing stays held.
+    for (what, spec, flag) in [
+        ("talk", "Ctrl+Alt+Space", "--hotkey"),
+        ("cancel", "Ctrl+Alt+Backspace", "--cancel-hotkey"),
+        ("type", "Ctrl+Alt+T", "--type-hotkey"),
+    ] {
+        let label = a.value(flag).unwrap_or_else(|| spec.to_string());
+        let h = parse_hotkey(&label)?;
+        if sys::hotkey_free(h) {
+            println!("ok       {what} hotkey {label} is free");
+        } else if sys::hotkey_claimed(h) {
+            println!("taken    {what} hotkey {label}: a skyclimb pop-up or server is running and holds it");
+        } else {
+            println!("taken    {what} hotkey {label}: another program holds it; pick another with {flag} SPEC");
+        }
+    }
+    // Claude Code: found and logged in (`claude auth status` exits 0 when logged in). Never logs in.
+    let claude = a.value("--claude").unwrap_or_else(|| "claude".into());
+    match std::process::Command::new(&claude).arg("--version").output() {
+        Ok(o) if o.status.success() => {
+            let v = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            println!("ok       Claude Code {v}");
+            match std::process::Command::new(&claude).args(["auth", "status"]).output() {
+                Ok(s) if s.status.success() => println!("ok       Claude Code is logged in"),
+                Ok(_) => {
+                    bad = true;
+                    println!("missing  Claude Code is not logged in: run `claude` once and log in");
+                }
+                Err(e) => println!("unknown  Claude Code login state ({e})"),
+            }
+        }
+        _ => {
+            bad = true;
+            println!("missing  Claude Code (`{claude}` not found): install it from https://code.claude.com, then log in");
+        }
+    }
+    let sky = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("skyclimb.exe");
+    if sky.is_file() {
+        println!("ok       engine {}", sky.display());
+    } else {
+        bad = true;
+        println!("missing  engine: skyclimb.exe must sit next to skyclimb-voice.exe (the control pipe only accepts that layout)");
+    }
+    if bad {
+        std::process::exit(1);
+    }
+    Ok(())
+}
 
 struct Args(Vec<String>);
 
@@ -231,19 +505,42 @@ fn brain_config(a: &Args) -> Result<Option<BrainConfig>, String> {
     };
     Ok(Some(BrainConfig {
         claude: a.value("--claude").unwrap_or_else(|| "claude".into()),
-        model: a.value("--model").unwrap_or_else(|| "sonnet".into()),
+        model: claude_model(a),
         server,
+        pipe: brain::pipe_name(),
+        server_args: Vec::new(),
+        server_env: Vec::new(),
+        extra_prompt: None,
     }))
+}
+
+/// The recogniser: `--speech-model`, or `--model` when it names a recogniser (parakeet, kroko).
+/// Default Parakeet.
+fn speech_model(a: &Args) -> Result<model::SpeechModel, String> {
+    if let Some(v) = a.value("--speech-model") {
+        return model::SpeechModel::parse(&v).ok_or_else(|| format!("--speech-model: unknown recogniser '{v}' (parakeet, kroko)"));
+    }
+    Ok(a.value("--model")
+        .and_then(|v| model::SpeechModel::parse(&v))
+        .unwrap_or(model::SpeechModel::Parakeet))
+}
+
+/// The Claude model: `--claude-model`, or `--model` when it does not name a recogniser.
+fn claude_model(a: &Args) -> String {
+    a.value("--claude-model")
+        .or_else(|| a.value("--model").filter(|v| model::SpeechModel::parse(v).is_none()))
+        .unwrap_or_else(|| "sonnet".into())
 }
 
 fn model_dir(a: &Args, may_download: bool) -> Result<PathBuf, String> {
     if let Some(d) = a.value("--model-dir") {
         return Ok(PathBuf::from(d));
     }
+    let spec = speech_model(a)?.spec();
     if may_download {
-        model::KROKO_EN.ensure(a.flag("--yes"))
+        spec.ensure(a.flag("--yes"))
     } else {
-        Ok(model::KROKO_EN.dir())
+        Ok(spec.dir())
     }
 }
 
@@ -338,6 +635,8 @@ fn stt_opts(a: &Args) -> Result<stt::SttOpts, String> {
             },
         },
         second,
+        // A --model-dir needs --offline-model to say what it holds; the named models know.
+        offline_only: a.flag("--offline-model") || (a.value("--model-dir").is_none() && speech_model(a)?.offline()),
     })
 }
 
@@ -438,9 +737,16 @@ fn run() -> Result<(), String> {
     }
     match first {
         Some("bench") => return bench::run(bench_opts(&a)?),
+        Some("e2e") if a.flag("--real") => return e2e_real::run(&a.0[1..]),
+        Some("e2e") => return e2e::run(&a.0[1..]),
+        Some("e2e-helper") => return e2e::helper(a.0.get(1).map(String::as_str).unwrap_or("Skyclimb test")),
         Some("bench-worker") => return bench::worker(stt_choice(&a, false)?, release_opts(&a)?, a.flag("--fast")),
         Some("download-model") => {
-            let dir = model::KROKO_EN.ensure(a.flag("--yes"))?;
+            let spec = speech_model(&a)?.spec();
+            let dir = match a.value("--from") {
+                Some(src) => spec.install_from(std::path::Path::new(&src))?,
+                None => spec.ensure(a.flag("--yes"))?,
+            };
             println!("speech model ready in {}", dir.display());
             return Ok(());
         }
@@ -451,8 +757,101 @@ fn run() -> Result<(), String> {
                 listen: listen_opts(&a)?,
                 stt: stt_opts(&a)?,
                 show_text: a.flag("--show-text"),
+                trim_ws: a.flag("--trim-ws"),
+                approval: a.flag("--approval"),
             };
             return eval::run(&dir, &wavs, &o);
+        }
+        Some("prepare-model") => {
+            let dir = PathBuf::from(a.0.get(1).ok_or("usage: skyclimb-voice prepare-model DIR")?);
+            for (f, n) in model::externalize_dir(&dir)? {
+                println!(
+                    "{}: {:.1} MB of weights moved to {}",
+                    f,
+                    n as f64 / 1_048_576.0,
+                    f.replace(".onnx", ".weights")
+                );
+            }
+            return Ok(());
+        }
+        Some("voices") => {
+            let root = a
+                .value("--root")
+                .map(PathBuf::from)
+                .unwrap_or_else(skyclimb_speak::neural::manifest::voice_root);
+            for f in gallery::catalog() {
+                let state = if gallery::is_installed(&root, &f.id) {
+                    "installed"
+                } else {
+                    "available"
+                };
+                println!("{:<34} {state:<10} {}", f.id, gallery::cost_line(&f));
+            }
+            return Ok(());
+        }
+        Some("install-voice") => {
+            let id =
+                a.0.get(1)
+                    .ok_or("usage: skyclimb-voice install-voice ID [--root DIR] (ids: skyclimb-voice voices)")?;
+            let fam = gallery::family(id).ok_or_else(|| format!("no voice {id:?} in the gallery (see skyclimb-voice voices)"))?;
+            let root = a
+                .value("--root")
+                .map(PathBuf::from)
+                .unwrap_or_else(skyclimb_speak::neural::manifest::voice_root);
+            eprintln!(
+                "Installing {} ({} MB download) into {}",
+                fam.title,
+                fam.download_bytes().div_ceil(1_000_000),
+                root.display()
+            );
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut last = String::new();
+            let r = gallery::install(&fam, &root, &cancel, &mut |_, line| {
+                if line != last {
+                    eprint!("\r  {line}          ");
+                    last = line;
+                }
+            });
+            eprintln!();
+            return match r {
+                Ok(dir) => {
+                    println!("installed {}", dir.display());
+                    Ok(())
+                }
+                Err(gallery::Stop::Cancelled) => Err("cancelled".into()),
+                Err(gallery::Stop::Failed(e)) => Err(e),
+            };
+        }
+        Some("remove-voice") => {
+            let id = a.0.get(1).ok_or("usage: skyclimb-voice remove-voice ID [--root DIR]")?;
+            let root = a
+                .value("--root")
+                .map(PathBuf::from)
+                .unwrap_or_else(skyclimb_speak::neural::manifest::voice_root);
+            gallery::remove(&root, id)?;
+            println!("removed {id}");
+            return Ok(());
+        }
+        Some("replay") => {
+            let path =
+                a.0.get(1)
+                    .ok_or("usage: skyclimb-voice replay <timing.jsonl or a text file, one phrase per line>")?;
+            let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            for heard in replay_phrases(&text) {
+                // As the pop-up does: the address word goes before anything reads the words.
+                let line = phrases::addressed(&heard).unwrap_or(heard);
+                let mut c = commands::Commands::offline();
+                let d = c.clause_end(&line, 2000, std::time::Instant::now());
+                // The pop-up's own phrases ("what time is it", "go to sleep") are taken before
+                // anything goes to the model.
+                let route = match phrases::control(&line) {
+                    Some(c) if matches!(d, None | Some(commands::Decision::Model)) => format!("popup:{c:?}"),
+                    _ => app::route_name(d.as_ref()),
+                };
+                let grammar = c.grammar_text().unwrap_or_default();
+                println!("{route:<24} {line:?} -> grammar {grammar:?}");
+            }
+            return Ok(());
         }
         Some("stt-check") => {
             match a.value("--stt").as_deref().unwrap_or("local") {
@@ -464,13 +863,22 @@ fn run() -> Result<(), String> {
                     }
                 }
                 _ => {
-                    let dir = model::KROKO_EN.dir();
+                    let dir = speech_model(&a)?.spec().dir();
                     let ok = stt::ModelFiles::find(&dir).is_ok();
                     println!("local model installed: {} ({})", if ok { "yes" } else { "no" }, dir.display());
                 }
             }
             return Ok(());
         }
+        Some("doctor") => return doctor(&a),
+        Some("shots") => {
+            let dir =
+                a.0.get(1)
+                    .filter(|d| !d.starts_with('-'))
+                    .map_or_else(|| PathBuf::from("shots"), PathBuf::from);
+            return shots::run(&dir);
+        }
+        _ if a.flag("--ui-demo") => return demo::run(a.num("--step-ms", 900u64)?),
         Some("print-command") => {
             let cfg = brain_config(&a)?.ok_or("--no-brain given")?;
             let env: Vec<String> = cfg.env().iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -488,6 +896,26 @@ fn run() -> Result<(), String> {
     }
 
     let listen_mode = a.0.first().map(String::as_str) == Some("listen");
+    // The pop-up proper (no command, microphone input): the settings window's saved choices
+    // apply as flags after the command line's own.
+    let popup_run = first.is_none() && !a.flag("--text") && a.value("--wav").is_none();
+    if a.flag("--startup") {
+        startup::detach_console();
+    }
+    if let Some(pid) = a.value("--after-pid").and_then(|p| p.parse::<u32>().ok()) {
+        startup::wait_for(pid);
+    }
+    let a = if popup_run {
+        let p = skyclimb_ui::settings::default_path();
+        let mut all = a.0.clone();
+        if p.is_file() {
+            all.extend(startup::saved_args(&skyclimb_ui::Settings::load(&p).0));
+        }
+        Args(all)
+    } else {
+        a
+    };
+    let session_flags = startup::session_opts(a.value("--session-opts").as_deref())?;
     let input = if a.flag("--text") {
         app::Input::Text
     } else if let Some(w) = a.value("--wav") {
@@ -511,12 +939,63 @@ fn run() -> Result<(), String> {
             stt_choice(&a, true)?
         },
         release: release_opts(&a)?,
-        brain: if listen_mode { None } else { brain_config(&a)? },
+        brain: if listen_mode {
+            app::BrainChoice::None
+        } else if a.flag("--stub-brain") {
+            app::BrainChoice::Stub
+        } else {
+            brain_config(&a)?.map_or(app::BrainChoice::None, app::BrainChoice::Claude)
+        },
+        control: if listen_mode || a.flag("--no-brain") {
+            app::ControlChoice::None
+        } else if a.flag("--stub-control") || a.flag("--stub-brain") || a.value("--stub-mcp").is_some() {
+            app::ControlChoice::Stub
+        } else {
+            app::ControlChoice::Pipe(brain::pipe_name())
+        },
         console_transcripts: listen_mode,
         perceive: !a.flag("--no-perceive"),
         keyterm_titles: a.flag("--keyterm-titles"),
         autostart: listen_mode,
+        unload_after: match a.num("--unload-after-secs", 120u64)? {
+            0 => None,
+            n => Some(std::time::Duration::from_secs(n)),
+        },
+        speak: match a.value("--speak") {
+            None => speech::Verbosity::Brief,
+            Some(v) => speech::Verbosity::parse(&v).ok_or_else(|| format!("--speak: unknown value '{v}' (off, brief, full)"))?,
+        },
+        speak_silent: a.flag("--speak-silent"),
+        barge_db: a.num("--barge-db", -32.0f32)?,
+        instant: !a.flag("--no-instant") && !listen_mode,
+        allowed: None,
+        report: false,
+        listen_at_start: match a.value("--listen-at-start").as_deref() {
+            None | Some("listening") | Some("on") => ui::Listen::Listening,
+            Some("asleep") | Some("sleep") => ui::Listen::Asleep,
+            Some("off") => ui::Listen::MicOff,
+            Some(v) => return Err(format!("--listen-at-start: unknown value '{v}' (listening, asleep, off)")),
+        },
+        mic: match a.value("--mic") {
+            None => None,
+            Some(v) => Some(mic_choice(&v)?),
+        },
+        cues: match a.value("--cues").as_deref() {
+            None => None,
+            Some("on") => Some(true),
+            Some("off") => Some(false),
+            Some(v) => return Err(format!("--cues: unknown value '{v}' (on, off)")),
+        },
+        keys: Default::default(),
+        persist: matches!(input, app::Input::Mic) && !listen_mode,
+        fixed_code: None,
+        voiceid_profile: None,
+        // The audio session meters are read only for the microphone pop-up.
+        other_audio: (matches!(input, app::Input::Mic) && !listen_mode).then(media::OtherAudio::start),
     };
+    let mut opts = opts;
+    // The pop-up listens from the start (unless told otherwise); `listen` always does.
+    opts.autostart = listen_mode || opts.listen_at_start == ui::Listen::Listening;
 
     let toggle_label = a.value("--hotkey").unwrap_or_else(|| "Ctrl+Alt+Space".into());
     let toggle = parse_hotkey(&toggle_label)?;
@@ -526,7 +1005,48 @@ fn run() -> Result<(), String> {
     } else {
         Some(parse_hotkey(&cancel_label)?)
     };
-    let hint = format!("{toggle_label} to talk");
+    let type_label = a.value("--type-hotkey").unwrap_or_else(|| "Ctrl+Alt+T".into());
+    let typing = if type_label.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(parse_hotkey(&type_label)?)
+    };
+    // Hands-free: --no-hotkeys registers none, and the bar names none.
+    // The settings window's file, when there is one (hotkeys off there means none here too).
+    // `--bypass` or `--approvals ask|strict|bypass` from the command line: the owner's choice,
+    // kept in the settings file like the same choice in the settings window.
+    let approvals_flag = if a.flag("--bypass") {
+        Some("bypass".to_string())
+    } else {
+        a.value("--approvals")
+    };
+    if let Some(v) = approvals_flag {
+        let level =
+            skyclimb_ui::settings::Approvals::parse(&v).ok_or_else(|| format!("--approvals: unknown value '{v}' (ask, strict, bypass)"))?;
+        let p = skyclimb_ui::settings::default_path();
+        let (mut s, _) = skyclimb_ui::Settings::load(&p);
+        s.approvals = level;
+        s.save(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    let ui_settings = {
+        let p = skyclimb_ui::settings::default_path();
+        p.is_file().then(|| {
+            let mut s = skyclimb_ui::Settings::load(&p).0;
+            startup::overlay(&mut s);
+            s
+        })
+    };
+    let no_hotkeys = a.flag("--no-hotkeys") || ui_settings.as_ref().is_some_and(|s| !s.hotkeys_on);
+    let hint = if no_hotkeys { String::new() } else { toggle_label.clone() };
+    opts.keys = if no_hotkeys {
+        Default::default()
+    } else {
+        [
+            toggle_label.clone(),
+            if typing.is_some() { type_label.clone() } else { String::new() },
+            if cancel.is_some() { cancel_label.clone() } else { String::new() },
+        ]
+    };
 
     let (tx, rx) = mpsc::channel();
     let show = matches!(input, app::Input::Mic) || a.flag("--show");
@@ -535,15 +1055,27 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    // The pop-up's font: `--font NAME` for this run, else the saved setting, else the system face.
+    let saved = settings::load();
+    let font = a.value("--font").or(saved.font);
+    let font_smoothing = saved.font_smoothing;
     let core_tx = tx.clone();
     let mut core: Option<std::thread::JoinHandle<()>> = None;
     let mut rx_slot = Some(rx);
     let mut opts_slot = Some(opts);
-    sys::run_popup(
-        sys::PopupOpts {
+    popup::run_popup(
+        popup::PopupOpts {
             toggle,
             toggle_label: toggle_label.clone(),
             cancel,
+            typing,
+            keep_place: false,
+            monitor: None,
+            font: font.clone(),
+            font_smoothing,
+            no_hotkeys,
+            tray: true,
+            bar: ui_settings.as_ref().map_or(popup::BarPrefs::fixed(), popup::BarPrefs::of),
         },
         tx,
         |handle, report| {
@@ -552,22 +1084,53 @@ fn run() -> Result<(), String> {
                 eprintln!(
                     "Could not register the hotkey {toggle_label}: another program probably uses it. Pick another with --hotkey, e.g. --hotkey Ctrl+Alt+F9."
                 );
-                hint = format!("{toggle_label} unavailable: click here to talk");
+                hint = String::new();
             }
             if !report.cancel_ok {
-                eprintln!("Could not register the cancel hotkey {cancel_label}; use Esc twice or pick another with --cancel-hotkey.");
+                let who = if cancel.is_some_and(sys::hotkey_claimed) {
+                    "another skyclimb pop-up or server holds it"
+                } else {
+                    "another program holds it"
+                };
+                eprintln!(
+                    "Could not register the cancel hotkey {cancel_label} ({who}); use Esc twice or pick another with --cancel-hotkey."
+                );
             }
-            if report.toggle_ok {
-                eprintln!("Ready. {toggle_label} toggles listening, {cancel_label} or Esc twice cancels, right-click the pop-up to quit.");
+            if no_hotkeys {
+                eprintln!(
+                    "Ready and listening. Say what you want done, \"stop\" to stop, or \"what can I say\". The bar and the tray icon have the menu."
+                );
+            } else if report.toggle_ok {
+                eprintln!(
+                    "Ready and listening. {toggle_label} sleeps or wakes, {type_label} types instead, {cancel_label} or Esc twice stops. Right-click the bar for the menu, or say \"what can I say\"."
+                );
             }
-            let (opts, rx) = (opts_slot.take().expect("opts"), rx_slot.take().expect("rx"));
+            let (mut opts, rx) = (opts_slot.take().expect("opts"), rx_slot.take().expect("rx"));
+            // One owner per chord: the pop-up holds the cancel chord and sends `stop` on its server's
+            // pipe, so that server must not try to register the same chord.
+            // With --no-hotkeys the pop-up holds no chord, so the engine keeps its own stop key.
+            if let (true, false, Some(h), app::BrainChoice::Claude(cfg)) = (report.cancel_ok, no_hotkeys, cancel, &mut opts.brain) {
+                sys::claim_hotkey(h);
+                cfg.server_args.extend(["--stop-key".to_string(), "off".to_string()]);
+            }
+            // Engine settings from the settings window, for this session: only those that do not
+            // loosen anything (strict approvals, the mode, the pointer). The file can be written by
+            // any program of this user, so bypass and the extra capabilities stay command-line only.
+            if let (Some(s), app::BrainChoice::Claude(cfg)) = (&ui_settings, &mut opts.brain) {
+                cfg.server_args.extend(safe_engine_args(s));
+            }
+            // The loosening options confirmed in the settings window of the pop-up that restarted
+            // this one (see `startup`).
+            if let app::BrainChoice::Claude(cfg) = &mut opts.brain {
+                cfg.server_args.extend(session_flags.iter().cloned());
+            }
             let toggle_failed = !report.toggle_ok;
             let tx2 = core_tx.clone();
             core = std::thread::Builder::new()
                 .name("core".into())
                 .spawn(move || {
                     let _ = toggle_failed;
-                    app::run(opts, tx2, rx, Some(handle), hint)
+                    app::run(opts, tx2, rx, Some(handle), hint);
                 })
                 .ok();
         },
@@ -578,7 +1141,70 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// `--mic`: "default", a number from `doctor`'s list, or part of a device name.
+fn mic_choice(v: &str) -> Result<settings::MicChoice, String> {
+    if v.eq_ignore_ascii_case("default") {
+        return Ok(settings::MicChoice::Default);
+    }
+    let (mics, _) = audio::list();
+    let pick = match v.parse::<usize>() {
+        Ok(n) if n >= 1 => mics.get(n - 1),
+        _ => audio::by_name(v, &mics),
+    };
+    match pick {
+        Some(m) => Ok(settings::MicChoice::Device {
+            id: m.id.clone(),
+            name: m.name.clone(),
+        }),
+        None => {
+            let names: Vec<String> = mics.iter().enumerate().map(|(i, m)| format!("{} {}", i + 1, m.name)).collect();
+            Err(format!(
+                "--mic {v}: no single microphone matches. Microphones: {}",
+                names.join("; ")
+            ))
+        }
+    }
+}
+
+/// The phrases to replay: from a timing log, the `text` of `route` events (or of released
+/// clauses in older logs) where transcripts were kept; from any other file, each non-empty line.
+fn replay_phrases(text: &str) -> Vec<String> {
+    let json: Vec<serde_json::Value> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect();
+    if json.is_empty() {
+        return text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+    }
+    let has_route = json.iter().any(|v| v["ev"] == "route" && v["text"].is_string());
+    let want = if has_route { "route" } else { "clause_released" };
+    json.iter()
+        .filter(|v| v["ev"] == want)
+        .filter_map(|v| v["text"].as_str().map(String::from))
+        .collect()
+}
+
 fn main() {
+    // A panic ends the process (release builds abort): first write where it happened to the
+    // local timing log, so a session that ended early can be diagnosed. Location and message
+    // only; `skyclimb up` starts the pop-up again.
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+        timing::event(
+            "crash",
+            std::time::Instant::now(),
+            serde_json::json!({ "at": at, "thread": thread, "message": msg.chars().take(200).collect::<String>() }),
+        );
+        default(info);
+    }));
     if let Err(e) = run() {
         eprintln!("skyclimb-voice: {e}");
         std::process::exit(1);
@@ -588,6 +1214,31 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_file_keeps_the_approvals_level_and_nothing_else_loosens() {
+        // The owner's decision: the approvals level (bypass too) comes from the settings file.
+        let mut s = skyclimb_ui::Settings {
+            approvals: skyclimb_ui::settings::Approvals::Bypass,
+            unpaired_control: true,
+            images: true,
+            ..Default::default()
+        };
+        let a = safe_engine_args(&s).join(" ");
+        assert!(a.contains("--approvals bypass"), "{a}");
+        // Drag and paste typing come with bypass inside the engine, so they end with it.
+        assert!(
+            !a.contains("unpaired") && !a.contains("images") && !a.contains("drag") && !a.contains("paste"),
+            "{a}"
+        );
+        assert!(a.contains("--mode") && a.contains("--pointer"), "{a}");
+        s.approvals = skyclimb_ui::settings::Approvals::Ask;
+        s.drag = true;
+        let a = safe_engine_args(&s).join(" ");
+        assert!(a.contains("--approvals ask") && !a.contains("drag"), "{a}");
+        s.approvals = skyclimb_ui::settings::Approvals::Strict;
+        assert!(safe_engine_args(&s).join(" ").contains("--approvals strict"));
+    }
 
     #[test]
     fn hotkeys() {

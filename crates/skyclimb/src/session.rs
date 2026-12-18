@@ -100,6 +100,11 @@ impl RefTable {
         (refs, stats)
     }
 
+    /// Every live key with its ref.
+    pub fn key_map(&self) -> HashMap<Key, u64> {
+        self.by_key.clone()
+    }
+
     /// Last known rect and label of a live ref.
     pub fn meta(&self, r: u64) -> Option<&Meta> {
         self.by_ref.get(&r).and(self.meta.get(&r))
@@ -189,9 +194,15 @@ impl Session {
             .strip_prefix('w')
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| format!("bad window ref {name:?}: expected wN"))?;
-        self.wins
+        let w = self
+            .wins
             .get_mut((n as usize).wrapping_sub(1))
-            .ok_or_else(|| format!("unknown window w{n}: call windows"))
+            .ok_or_else(|| format!("unknown window w{n}: call windows"))?;
+        // The fence: skyclimb's own windows are never read or acted on, however they got a number.
+        if crate::sys::win32::is_own_ui_window(w.id.hwnd) {
+            return Err(format!("refused: w{n} is skyclimb's own window"));
+        }
+        Ok(w)
     }
 }
 
@@ -215,6 +226,7 @@ mod tests {
             shown: body.into(),
             rect: [0, 0, 10, 10],
             label: body.into(),
+            node: 0,
         }
     }
 

@@ -1,0 +1,32 @@
+[package]
+name = "skyclimb-voiceid"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+description = "Local speaker verification for skyclimb: tells the enrolled owner's voice from other audio"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "skyclimb-voiceid"
+path = "src/main.rs"
+
+[dependencies]
+# Same version and link mode as skyclimb-voice, so one ONNX Runtime serves both.
+sherpa-onnx = { version = "=2.0.4", default-features = false, features = ["static"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+ureq = "2.12"
+
+[dependencies.windows]
+version = "0.101.0"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+]

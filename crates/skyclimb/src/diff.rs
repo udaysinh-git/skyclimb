@@ -76,6 +76,24 @@ pub fn diff(prev: &[RefLine], cur: &[RefLine], allow_removed: bool) -> Diff {
     if allow_removed {
         let cur_refs: HashMap<u64, ()> = cur.iter().map(|l| (l.r, ())).collect();
         d.removed = prev.iter().filter(|l| !cur_refs.contains_key(&l.r)).map(|l| l.r).collect();
+        // Elements without a stable RuntimeId get a new ref on every read. An added line with the same
+        // body and parent as a removed one is that element again: report neither.
+        let mut gone: Vec<(Option<u64>, &str, u64)> = d
+            .removed
+            .iter()
+            .filter_map(|r| prev_at.get(r).map(|&j| (prev[j].parent, prev[j].body.as_str(), *r)))
+            .collect();
+        let mut same = Vec::new();
+        d.added
+            .retain(|&i| match gone.iter().position(|g| g.0 == cur[i].parent && g.1 == cur[i].body) {
+                Some(k) => {
+                    same.push(gone.swap_remove(k).2);
+                    false
+                }
+                None => true,
+            });
+        d.removed.retain(|r| !same.contains(r));
+        d.unchanged += same.len();
     }
     d
 }
@@ -153,6 +171,18 @@ mod tests {
         assert_eq!(d.changed.len(), 2);
         assert!(d.changed.contains(&3)); // reparented
         assert!(d.changed.contains(&1) || d.changed.contains(&2)); // one of the reordered pair
+    }
+
+    #[test]
+    fn unkeyed_element_read_again_is_not_a_change() {
+        // e3 came back as e7 (no stable RuntimeId): same body, same parent.
+        let a = vec![l(1, None, "w"), l(2, Some(1), "menubar"), l(3, Some(2), "menuitem \"System\"")];
+        let b = vec![l(1, None, "w"), l(2, Some(1), "menubar"), l(7, Some(2), "menuitem \"System\"")];
+        assert!(diff(&a, &b, true).is_empty());
+        // A different body is still a change.
+        let c = vec![l(1, None, "w"), l(2, Some(1), "menubar"), l(7, Some(2), "menuitem \"Other\"")];
+        let d = diff(&a, &c, true);
+        assert_eq!((d.added.len(), d.removed.len()), (1, 1));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::stt::{ModelFiles, PreviewJob, Stt, SttOpts};
 /// Asynchronous results delivered back to the backend that asked for them.
 #[derive(Debug, Clone)]
 pub enum BackendMsg {
-    Preview { seg: u64, text: String },
+    Preview { seg: u64, out: crate::stt::PreviewOut },
     Eleven(crate::eleven::ServerMsg),
     Net(String),
 }
@@ -39,6 +39,24 @@ pub trait SpeechBackend {
     /// Results still on their way (a cloud commit in flight).
     fn pending(&self) -> bool {
         false
+    }
+    /// Words of the latest hypothesis (the clause just cut, right after a `Heard::Clause`) with
+    /// the instant each began, when the recogniser reports word times.
+    fn words(&self) -> Vec<(String, Option<Instant>)> {
+        Vec::new()
+    }
+    /// Keeps the open clause open for at least this much silence (0 = the normal pause).
+    fn hold_open(&mut self, _ms: u64) {}
+    /// The id of the open segment, moved on by every cut. Backends that cannot tell which segment
+    /// a final clause came from return None, and spoken approval answers are off with them.
+    fn segment(&self) -> Option<u64> {
+        None
+    }
+
+    /// The latest clause's audio and its start (ms), for voice recognition. Backends without
+    /// local audio have none.
+    fn clause_audio(&self) -> Option<(u64, Vec<f32>)> {
+        None
     }
 }
 
@@ -67,8 +85,8 @@ impl LocalBackend {
                         }
                         g.take().expect("job")
                     };
-                    let text = job.run();
-                    if tx.send(Ev::Backend(BackendMsg::Preview { seg, text })).is_err() {
+                    let out = job.run();
+                    if tx.send(Ev::Backend(BackendMsg::Preview { seg, out })).is_err() {
                         return;
                     }
                 }
@@ -113,7 +131,7 @@ impl SpeechBackend for LocalBackend {
 
     fn on_message(&mut self, msg: BackendMsg) -> Vec<Heard> {
         match msg {
-            BackendMsg::Preview { seg, text } if self.l.set_preview(seg, &text) => vec![Heard::Partial(self.l.display_pending())],
+            BackendMsg::Preview { seg, out } if self.l.set_preview(seg, &out) => vec![Heard::Partial(self.l.display_pending())],
             _ => Vec::new(),
         }
     }
@@ -124,6 +142,22 @@ impl SpeechBackend for LocalBackend {
 
     fn speaking(&self) -> bool {
         self.l.speaking()
+    }
+
+    fn words(&self) -> Vec<(String, Option<Instant>)> {
+        self.l.words()
+    }
+
+    fn hold_open(&mut self, ms: u64) {
+        self.l.hold_open(ms);
+    }
+
+    fn segment(&self) -> Option<u64> {
+        Some(self.l.seg_id())
+    }
+
+    fn clause_audio(&self) -> Option<(u64, Vec<f32>)> {
+        self.l.clause_audio()
     }
 
     fn set_keyterms(&mut self, terms: &[String]) -> Result<usize, String> {

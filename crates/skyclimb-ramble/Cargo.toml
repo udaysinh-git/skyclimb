@@ -1,0 +1,13 @@
+[package]
+name = "skyclimb-ramble"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+description = "Understands rambling speech for skyclimb: repairs, filler, free phrasings of instant commands, early hints and a condensed model request"
+publish = false
+
+[dependencies]
+# The instant-command grammar stays the authority on intents, slots and safety.
+skyclimb-intent = { path = "../skyclimb-intent" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

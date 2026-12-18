@@ -140,7 +140,7 @@ pub fn run(opts: &BenchOpts, log: &mut RunLog) -> Result<(), String> {
                 let res = worker.run(opts.job_timeout, move |u| u.acquire(h, strategy, limits));
                 let wall_us = t0.elapsed().as_micros() as u64;
                 let acq = match res {
-                    Err(RunError::Timeout) | Err(RunError::WorkerGone) => {
+                    Err(RunError::Timeout | RunError::WorkerGone | RunError::Stopped) => {
                         row.timeouts += 1;
                         consecutive_timeouts += 1;
                         log.record(&[

@@ -182,6 +182,34 @@ fn profile_arg(name: &str) -> String {
     format!("\"{}\"", profile_root().join(name).display())
 }
 
+/// `--profile own` (or `SKYCLIMB_BENCH_PROFILE=own`): the browser and VS Code start with the
+/// user's own profile instead of a throwaway one. Every other guard stays: only the window the
+/// launch created is read, it is closed with WM_CLOSE, and the app is skipped if it is already
+/// running (so an existing window, its tabs and its session are never touched).
+static OWN_PROFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Reads `--profile scratch|own` (default scratch, or `SKYCLIMB_BENCH_PROFILE`). Prints one line
+/// when the run will use the user's own profile.
+pub fn set_profile(flag: Option<&str>) -> Result<(), String> {
+    let env = std::env::var("SKYCLIMB_BENCH_PROFILE").ok();
+    let own = match flag.or(env.as_deref()).map(str::trim) {
+        None | Some("") | Some("scratch") => false,
+        Some("own") => true,
+        Some(other) => return Err(format!("--profile: unknown value '{other}' (scratch, own)")),
+    };
+    OWN_PROFILE.store(own, std::sync::atomic::Ordering::Relaxed);
+    if own {
+        println!(
+            "profile own: the browser and VS Code start with your real profile; only the window this run opens is read, then closed (skipped if the app is already running)"
+        );
+    }
+    Ok(())
+}
+
+fn own_profile() -> bool {
+    OWN_PROFILE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// An empty text file we own, opened in Notepad so the selected tab is ours.
 pub struct Scratch {
     pub path: PathBuf,
@@ -273,30 +301,41 @@ pub fn targets() -> Vec<Result<Target, (String, String)>> {
     match browser {
         Some((path, name, proc_)) => {
             let procs: &'static [&'static str] = if proc_ == "msedge.exe" { &["msedge.exe"] } else { &["chrome.exe"] };
-            let base = format!(
-                "--user-data-dir={} --no-first-run --no-default-browser-check --new-window",
-                profile_arg("browser")
-            );
-            out.push(Ok(t(
+            let own = own_profile();
+            let base = if own {
+                "--no-first-run --no-default-browser-check --new-window".to_string()
+            } else {
+                format!(
+                    "--user-data-dir={} --no-first-run --no-default-browser-check --new-window",
+                    profile_arg("browser")
+                )
+            };
+            let which = if own { "your profile" } else { "temp profile" };
+            let mut blank = t(
                 "browser-blank",
-                &format!("{name} about:blank (temp profile)"),
+                &format!("{name} about:blank ({which})"),
                 &path,
                 &format!("{base} about:blank"),
                 procs,
                 &["Chrome_WidgetWin_1"],
                 20,
                 2500,
-            )));
-            out.push(Ok(t(
+            );
+            let mut heavy = t(
                 "browser-heavy",
-                &format!("{name} en.wikipedia.org/wiki/Windows_11 (temp profile)"),
+                &format!("{name} en.wikipedia.org/wiki/Windows_11 ({which})"),
                 &path,
                 &format!("{base} https://en.wikipedia.org/wiki/Windows_11"),
                 procs,
                 &["Chrome_WidgetWin_1"],
                 20,
                 6000,
-            )));
+            );
+            // With the user's profile a running browser would take the window as its own.
+            blank.skip_if_running |= own;
+            heavy.skip_if_running |= own;
+            out.push(Ok(blank));
+            out.push(Ok(heavy));
         }
         None => out.push(Err(("browser".into(), "neither Edge nor Chrome found".into()))),
     }
@@ -305,20 +344,33 @@ pub fn targets() -> Vec<Result<Target, (String, String)>> {
         format!("{pf}\\Microsoft VS Code\\Code.exe"),
         format!("{local}\\Programs\\Microsoft VS Code\\Code.exe"),
     ]) {
-        Some(p) => out.push(Ok(t(
-            "vscode",
-            "VS Code (new empty window, temp profile)",
-            &p,
-            &format!(
-                "-n --user-data-dir {} --extensions-dir {}",
-                profile_arg("vscode"),
-                profile_arg("vscode-ext")
-            ),
-            &["code.exe"],
-            &["Chrome_WidgetWin_1"],
-            30,
-            5000,
-        ))),
+        Some(p) => {
+            let own = own_profile();
+            let mut code = t(
+                "vscode",
+                if own {
+                    "VS Code (new empty window, your profile)"
+                } else {
+                    "VS Code (new empty window, temp profile)"
+                },
+                &p,
+                &if own {
+                    "-n".to_string()
+                } else {
+                    format!(
+                        "-n --user-data-dir {} --extensions-dir {}",
+                        profile_arg("vscode"),
+                        profile_arg("vscode-ext")
+                    )
+                },
+                &["code.exe"],
+                &["Chrome_WidgetWin_1"],
+                30,
+                5000,
+            );
+            code.skip_if_running |= own;
+            out.push(Ok(code));
+        }
         None => out.push(Err(("vscode".into(), "VS Code not installed".into()))),
     }
 
@@ -397,6 +449,17 @@ pub fn calculator() -> Target {
     c
 }
 
+/// Character Map: a stock Win32 app with no documents, used by `mcp-check` (not part of the bench).
+pub fn charmap() -> Target {
+    let mut c = t("charmap", "Character Map", "charmap.exe", "", &["charmap.exe"], &[], 10, 800);
+    c.skip_if_running = true;
+    c
+}
+
 pub fn by_key(key: &str) -> Option<Target> {
-    targets().into_iter().flatten().find(|t| t.key == key)
+    targets()
+        .into_iter()
+        .flatten()
+        .find(|t| t.key == key)
+        .or_else(|| (key == "charmap").then(charmap))
 }

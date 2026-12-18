@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::intent;
 use crate::segment::Segmenter;
-use crate::stt::{PreviewJob, SAMPLE_RATE, Stt};
+use crate::stt::{PreviewJob, PreviewOut, SAMPLE_RATE, Stt};
 use crate::vad::{FRAME, Vad, VadEvent};
 
 #[derive(Clone, Copy, Debug)]
@@ -65,6 +65,8 @@ pub enum Heard {
         cut: Cut,
         speech_end: Option<Instant>,
         stable_ms: Option<f64>,
+        /// Released from a cloud partial before the committed text: never an approval answer.
+        early: bool,
     },
     /// Backend problem worth showing (cloud errors, lost connection).
     Error(String),
@@ -92,7 +94,21 @@ pub struct Listener {
     /// When the shown words last changed.
     shown: String,
     shown_changed: Instant,
+    /// Absolute sample index up to which the latest preview job covered the audio.
+    preview_covered: u64,
+    /// While an instant command has already acted on the open clause, its end waits this long
+    /// (the action is done, so waiting costs nothing and lets "... and indigo on the right"
+    /// extend it).
+    hold_open_ms: u64,
+    /// The last 10 s of audio fed, for voice recognition (never written anywhere).
+    ring: std::collections::VecDeque<f32>,
+    /// Sample index where speech started in the open segment.
+    speech_from: Option<u64>,
+    /// The audio of the latest clause: its start in ms on the sample clock, and the samples.
+    clause_audio: Option<(u64, Vec<f32>)>,
 }
+
+const RING: usize = 10 * SAMPLE_RATE as usize;
 
 impl Listener {
     pub fn new(stt: Stt, opts: ListenOpts) -> Self {
@@ -109,14 +125,55 @@ impl Listener {
             preview_pending: String::new(),
             shown: String::new(),
             shown_changed: Instant::now(),
+            preview_covered: 0,
+            hold_open_ms: 0,
+            ring: std::collections::VecDeque::with_capacity(RING),
+            speech_from: None,
+            clause_audio: None,
         }
+    }
+
+    /// The audio of the clause handed out last (from 100 ms before its speech began), with its
+    /// start in ms on this listener's sample clock. For voice recognition only.
+    pub fn clause_audio(&self) -> Option<(u64, Vec<f32>)> {
+        self.clause_audio.clone()
+    }
+
+    /// Copies the open segment's speech so far as the latest clause's audio.
+    fn keep_clause_audio(&mut self) {
+        let Some(from) = self.speech_from else { return };
+        let from = from.saturating_sub(SAMPLE_RATE as u64 / 10);
+        let ring_start = self.fed - self.ring.len() as u64;
+        let from = from.max(ring_start);
+        let skip = (from - ring_start) as usize;
+        let samples: Vec<f32> = self.ring.iter().skip(skip).copied().collect();
+        self.clause_audio = Some((from * 1000 / SAMPLE_RATE as u64, samples));
     }
 
     /// Wall instant of a VAD frame index, from the sample clock.
     fn frame_instant(&self, frame: u64) -> Option<Instant> {
+        self.sample_instant(frame * FRAME as u64)
+    }
+
+    /// Wall instant of an absolute sample index, from the sample clock.
+    pub fn sample_instant(&self, sample: u64) -> Option<Instant> {
         let at = self.last_at?;
-        let behind = self.fed.saturating_sub(frame * FRAME as u64);
+        let behind = self.fed.saturating_sub(sample);
         at.checked_sub(Duration::from_secs_f64(behind as f64 / SAMPLE_RATE as f64))
+    }
+
+    /// Words of the latest hypothesis with the instant each began, when the model reports it.
+    pub fn words(&self) -> Vec<(String, Option<Instant>)> {
+        self.stt
+            .words()
+            .iter()
+            .map(|w| (w.text.clone(), w.at.and_then(|s| self.sample_instant(s))))
+            .collect()
+    }
+
+    /// Sets the extra wait before the open clause ends (0 = the normal pause).
+    pub fn hold_open(&mut self, ms: u64) {
+        self.hold_open_ms = ms;
     }
 
     pub fn seg_id(&self) -> u64 {
@@ -150,34 +207,47 @@ impl Listener {
     }
 
     /// Records a preview result for `seg_id`. Returns false if the segment has moved on.
-    pub fn set_preview(&mut self, seg_id: u64, text: &str) -> bool {
+    pub fn set_preview(&mut self, seg_id: u64, out: &PreviewOut) -> bool {
         if seg_id != self.seg_id {
             return false;
         }
-        self.preview_pending = self.seg.pending(text);
+        let Some(text) = self.stt.apply_preview(out) else { return false };
+        self.preview_pending = self.seg.pending(&text);
         self.note_shown();
         true
     }
 
     /// A preview job is due (caller decides where to run it).
     pub fn preview_due(&mut self, now: Instant) -> Option<PreviewJob> {
-        if self.opts.preview_ms == 0 || !self.seg_has_speech || !self.vad.speaking() {
+        if self.opts.preview_ms == 0 || !self.seg_has_speech {
             return None;
         }
+        // As soon as the user pauses, one more decode covers the last words, so an instant
+        // command can fire inside the pause instead of after the clause ends.
+        let last_voiced = self.vad.last_voiced_frame().map_or(0, |f| f * FRAME as u64);
+        let silence = self.vad.silence_ms().unwrap_or(0);
+        let pause_catch_up = (60..self.opts.pause_ms.max(self.hold_open_ms)).contains(&silence) && self.preview_covered < last_voiced;
+        if !self.vad.speaking() && !pause_catch_up {
+            return None;
+        }
+        // Non-streaming models only re-decode the open part after the frozen words, so this cap
+        // does not stop their partials on long clauses.
         if self.stt.segment_audio_secs() > self.opts.preview_max_secs {
             return None;
         }
-        // Previews re-decode the whole open segment, so they get dearer as it grows: space them
-        // at least 1.5 times the audio they cover times a nominal 0.1 real-time factor.
+        // Previews re-decode the open part, so they get dearer as it grows: space them at least
+        // 1.5 times the audio they cover times a nominal 0.1 real-time factor.
         let adaptive = (self.stt.segment_audio_secs() * 150.0) as u64;
         let interval = self.opts.preview_ms.max(adaptive);
-        if self
-            .last_preview
-            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(interval))
+        if !pause_catch_up
+            && self
+                .last_preview
+                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(interval))
         {
             return None;
         }
         self.last_preview = Some(now);
+        self.preview_covered = self.fed;
         self.stt.preview_job()
     }
 
@@ -185,18 +255,30 @@ impl Listener {
         let mut out = Vec::new();
         self.fed += samples.len() as u64;
         self.last_at = Some(at);
+        self.ring.extend(samples.iter().copied());
+        while self.ring.len() > RING {
+            self.ring.pop_front();
+        }
         for e in self.vad.push(samples) {
             let VadEvent::SpeechStart(f) = e;
+            if !self.seg_has_speech {
+                self.speech_from = Some(f * FRAME as u64);
+            }
             self.seg_has_speech = true;
             out.push(Heard::SpeechStart(self.frame_instant(f).unwrap_or(at)));
         }
+        if !self.seg_has_speech {
+            self.stt.trim_idle(1000);
+        }
         if let Some(text) = self.stt.accept(samples) {
             for c in self.seg.on_partial(&text) {
+                self.keep_clause_audio();
                 out.push(Heard::Clause {
                     text: c,
                     cut: Cut::Joiner,
                     speech_end: None,
                     stable_ms: None,
+                    early: false,
                 });
             }
             self.note_shown();
@@ -206,7 +288,7 @@ impl Listener {
         let need = if intent::is_stop(&self.display_pending()) {
             self.opts.stop_pause_ms
         } else {
-            self.opts.pause_ms
+            self.opts.pause_ms.max(self.hold_open_ms)
         };
         if self.seg_has_speech && silence >= need {
             out.extend(self.cut(Cut::Pause));
@@ -224,21 +306,25 @@ impl Listener {
             .map(|a| a.saturating_duration_since(self.shown_changed).as_secs_f64() * 1000.0);
         // The second pass re-decodes the whole segment, so it only replaces the text when no
         // joining word has already sent part of it.
-        let (first, second) = self.stt.finish_segment(self.seg.committed() == 0);
+        let (first, second) = self.stt.finish_segment(self.seg.committed() == 0, self.seg_has_speech);
         let text = match second {
             Some(s) if !s.is_empty() => s,
             _ => first,
         };
+        self.keep_clause_audio();
+        self.speech_from = None;
         self.shown.clear();
         self.seg_has_speech = false;
         self.seg_id += 1;
         self.preview_pending.clear();
         self.last_preview = None;
+        self.hold_open_ms = 0;
         self.seg.on_segment_end(&text).map(|text| Heard::Clause {
             text,
             cut,
             speech_end,
             stable_ms,
+            early: false,
         })
     }
 }

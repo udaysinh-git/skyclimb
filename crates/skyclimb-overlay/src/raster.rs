@@ -12,6 +12,29 @@ pub struct TextMask {
     pub cov: Vec<u8>,
 }
 
+/// Opacity for each coverage value of text drawn in `color`, the way DirectWrite blends grayscale text:
+/// coverage is the share of the pixel the glyph covers in linear light, and blending it straight into
+/// sRGB pixels makes dark text look thin and light text look heavy and blurred. This applies the
+/// same contrast lift and gamma 1.8 alpha correction Direct2D uses, which depend only on the text
+/// colour, so they hold over an opaque fill and over transparency alike. 0 maps to 0 and 255 to 1.
+pub fn text_alpha(color: Rgb) -> [f32; 256] {
+    // Direct2D's gamma ratios for gamma 1.8, and its default grayscale enhanced contrast.
+    const RATIOS: [f32; 4] = [0.1469 / 4.0, -0.8911 / 4.0, 1.4644 / 4.0, -0.3234 / 4.0];
+    const CONTRAST: f32 = 1.0;
+    let lightness = color.0 * 0.30 + color.1 * 0.59 + color.2 * 0.11;
+    // Less contrast lift for light text on dark, which would otherwise bloom.
+    let k = CONTRAST * (4.0 * (0.75 - lightness)).clamp(0.0, 1.0);
+    let f = color.0 * 0.25 + color.1 * 0.5 + color.2 * 0.25;
+    let mut out = [0.0f32; 256];
+    for (i, o) in out.iter_mut().enumerate() {
+        let a = i as f32 / 255.0;
+        let a = a * (k + 1.0) / (a * k + 1.0);
+        let g = &RATIOS;
+        *o = (a + a * (1.0 - a) * ((g[0] * f + g[1]) * a + (g[2] * f + g[3]))).clamp(0.0, 1.0);
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Rgb(pub f32, pub f32, pub f32);
 
@@ -81,7 +104,7 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 }
 
 /// Signed distance to a closed polygon (negative inside).
-fn sd_polygon(p: (f32, f32), v: &[(f32, f32)]) -> f32 {
+pub(crate) fn sd_polygon(p: (f32, f32), v: &[(f32, f32)]) -> f32 {
     let n = v.len();
     let dot = |a: (f32, f32), b: (f32, f32)| a.0 * b.0 + a.1 * b.1;
     let sub = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0, a.1 - b.1);
@@ -106,7 +129,7 @@ fn sd_polygon(p: (f32, f32), v: &[(f32, f32)]) -> f32 {
 }
 
 /// Signed distance to a rounded box centred at `c` with half extents `half` and corner radius `r`.
-fn sd_round_box(p: (f32, f32), c: (f32, f32), half: (f32, f32), r: f32) -> f32 {
+pub(crate) fn sd_round_box(p: (f32, f32), c: (f32, f32), half: (f32, f32), r: f32) -> f32 {
     let qx = (p.0 - c.0).abs() - half.0 + r;
     let qy = (p.1 - c.1).abs() - half.1 + r;
     let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
@@ -203,7 +226,7 @@ pub fn render_pointer(l: &PointerLayout, style: &PointerStyle, scale: f32, label
                 let d = sd_round_box(pp, c, (bw * 0.5, bh * 0.5), 4.0 * s);
                 let dsh = sd_round_box((pp.0, pp.1 - shadow_off), c, (bw * 0.5, bh * 0.5), 4.0 * s);
                 cv.over(i, INK, 0.25 * (1.0 - smoothstep(-s, 3.0 * s, dsh)));
-                cv.over(i, LABEL_BG, 0.92 * coverage(d));
+                cv.over(i, LABEL_BG, coverage(d));
                 cv.over(i, WHITE, 0.16 * coverage(d.abs() - 0.5 * s));
             }
         }
@@ -211,6 +234,7 @@ pub fn render_pointer(l: &PointerLayout, style: &PointerStyle, scale: f32, label
 
     if let (Some(m), Some(_)) = (label, l.label_box) {
         let (tx, ty) = (l.label_text_at.0 as usize, l.label_text_at.1 as usize);
+        let lut = text_alpha(WHITE);
         for my in 0..m.h {
             let y = ty + my;
             if y >= l.h {
@@ -223,7 +247,7 @@ pub fn render_pointer(l: &PointerLayout, style: &PointerStyle, scale: f32, label
                 }
                 let c = m.cov[my * m.w + mx];
                 if c > 0 {
-                    cv.over(y * l.w + x, WHITE, c as f32 / 255.0);
+                    cv.over(y * l.w + x, WHITE, lut[c as usize]);
                 }
             }
         }

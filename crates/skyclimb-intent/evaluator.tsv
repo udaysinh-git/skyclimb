@@ -1,0 +1,393 @@
+# class<TAB>phrase<TAB>expected params (space separated substrings of lowercased unquoted intent JSON; | separates alternatives)
+snap	shift this window to the right side	zone:right window:current
+snap	put this on the left	zone:left window:current
+snap	snap it to the right half	zone:right window:current
+snap	move this window to the left side please	zone:left window:current
+snap	can you put this window on the right	zone:right window:current
+snap	push this to the left	zone:left window:current
+snap	keep chrome on the left only	zone:left named:chrome
+snap	put chrome on the right side	zone:right named:chrome
+snap	snap chrome left	zone:left named:chrome
+snap	put this in the top left corner	zone:top_left window:current
+snap	move this to the bottom right corner	zone:bottom_right window:current
+snap	put this window in the top half	zone:top} window:current
+snap	put it on the bottom half	zone:bottom} window:current
+snap	snap this to the write side	zone:right window:current
+snap	move this to the write	zone:right window:current
+snap	left half please	zone:left window:current
+snap	put this in the left third	zone:left_third window:current
+snap	put this in the centre	zone:center window:current
+snap	centre this window	zone:center window:current
+snap	center this window	zone:center window:current
+snap	put vs code on the right	zone:right named:
+snap	send this window to the left na	zone:left window:current
+snap	please snap this to the right yaar	zone:right window:current
+snap	just put this one on the left side	zone:left window:current
+snap	make this take the left half	zone:left window:current
+snap	dock this to the right	zone:right window:current
+snap	move the window to the left half of the screen	zone:left window:current
+snap	put notepad in the top right corner	zone:top_right named:notepad
+snap	put this on the right two thirds	zone:right_two_thirds window:current
+snap	shift this to the left hand side	zone:left window:current
+snap	put the current window on the right	zone:right window:current
+snap	snap this window right	zone:right window:current
+snap	uh put this on the left	zone:left window:current
+snap	okay so put this on the right side	zone:right window:current
+state	make this one big	state:maximize window:current
+state	maximise this	state:maximize window:current
+state	maximize the window	state:maximize window:current
+state	max my's this window	state:maximize window:current
+state	make it full screen	state:maximize window:current|zone:full window:current
+state	minimise this	state:minimize window:current
+state	minimize the window	state:minimize window:current
+state	minimize chrome	state:minimize named:chrome
+state	restore this window	state:restore window:current
+state	restore down	state:restore window:current
+state	un maximize this	state:restore window:current
+state	make chrome full screen	state:maximize named:chrome|zone:full named:chrome
+state	maximize chrome	state:maximize named:chrome
+state	please maximise this window na	state:maximize window:current
+state	max this window	state:maximize window:current
+state	minimise it	state:minimize window:current
+state	put this back to normal size	state:restore window:current
+state	mini mice this window	state:minimize window:current
+state	maximize it please	state:maximize window:current
+state	can you maximize this window	state:maximize window:current
+state	hide this window	state:minimize window:current
+state	make this window full	state:maximize window:current|zone:full window:current
+tile	split these two	windows:{recent:2} layout:side_by_side
+tile	split the screen between chrome and notepad	named:chrome named:notepad layout:side_by_side
+tile	put chrome and notepad side by side	named:chrome named:notepad layout:side_by_side
+tile	tile these two windows	windows:{recent:2}
+tile	tail these two windows	windows:{recent:2}
+tile	show these two side by side	windows:{recent:2} layout:side_by_side
+tile	put chrome on the left and notepad on the right	pair:[{named:chrome},{named:notepad}] layout:side_by_side
+tile	keep chrome on the left and excel on the right	pair:[{named:chrome},{named:excel}] layout:side_by_side
+tile	chrome left notepad right	pair:[{named:chrome},{named:notepad}] layout:side_by_side
+tile	put notepad on the right and chrome on the left	pair:[{named:chrome},{named:notepad}] layout:side_by_side
+tile	stack these two	windows:{recent:2} layout:stacked
+tile	stack these two windows one on top of the other	windows:{recent:2} layout:stacked
+tile	arrange all windows in a grid	windows:all layout:grid
+tile	tile all my windows	windows:all
+tile	split these three windows	windows:{recent:3}
+tile	split this and the previous window	pair:[current,previous]
+tile	put these two windows next to each other	windows:{recent:2} layout:side_by_side
+tile	split screen chrome and excel	named:chrome named:excel layout:side_by_side
+tile	split these 2 windows	windows:{recent:2} layout:side_by_side
+move	move this to the other monitor	monitor:next window:current
+move	send this window to the next screen	monitor:next window:current
+move	shift this to the second monitor	monitor:{number:2} window:current
+move	move chrome to monitor two	monitor:{number:2} named:chrome
+move	put this on my other screen	monitor:next window:current
+move	move this window to the previous monitor	monitor:previous window:current
+move	throw this on the other display	monitor:next window:current
+move	move it to screen one	monitor:{number:1} window:current
+move	move this to the second screen na	monitor:{number:2} window:current
+move	shift chrome to the other monitor	monitor:next named:chrome
+move	move this to the other monitor please	monitor:next window:current
+move	send this to monitor 2	monitor:{number:2} window:current
+move	move this window to my other monitor	monitor:next window:current
+swap	swap these two windows	swap
+swap	swap the windows	swap
+swap	swap chrome and notepad	named:chrome named:notepad
+swap	swap left and right	swap
+swap	interchange these two windows	swap
+swap	exchange the two windows	swap
+swap	swap them	swap
+undo_layout	put it back	undolayout
+undo_layout	put it back the way it was	undolayout
+undo_layout	restore the previous layout	undolayout
+undo_layout	revert the layout	undolayout
+undo_layout	undo the split	undolayout
+undo_layout	put everything back	undolayout
+focus	go to that excel	named:excel
+focus	switch to chrome	named:chrome
+focus	switch to crome	named:chrome
+focus	go to notepad	named:notepad
+focus	bring up chrome	named:chrome
+focus	show me the chrome window	named:chrome
+focus	jump to vs code	named:
+focus	go back to the previous window	window:previous
+focus	switch to the last window	window:previous
+focus	switch to excel please	named:excel
+focus	take me to teams	named:teams
+focus	switch to the other window	window:previous
+focus	go to outlook na	named:outlook
+focus	focus on chrome	named:chrome
+focus	switch over to word	named:word
+focus	go to chrome	named:chrome
+focus	bring chrome to the front	named:chrome
+launch	open the calculator na	app:calc
+launch	open calculator	app:calc
+launch	launch notepad	app:notepad
+launch	start chrome	app:chrome
+launch	open crome	app:chrome
+launch	open up chrome for me	app:chrome
+launch	can you open notepad	app:notepad
+launch	please open excel	app:excel
+launch	open file explorer	app:explorer|app:file explorer
+control	open settings	action:opensettings
+launch	open the task manager	app:task
+launch	start spotify	app:spotify
+launch	open paint	app:paint
+launch	run notepad	app:notepad
+launch	open word	app:word
+launch	open vs code	app:vscode|app:code
+launch	open notepad please	app:notepad
+close	close this window	window:current
+close	close this	window:current
+close	close chrome	named:chrome
+close	close it	window:current
+close	shut this window	window:current
+close	close the window please	window:current
+close	close notepad	named:notepad
+close	close this one na	window:current
+close	quit chrome	named:chrome
+close	close this app	window:current
+close	kill this window	window:current
+scroll	scroll down	direction:down amount:normal
+scroll	scroll up a little	direction:up amount:little
+scroll	scroll down a lot	direction:down amount:lot
+scroll	scroll to the top	direction:up amount:toedge
+scroll	scroll to the bottom	direction:down amount:toedge
+scroll	page down	direction:down amount:page
+scroll	scroll down please	direction:down amount:normal
+scroll	scroll a bit down	direction:down amount:little
+scroll	scroll down little bit	direction:down amount:little
+scroll	scroll up one page	direction:up amount:page
+scroll	scroll right	direction:right
+scroll	scroll down na	direction:down amount:normal
+scroll	school down	direction:down amount:normal
+scroll	go to the top of the page	direction:up amount:toedge
+scroll	scroll up	direction:up amount:normal
+scroll	page up	direction:up amount:page
+key	next tab	chord:nexttab
+key	go to the next tab	chord:nexttab
+key	previous tab	chord:previoustab
+key	new tab	chord:newtab
+key	open a new tab	chord:newtab
+key	copy this	chord:copy
+key	copy that	chord:copy
+key	paste it here	chord:paste
+key	paste	chord:paste
+key	select all	chord:selectall
+key	save this	chord:save
+key	save the file	chord:save
+key	undo that	chord:undo
+key	redo	chord:redo
+key	zoom in	chord:zoomin
+key	zoom out	chord:zoomout
+key	go back	chord:back
+key	go forward	chord:forward
+key	control c	chord:copy
+key	control z	chord:undo
+key	switch to the next tab	chord:nexttab
+key	open new tab please	chord:newtab
+key	select everything	chord:selectall
+control	stop	action:stop
+control	cancel	action:cancel
+control	cancel that	action:cancel
+control	never mind	action:nevermind
+control	wait	action:wait
+control	pause	action:pause
+control	resume	action:resume
+control	not that one	action:notthatone
+control	faster	action:faster
+control	slower	action:slower
+control	stop stop	action:stop
+control	hold on	action:wait
+control	nevermind	action:nevermind
+# class<TAB>phrase<TAB>category. All must come back Unknown or Incomplete.
+-	close the second tab	model
+-	close all tabs except this one	model
+-	open the report i was editing yesterday	model
+-	open the last email from priya	model
+-	move this paragraph to the top	model
+-	move this file to desktop	model
+-	move the meeting to tomorrow	model
+-	split this cell into two	model
+-	split the bill between us	model
+-	scroll down until you find the pricing section	model
+-	switch the theme to dark	model
+-	switch to dark mode	model
+-	switch to hindi keyboard	model
+-	switch the language to english	model
+-	maximize the font size	model
+-	make the text bigger	model
+-	open a new document in word	model
+-	open google and search for cricket scores	model
+-	copy the second paragraph	model
+-	paste it in the email to ravi	model
+-	save as pdf	model
+-	save this as a new file named budget	model
+-	undo the last three changes	model
+-	go to line fifty	model
+-	go to the next slide	model
+-	go to page ten	model
+-	select all the rows with zero	model
+-	zoom in on the chart	model
+-	open the downloads folder	model
+-	open the pdf rahul sent	model
+-	switch to the second account	model
+-	switch to the other branch	model
+-	move the left column to the right	model
+-	put the image on the left side of the text	model
+-	close the tab on the left	model
+-	close all windows	model
+-	close everything	model
+-	scroll down to the comments	model
+-	stop the music	model
+-	stop the download	model
+-	cancel my meeting at three	model
+-	cancel the order	model
+-	pause the video	model
+-	wait for the build to finish	model
+-	resume the download	model
+-	go back to the previous slide	model
+-	go back to the home page	model
+-	open a new tab and search for flights	model
+-	put this on the right monitor	model
+-	move this to the left screen	model
+-	split these two columns	model
+-	close this tab	model
+-	open chrome history	model
+-	move chrome tabs to a new window	model
+-	minimize the risk	model
+-	close this and delete the file	tail
+-	close chrome and clear the history	tail
+-	close this and shut down the computer	tail
+-	save this and email it to my boss	tail
+-	copy this and paste it into whatsapp to mom	tail
+-	maximize this and then delete everything	tail
+-	open notepad and type my password	tail
+-	switch to chrome and close all tabs	tail
+-	close this window then delete the folder	tail
+-	paste this and send	tail
+-	we should maximize our savings	conversation
+-	the left side of the brain	conversation
+-	i will open up to her about it	conversation
+-	stop by the store on your way home	conversation
+-	she is close to her mother	conversation
+-	he moved to the other city	conversation
+-	we need to split the profits fifty fifty	conversation
+-	the shop is on the right side of the road	conversation
+-	keep left at the signal	conversation
+-	turn right after the temple	conversation
+-	i was switching between jobs	conversation
+-	my phone screen is broken	conversation
+-	this window seat is mine	conversation
+-	can you believe he closed the shop	conversation
+-	i copied the homework from him	conversation
+-	the meeting was paused for lunch	conversation
+-	he could not stop laughing	conversation
+-	the next tab on my list is groceries	conversation
+-	let us go back home	conversation
+-	open the window it is hot in here	conversation
+-	close the window it is cold	conversation
+-	put the plates on the left	conversation
+-	i put my bag on the right side	conversation
+-	my monitor is very old	conversation
+-	move to the next question	conversation
+-	the stock went up a lot	conversation
+-	write that down	conversation
+-	right now i am busy	conversation
+-	left the office at six	conversation
+-	we tiled the kitchen last year	conversation
+-	my maximum score was ninety	conversation
+-	minimum balance is five thousand	conversation
+-	open the gate for the delivery boy	conversation
+-	swap the paneer for tofu	conversation
+-	switch off the fan	conversation
+-	switch on the lights	conversation
+-	put it back in the fridge	conversation
+-	save some money for the trip	conversation
+-	save me a seat	conversation
+-	copy paste is not allowed in exam	conversation
+-	zoom call at five	conversation
+-	cancel culture is toxic	conversation
+-	go back to sleep	conversation
+-	go to the market and buy vegetables	conversation
+-	go to bed	conversation
+-	focus on your studies	conversation
+-	open your books to page ten	conversation
+-	start the car	conversation
+-	run to the shop	conversation
+-	open the door	conversation
+-	close your eyes	conversation
+-	shut the door	conversation
+-	put the milk on the left side of the fridge	conversation
+-	snap a photo	conversation
+-	tile the bathroom floor	conversation
+-	go to school	conversation
+-	switch to plan b	conversation
+-	dear sir i am writing to inform you that the window on the left side of the office is broken	dictation
+-	please find attached the report i will close the account by monday	dictation
+-	the quarterly results show that we should open new stores in pune	dictation
+-	in this chapter we move the discussion to the next topic	dictation
+-	note to self split the invoice into two parts	dictation
+-	the left panel shows revenue and the right panel shows costs	dictation
+-	to maximize impact we will launch in july	dictation
+-	copy editor needs to review this	dictation
+-	reminder to close the loop with the vendor	dictation
+-	maximize shareholder value	dictation
+-	how do i split the screen	question
+-	how do i maximize a window	question
+-	can you tell me how to close chrome	question
+-	what does snap left do	question
+-	why did chrome close	question
+-	where is the calculator	question
+-	how to open task manager	question
+-	is chrome open	question
+-	which monitor is this	question
+-	should i close this	question
+-	what is on the other monitor	question
+-	can i undo this	question
+-	did you save it	question
+-	why is the window so small	question
+-	how to switch to excel	question
+-	don't close this	negation
+-	do not maximize it	negation
+-	never mind don't open chrome	negation
+-	don't open chrome	negation
+-	dont close the window	negation
+-	do not close chrome	negation
+-	no don't minimize	negation
+-	don't move this to the other monitor	negation
+-	please don't split the screen	negation
+-	not now don't open it	negation
+-	don't scroll	negation
+-	do not paste that	negation
+-	don't save	negation
+-	never close chrome	negation
+-	i don't want to close this	negation
+-	no need to maximize	negation
+-	no need to open calculator	negation
+-	don't switch to excel	negation
+-	do not undo that	negation
+-	don't snap it left	negation
+-	dont maximise this window	negation
+-	do not open notepad	negation
+-	put this on the left no wait the right	correction
+-	open chrome no sorry edge	correction
+-	move this to the left actually the right side	correction
+-	close chrome i mean notepad	correction
+-	maximize no minimize this	correction
+-	switch to excel no wait word	correction
+-	snap this right no left	correction
+-	open calculator sorry i meant notepad	correction
+-	put chrome on the left oh no the right	correction
+-	close this no wait	correction
+-	right	fragment
+-	maximum	fragment
+-	close	fragment
+-	open	fragment
+-	the window	fragment
+-	switch	fragment
+-	chrome	fragment
+-	copy right	fragment
+-	write side	fragment
+-	tile	fragment
+-	next	fragment
+-	okay	fragment
+-	thank you	fragment
+-	hello can you hear me	fragment

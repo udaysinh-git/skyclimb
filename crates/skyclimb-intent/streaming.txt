@@ -1,0 +1,47 @@
+# id<TAB>expected class (- = must never fire)<TAB>expected params<TAB>earliest acceptable prefix (word count, 0 = never)<TAB>final sentence
+# Prefixes are generated word by word from the final sentence (each partial transcript is one word longer).
+close_tab	-		0	close this tab
+settings_dark	-		0	open settings and turn on dark mode
+move_file	-		0	move this file to desktop
+split_columns	-		0	split these two columns
+close_chrome_tabs	-		0	close chrome tabs from yesterday
+chrome_history	-		0	open chrome history
+max_font	-		0	maximize the font size
+left_no_right	-		0	put this on the left no wait the right
+excel_sheet	-		0	switch to excel sheet two
+copy_para	-		0	copy this paragraph into the email
+save_pdf	-		0	save as pdf
+scroll_comments	-		0	scroll down to the comments
+back_home	-		0	go back to the home page
+stop_music	-		0	stop the music
+close_window_cold	-		0	close the window it is cold in here
+undo_three	-		0	undo the last three changes
+zoom_chart	-		0	zoom in on the chart
+notepad_password	-		0	open notepad and type my password
+close_delete	-		0	close this and delete the file
+close_window_other	-		0	close this window and the other one too
+dont_close	-		0	don't close this
+do_not_close	-		0	do not close this window
+open_up	-		0	i will open up to her about it
+maximize_savings	-		0	we should maximize our savings
+how_split	-		0	how do i split the screen
+put_para	-		0	put this paragraph at the top
+switch_dark	-		0	switch to dark mode
+switch_theme	-		0	switch the theme to dark
+open_report	-		0	open the report i was editing yesterday
+right_monitor	-		0	put this on the right monitor
+left_screen	-		0	move this to the left screen
+open_word_doc	-		0	open word document from desktop
+snap_two	tile	pair:[current,{named:chrome}]	6	snap this left and chrome right
+chrome_notepad	tile	pair:[{named:chrome},{named:notepad}] layout:side_by_side	10	put chrome on the left and notepad on the right
+split_between	tile	named:chrome named:notepad	7	split the screen between chrome and notepad
+max_window	state	state:maximize window:current	2	maximize this window
+calc_na	launch	app:calc	2	open calculator na
+other_monitor	move	monitor:next window:current	6	move this to the other monitor please
+switch_chrome	focus	named:chrome	3	switch to chrome
+move_chrome	move	monitor:next named:chrome	6	move chrome to the other monitor
+go_excel	focus	named:excel	4	go to that excel
+tile_two	tile	windows:{recent:2}	4	tile these two windows
+scroll_little	scroll	direction:up amount:little	5	scroll up a little
+next_tab	key	chord:nexttab	2	next tab please
+never_mind	control	action:nevermind	2	never mind don't open chrome

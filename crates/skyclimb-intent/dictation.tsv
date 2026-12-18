@@ -1,0 +1,33 @@
+dictate	Dictate
+hello comma world full stop	1 InsertText("hello, world.")
+how are you question mark	2 InsertText(" How are you?")
+scratch that	2 Backspace(13)
+cap delhi new line all caps india	3 InsertText(" Delhi\nINDIA")
+new paragraph no caps TEST literal comma	4 InsertText("\n\ntest comma")
+open quote good morning close quote exclamation mark	5 InsertText(" “good morning”!")
+open bracket twenty one close bracket	6 InsertText(" (21)")
+strike that	6 Backspace(5)
+delete that	5 Backspace(16)
+undo that	7 Key(Undo)
+a at the rate example dot in	8 InsertText("a@example.in")
+select that	8 Key(Select(12))
+delete the last word	9 Key(DeleteLastWord)
+é👩‍💻	10 InsertText("é👩‍💻")
+scratch that	10 Backspace(2)
+stop dictating	EndDictation
+type stop	11 InsertText("stop")
+scratch that	11 Backspace(4)
+start typing	Dictate
+close this	12 InsertText("close this")
+type stop	13 InsertText(" stop")
+cap	-
+mumbai colon one two zero five	14 InsertText(" Mumbai: 1205")
+no space	-
+percent	15 InsertText("%")
+next line rupees fifty six point five	16 InsertText("\n₹56.5")
+full stop no caps ABC	17 InsertText(". abc")
+stop	Stop
+dictation mode	Dictate
+literal full stop	18 InsertText("full stop")
+command mode	EndDictation
+type two hundred and fifty seven	19 InsertText("257")

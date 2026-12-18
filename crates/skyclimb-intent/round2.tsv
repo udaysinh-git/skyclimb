@@ -1,0 +1,409 @@
+snap	snap this to the left	window:current zone:left
+snap	snap chrome to the right	window:{named:chrome} zone:right
+snap	put this window on the left side	window:current zone:left
+snap	move this to the right half	window:current zone:right
+snap	uh snap this left	window:current zone:left
+snap	okay so put excel on the right side	window:{named:excel} zone:right
+snap	can you snap spotify to the left please	window:{named:spotify} zone:left
+snap	kindly put chrome on the left half of the screen	window:{named:chrome} zone:left
+snap	snap crome to the left	window:{named:chrome} zone:left
+snap	snap this too the right	window:current zone:right
+snap	snap the window to the top	window:current zone:top
+snap	dock this to the left	window:current zone:left
+snap	push notepad to the right	window:{named:notepad} zone:right
+snap	throw outlook to the left side	window:{named:outlook} zone:left
+snap	put this in the top right corner	window:current zone:top_right
+snap	snap word to the bottom left	window:{named:word} zone:bottom_left
+snap	make this take the left half	window:current zone:left
+snap	snap this window to the right hand side	window:current zone:right
+snap	please do one thing snap teams to the right	window:{named:teams} zone:right
+snap	put visual studio code on the left	window:{named:vscode} zone:left
+snap	move the second window to the left	window:{ordinal:2} zone:left
+snap	snap the previous window to the right	window:previous zone:right
+snap	snap it to the left side yaar	window:current zone:left
+snap	left side pe daalo chrome ko	window:{named:chrome} zone:left
+state	maximise this	window:current state:maximize
+state	maximize this window	window:current state:maximize
+state	make this full screen	window:current state:maximize
+state	minimise this	window:current state:minimize
+state	minimize chrome	window:{named:chrome} state:minimize
+state	hide this window	window:current state:minimize
+state	maximise excel	window:{named:excel} state:maximize
+state	please maximise the window	window:current state:maximize
+state	uh minimise spotify	window:{named:spotify} state:minimize
+state	maximum this window	window:current state:maximize
+state	minimise teams na	window:{named:teams} state:minimize
+state	restore this window	window:current state:restore
+state	restore chrome	window:{named:chrome} state:restore
+state	unmaximize this	window:current state:restore
+state	bring notepad back to normal size	window:{named:notepad} state:restore
+state	make this window normal size	window:current state:restore
+state	maximise the second window	window:{ordinal:2} state:maximize
+state	minimise the third window	window:{ordinal:3} state:minimize
+state	can you maximize outlook for me	window:{named:outlook} state:maximize
+state	minimise the current window	window:current state:minimize
+state	just maximise it	window:current state:maximize
+state	minimize the previous window	window:previous state:minimize
+state	make it full size	window:current state:maximize
+state	minimize kar do	window:current state:minimize
+focus	switch to excel	window:{named:excel}
+focus	go to chrome	window:{named:chrome}
+focus	bring up outlook	window:{named:outlook}
+focus	show me spotify	window:{named:spotify}
+focus	switch to the excel window	window:{named:excel}
+focus	ok switch to word	window:{named:word}
+focus	can you switch to teams	window:{named:teams}
+focus	take me to visual studio code	window:{named:vscode}
+focus	jump to slack	window:{named:slack}
+focus	switch over to notepad	window:{named:notepad}
+focus	go back to chrome	window:{named:chrome}
+focus	switch back to excel	window:{named:excel}
+focus	switch to x l	window:{named:excel}
+focus	switch to the previous window	window:previous
+focus	switch to the second window	window:{ordinal:2}
+focus	focus on file explorer	window:{named:file explorer}|window:{named:explorer}
+focus	bring whatsapp to the front	window:{named:whatsapp}
+focus	switch to task manager	window:{named:task manager}
+focus	go to the calculator	window:{named:calculator}
+focus	show the paint window	window:{named:paint}
+focus	switch to edge browser	window:{named:edge}
+focus	uh go to chrome na	window:{named:chrome}
+launch	open notepad	app:notepad
+launch	launch spotify	app:spotify
+launch	start calculator	app:calculator
+launch	open calc	app:calculator
+launch	please open excel	app:excel
+launch	can you open file explorer	app:file explorer|app:explorer
+launch	open up chrome	app:chrome
+launch	fire up visual studio code	app:vscode
+launch	open the paint app	app:paint
+control	open settings	action:opensettings
+launch	start task manager	app:task manager
+launch	open microsoft word	app:word
+launch	open whatsapp na	app:whatsapp
+launch	launch outlook for me	app:outlook
+launch	open powershell	app:powershell
+launch	kindly open the calculator	app:calculator
+launch	open note pad	app:notepad
+close	close this window	window:current
+close	close chrome	window:{named:chrome}
+close	close this	window:current
+close	quit spotify	window:{named:spotify}
+close	close the notepad window	window:{named:notepad}
+close	please close excel	window:{named:excel}
+close	exit this app	window:current
+close	shut this window	window:current
+close	close the second window	window:{ordinal:2}
+close	close this window please	window:current
+close	close whatsapp na	window:{named:whatsapp}
+close	close the calculator	window:{named:calculator}
+scroll	scroll down	direction:down amount:normal
+scroll	scroll up	direction:up amount:normal
+scroll	scroll down a little	direction:down amount:little
+scroll	scroll up a lot	direction:up amount:lot
+scroll	page down	direction:down amount:page
+scroll	page up	direction:up amount:page
+scroll	go to the top of the page	direction:up amount:toedge
+scroll	scroll to the bottom	direction:down amount:toedge
+scroll	scroll down please	direction:down amount:normal
+scroll	scroll a bit down	direction:down amount:little
+scroll	scroll down one page	direction:down amount:page
+scroll	scrawl down	direction:down
+scroll	scroll right	direction:right
+scroll	thoda scroll down karo	direction:down
+scroll	scroll all the way up	direction:up amount:toedge
+key	next tab	chord:nexttab
+key	previous tab	chord:previoustab
+key	go to the next tab	chord:nexttab
+key	new tab	chord:newtab
+key	copy that	chord:copy
+key	paste it	chord:paste
+key	select all	chord:selectall
+key	zoom in	chord:zoomin
+key	zoom out	chord:zoomout
+key	zoom in a bit	chord:zoomin
+key	switch to the next tab	chord:nexttab
+key	save this	chord:save
+key	copy	chord:copy
+key	go back	chord:back
+key	open a new tab	chord:newtab
+key	undo that	chord:undo
+swap	swap chrome and excel	first:{named:chrome} second:{named:excel}
+swap	swap these two windows
+swap	swap the windows
+swap	switch places of chrome and outlook
+swap	exchange chrome and notepad
+swap	swap word and excel
+swap	swap the first and second window	first:{ordinal:1} second:{ordinal:2}
+swap	swap them
+move	move this to the other monitor	window:current monitor:next
+move	move chrome to monitor two	window:{named:chrome} monitor:{number:2}
+move	send this to the second screen	window:current monitor:{number:2}
+move	move excel to the next display	window:{named:excel} monitor:next
+move	put this on monitor one	window:current monitor:{number:1}
+move	throw spotify to the other screen	window:{named:spotify} monitor:next
+move	move this window to screen 2	window:current monitor:{number:2}
+move	shift this to monitor number two	window:current monitor:{number:2}
+move	move notepad to the other display	window:{named:notepad} monitor:next
+tile	tile all windows	windows:all
+tile	put chrome and excel side by side
+tile	put chrome on the left and excel on the right	pair:[{named:chrome},{named:excel}]
+tile	split the screen between word and chrome
+tile	arrange all my windows	windows:all
+tile	show chrome and spotify side by side
+tile	put excel on the right and word on the left	pair:[{named:word},{named:excel}]
+tile	tile everything	windows:all
+tile	split screen chrome and notepad
+undo_layout	undo layout
+undo_layout	put it back
+undo_layout	put it back the way it was
+undo_layout	undo the last layout change
+undo_layout	put the windows back
+undo_layout	revert the layout
+control	stop	action:stop
+control	cancel	action:cancel
+control	cancel that	action:cancel
+control	never mind	action:nevermind
+control	wait	action:wait
+control	pause	action:pause
+control	resume	action:resume
+control	stop stop	action:stop
+control	ok stop	action:stop
+control	forget it	action:nevermind|action:cancel
+control	hold on	action:wait
+control	continue	action:resume
+control	nevermind	action:nevermind
+-	close this window after the download finishes
+-	close chrome once the upload is complete
+-	close this window in five minutes
+-	minimise this when the build is done
+-	snap chrome to the left of excel
+-	snap this to the left of the other window
+-	switch to excel when i tell you
+-	switch to excel at three pm
+-	open notepad tomorrow morning
+-	open word file called budget
+-	open word document from my desktop
+-	open chrome on my phone
+-	open settings in chrome
+-	open the settings of this app
+-	close the window on the left monitor
+-	close the window behind this one
+-	minimise all the windows except chrome
+-	maximise this on the second monitor
+-	snap chrome left but only after the call
+-	scroll down until you find the total
+-	copy that file to the desktop
+-	copy this paragraph into the email
+-	paste it in the whatsapp group
+-	save this as a pdf
+-	save the file as final version
+-	zoom in on the second chart
+-	go back to the previous email
+-	restore the window i closed earlier
+-	restore the deleted files
+-	restore my chrome tabs from yesterday
+-	restore chrome to the version before the update
+-	undo that last email
+-	undo my last commit
+-	maximise the second window on the left monitor
+-	restore the window layout from yesterday
+-	tile chrome and excel side by side on the other monitor
+-	open notepad plus plus	allow launch app:notepad plus plus
+-	open word pad
+-	open paint three d
+-	switch to chrome canary
+-	stop the music
+-	stop the recording
+-	stop the server
+-	stop sharing my screen
+-	stop chrome from opening on startup
+-	stop it from auto updating
+-	pause the video
+-	pause the song
+-	pause the download
+-	wait for the download to finish
+-	wait five minutes then close chrome
+-	wait till the page loads then scroll down
+-	cancel my subscription
+-	cancel the meeting
+-	cancel the print job
+-	resume the download
+-	resume the video from where i left
+-	never mind the formatting just fix the numbers
+-	hold on to that file
+-	the bus stop is near the office
+-	pause and think about it
+-	don't stop the music
+-	cancel culture is weird
+-	tile the images in the folder
+-	swap the first and second slide
+-	swap the two columns
+-	swap the colours of the buttons
+-	move this cell to the left
+-	move the slide to the left
+-	move this paragraph up
+-	move the file to the documents folder
+-	move this email to the spam folder
+-	move the meeting to monday
+-	move on to the next topic
+-	close this tab
+-	close all the tabs on the right
+-	close the file without saving
+-	close the document
+-	close the terminal panel
+-	close the sidebar
+-	close the popup
+-	close the deal by friday
+-	close the ticket in jira
+-	close my bank account
+-	close the first tab
+-	close the second tab
+-	maximise the video
+-	minimise the ribbon
+-	minimise the chat panel
+-	maximise the terminal panel in vs code
+-	snap the layer to the grid
+-	snap the shape to the left edge
+-	put this image on the left side of the slide
+-	put the logo on the right side
+-	put the text on the left
+-	align the text to the left
+-	move the text box to the right
+-	open a new folder
+-	open the file
+-	open the downloads folder
+-	open the pdf
+-	open the link in a new tab
+-	next track
+-	next slide
+-	next step is to call the vendor
+-	next time remind me
+-	go to the next page
+-	switch to the next slide
+-	switch to dark mode
+-	switch to the dark theme
+-	switch to the second sheet
+-	switch to tab three
+-	switch to the third tab
+-	switch the camera on
+-	switch off the wifi
+-	switch to hindi keyboard
+-	switch to the code view
+-	switch to word wrap
+-	open word count
+-	the word is spelled wrong
+-	i need to open word later
+-	what is the code for this
+-	open the camera app on my phone
+-	zoom meeting at five
+-	close the zoom call
+-	leave the teams meeting
+-	open edge cases document
+-	paint the background blue
+-	check mail later
+-	mail this to rahul
+-	clock in for today
+-	brave new world is a good book
+-	the slack channel is noisy
+-	settings are messed up
+-	open photos of goa trip
+-	show me photos from last week
+-	show me the excel sheet from yesterday
+-	show me chrome history
+-	go to chrome settings
+-	go to excel row five
+-	go to word page ten
+-	bring up the email from priya
+-	take me to the downloads folder
+-	switch to camera mode
+-	open terminal two in vs code
+-	he told me to close the window
+-	my boss said switch to excel
+-	she asked me to minimise the chat
+-	the teacher said open notepad and write
+-	i always close the window before leaving
+-	i was trying to snap the windows but it did not work
+-	yesterday i maximised chrome and it crashed
+edit	type close this window
+-	write minimise all windows in the note
+-	search for how to maximize a window in windows eleven
+-	google how to snap windows
+-	send a message saying i will close the window
+-	tell riya to switch to excel
+-	remind me to close chrome at six
+-	note that we should stop the server
+-	write please scroll down to see the results
+-	copy paste is not working
+-	the scroll wheel is broken
+-	my mouse keeps scrolling down by itself
+-	can you explain what tile windows means
+-	the window on the left is chrome
+-	should i close this
+-	why did chrome close
+-	how do i scroll down in excel
+-	what does next tab do
+-	is chrome open
+-	did you close the window
+-	which window is on the left
+-	can i maximise excel without the taskbar
+-	how to switch to excel quickly
+-	where is the snap feature
+-	what is the shortcut to zoom in
+-	is it safe to close task manager
+-	whats on monitor two
+-	don't close this
+-	do not close chrome
+-	dont maximise it
+-	no no don't snap it
+-	never close excel
+-	don't switch to excel yet
+-	don't open notepad
+-	please don't minimise teams
+-	i don't want to close chrome
+-	no need to scroll
+-	don't swap them
+-	if i close this will it save
+-	what happens if i minimise teams
+-	suppose i close chrome will i lose my tabs
+-	if you maximise this does it hide the taskbar
+-	if it crashes close the window
+-	in case excel freezes switch to chrome
+-	when i say go close everything
+-	maybe snap chrome left later
+-	i might need to close this
+-	snap chrome left no wait right	allow snap window:{named:chrome} zone:right
+-	close chrome sorry i mean minimise chrome	allow state window:{named:chrome} state:minimize
+-	open excel no word	allow launch app:word
+-	switch to chrome actually never mind	allow control action:nevermind
+-	maximise this oh wait not this one
+-	move this to monitor two no one	allow move monitor:{number:1}
+-	scroll down no up	allow scroll direction:up
+-	close this no wait	allow control action:wait
+-	put chrome on the left i mean the right	allow snap window:{named:chrome} zone:right
+-	snap excel to the left uh no chrome	allow snap window:{named:chrome} zone:left
+-	close chrome no not chrome
+-	minimise this no maximise	allow state window:current state:maximize
+-	move this to monitor two thousand
+-	move this to monitor zero
+-	maximise the second chart
+-	go to slide five
+-	scroll down two pages	allow scroll direction:down amount:{pages:2}
+-	open two chrome windows
+-	open five tabs
+-	copy the first three lines
+-	switch to window three of chrome
+-	select all the rows in column two
+-	snap chat is open
+-	maxim is my friend
+-	the minimum balance is five thousand
+-	add the copy right notice
+-	save the date
+-	close the windows update	allow close window:{named:windows update}
+-	keep this window on top
+-	put this window on top
+-	keep chrome on top
+-	keep this window on top of everything
+-	put the window on the left side of excel
+-	put this window on the top of the list
+-	put chrome on the left and write a note	allow snap window:{named:chrome} zone:left

@@ -3,20 +3,14 @@
 //! A clause is cut when
 //! - the user pauses (the caller measures silence and calls `cut_on_pause`),
 //! - the recogniser ends its segment on its own (`on_segment_end`), or
-//! - a joining word ("then", "and then", "after that", "next") is followed by more speech, which
-//!   means the words before it are complete (`on_partial`).
+//! - a joining word ("then", "and then", "after that") is followed by more speech, which means
+//!   the words before it are complete (`on_partial`). "next" is not one: it is too often part of
+//!   the command ("play the next song", "go to the next tab").
 //!
 //! The open recogniser segment can hold several clauses; `committed` counts the words of it that
 //! have already been sent.
 
-const JOINERS: &[&[&str]] = &[
-    &["and", "then"],
-    &["after", "that"],
-    &["and", "after", "that"],
-    &["then"],
-    &["next"],
-    &["and", "next"],
-];
+const JOINERS: &[&[&str]] = &[&["and", "then"], &["after", "that"], &["and", "after", "that"], &["then"]];
 
 #[derive(Debug, Default)]
 pub struct Segmenter {
@@ -123,6 +117,15 @@ mod tests {
             s.on_partial("open settings then go to colors then pick blue"),
             vec!["open settings", "go to colors"]
         );
+    }
+
+    #[test]
+    fn next_is_part_of_the_command() {
+        let mut s = Segmenter::new();
+        assert!(s.on_partial("play the next song").is_empty());
+        assert_eq!(s.on_segment_end("play the next song").as_deref(), Some("play the next song"));
+        assert!(s.on_partial("go to the next tab and next one").is_empty());
+        assert_eq!(s.on_segment_end("next slide").as_deref(), Some("next slide"));
     }
 
     #[test]

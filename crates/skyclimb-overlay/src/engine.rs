@@ -3,6 +3,7 @@
 //! The loop sleeps in `MsgWaitForMultipleObjectsEx` on a waitable timer. While something is moving the
 //! timer is armed for the next frame (about 60 fps); when nothing is, it is cancelled or armed for the one
 //! future deadline (an outline fading or the pointer parking), so an idle overlay does not wake at all.
+//! Annotations share the same clock: they ask for frames only while they animate (see `annots`).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -11,9 +12,10 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crate::anim::{self, Glide};
+use crate::annots::Annots;
 use crate::raster::{self, OutlineGeom, PointerLayout, PointerStyle, Rgb, TextMask};
 use crate::sys::{self, FrameTimer, Surface};
-use crate::{Done, Kind, MAX_LABEL_CHARS, OverlayOptions, Rect, Speed};
+use crate::{AnnotId, AnnotInfo, AnnotOptions, Clear, Done, Geom, Kind, MAX_LABEL_CHARS, OverlayOptions, Rect, Shape, Speed, Target};
 
 const FRAME: Duration = Duration::from_micros(16_667);
 /// Label text height in logical pixels.
@@ -50,7 +52,7 @@ impl ActionKind {
     }
 }
 
-/// Everything except `Hide`, `Capture` and `Quit` goes through the ordered action queue.
+/// Pointer actions go through the ordered queue; everything else applies as soon as it arrives.
 pub enum Cmd {
     Action {
         kind: ActionKind,
@@ -59,6 +61,35 @@ pub enum Cmd {
     },
     Hide,
     Capture(bool),
+    /// Change the destination of the glide in progress and drop queued moves.
+    Retarget {
+        target: Target,
+        label: Option<String>,
+        sent: Instant,
+        reply: SyncSender<Done>,
+    },
+    /// Snap a running glide to its end.
+    FinishNow,
+    Annotate {
+        id: AnnotId,
+        shape: Shape,
+        opts: AnnotOptions,
+        sent: Instant,
+    },
+    Update {
+        id: AnnotId,
+        geom: Geom,
+        sent: Instant,
+        reply: SyncSender<Result<(), String>>,
+    },
+    Clear {
+        which: Clear,
+        reply: SyncSender<usize>,
+    },
+    List(SyncSender<Vec<AnnotInfo>>),
+    Visible(bool),
+    Replay(AnnotId),
+    Recolor(AnnotId, crate::Color),
     Quit,
 }
 
@@ -70,6 +101,12 @@ pub struct Shared {
     pub wakes: AtomicU64,
     /// Pointer frames put on screen.
     pub frames: AtomicU64,
+    /// Frames in which at least one annotation was drawn or faded.
+    pub annot_frames: AtomicU64,
+    /// Last annotation id handed out.
+    pub next_id: AtomicU64,
+    /// The accent colour, `0xRRGGBB`.
+    pub accent: AtomicU64,
 }
 
 struct Queued {
@@ -130,6 +167,7 @@ struct Engine {
 
     pointer: Surface,
     outlines: Vec<Surface>,
+    annots: Annots,
     timer: FrameTimer,
 
     pos: (f64, f64),
@@ -174,6 +212,7 @@ pub fn run(opts: OverlayOptions, rx: Receiver<Cmd>, ready: SyncSender<Result<isi
     let excluded = opts.exclude_from_capture && pointer.set_capture_excluded(true) && pointer.capture_excluded() == Some(true);
     shared.capture_excluded.store(excluded, Ordering::Relaxed);
 
+    let annots = Annots::new(pointer.hwnd(), opts.exclude_from_capture, opts.accent);
     let start = opts
         .start_at
         .or_else(sys::cursor_pos)
@@ -187,6 +226,7 @@ pub fn run(opts: OverlayOptions, rx: Receiver<Cmd>, ready: SyncSender<Result<isi
         exclude: opts.exclude_from_capture,
         timer,
         outlines: Vec::new(),
+        annots,
         pos: (start.0 as f64, start.1 as f64),
         dpi: sys::dpi_at(start.0, start.1),
         label: None,
@@ -267,11 +307,75 @@ impl Engine {
                 for s in &self.outlines {
                     ok &= s.set_capture_excluded(on);
                 }
+                ok &= self.annots.set_capture_excluded(on);
                 self.shared
                     .capture_excluded
                     .store(on && ok && self.pointer.capture_excluded() == Some(true), Ordering::Relaxed);
             }
+            Cmd::Retarget {
+                target,
+                label,
+                sent,
+                reply,
+            } => self.retarget(target, label, sent, reply),
+            Cmd::FinishNow => {
+                // A glide queued in the same batch has not started yet; start it so it can be snapped.
+                if self.running.is_none()
+                    && self.queue.front().is_some_and(|q| matches!(q.kind, ActionKind::Move { .. }))
+                    && let Some(q) = self.queue.pop_front()
+                {
+                    self.start(q, Instant::now());
+                }
+                if let Some(r) = &mut self.running
+                    && r.glide.is_some()
+                {
+                    r.ms = 0.0;
+                }
+            }
+            Cmd::Annotate { id, shape, opts, sent } => self.annots.add(id, shape, opts, sent),
+            Cmd::Update { id, geom, sent, reply } => {
+                let _ = reply.try_send(self.annots.update(id, &geom, sent));
+            }
+            Cmd::Clear { which, reply } => {
+                let _ = reply.try_send(self.annots.clear(&which));
+            }
+            Cmd::List(reply) => {
+                let _ = reply.try_send(self.annots.list());
+            }
+            Cmd::Visible(on) => self.annots.set_visible(on),
+            Cmd::Replay(id) => self.annots.replay(id),
+            Cmd::Recolor(id, c) => self.annots.recolor(id, c),
             Cmd::Quit => {}
+        }
+    }
+
+    /// Point the glide in progress somewhere else, starting from where the pointer is now. Queued moves are
+    /// dropped (their tickets report `interrupted`); other queued actions stay. With no glide running, the
+    /// move goes to the front of the queue.
+    fn retarget(&mut self, target: Target, label: Option<String>, sent: Instant, reply: SyncSender<Done>) {
+        let now = Instant::now();
+        let mut kept = VecDeque::with_capacity(self.queue.len());
+        while let Some(q) = self.queue.pop_front() {
+            if matches!(q.kind, ActionKind::Move { .. }) {
+                let d = self.done(q.kind.kind(), q.sent, now, now, None, true);
+                let _ = q.reply.try_send(d);
+            } else {
+                kept.push_back(q);
+            }
+        }
+        self.queue = kept;
+        let (to, rect) = match target {
+            Target::Point(x, y) => ((x, y), None),
+            Target::Rect(r) => (r.center(), Some(r)),
+        };
+        let kind = ActionKind::Move { to, ms: None, label, rect };
+        if self.running.as_ref().is_some_and(|r| r.glide.is_some()) {
+            let r = self.running.take().expect("checked above");
+            let d = self.done(r.kind, r.sent, r.start, now, r.first_frame, true);
+            let _ = r.reply.try_send(d);
+            self.start(Queued { kind, sent, reply }, now);
+        } else {
+            self.queue.push_front(Queued { kind, sent, reply });
         }
     }
 
@@ -435,6 +539,11 @@ impl Engine {
 
         self.step_outline(now);
         self.draw_pointer(pulse);
+        let before = self.annots.frames;
+        self.annots.step(now);
+        if self.annots.frames != before {
+            self.shared.annot_frames.fetch_add(1, Ordering::Relaxed);
+        }
         self.last_frame = now;
 
         let drawn_at = Instant::now();
@@ -593,12 +702,17 @@ impl Engine {
                 .outline
                 .as_ref()
                 .is_some_and(|o| now >= o.hold_until || ms_since(o.start, now) < anim::OUTLINE_IN_MS);
+        let annots = self.annots.next_due(now);
         if animating {
             let next = self.last_frame + FRAME;
+            let next = annots.map_or(next, |a| a.min(next));
             self.timer.arm(next.saturating_duration_since(now));
             return;
         }
         let mut deadline: Option<Instant> = self.outline.as_ref().map(|o| o.hold_until);
+        if let Some(a) = annots {
+            deadline = Some(deadline.map_or(a, |d| d.min(a)));
+        }
         if let Some(after) = self.park_after
             && self.alpha > 0.0
         {

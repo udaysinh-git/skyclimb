@@ -1,0 +1,177 @@
+control	Which microphone?	action:currentmic
+control	Microphone list.	action:listmics
+control	NEXT microphone!	action:nextmic
+control	Turn off the microphone.	action:micoff
+control	Skye, wake up!	action:wake
+control	Go to sleep.	action:sleep
+control	Show me how.	action:guide
+control	Do it for me.	action:act
+control	Quit SkyClimb.	action:quit
+control	Type a request.	action:request
+control	WHAT can I say?	action:help
+control	Show numbers!	action:shownumbers
+control	Show numbers everywhere	action:numberseverywhere
+control	Hide numbers.	action:hidenumbers
+control	Show grid!	action:showgrid
+control	Hide grid.	action:hidegrid
+control	Dictation mode	action:dictate
+control	End dictation	action:enddictation
+control	Command mode.	action:enddictation
+control	Repeat the question.	action:repeatquestion
+control	Say that again!	action:repeat
+control	Voice replies brief.	action:repliesbrief
+control	Voice replies full!	action:repliesfull
+control	Read back on.	action:readbackon
+control	Eyes-free mode on.	action:eyesfreeon
+control	Eyes-free mode off	action:eyesfreeoff
+control	Move the bar to the top.	action:bartop
+control	Move the bar to the bottom.	action:barbottom
+control	Show activity.	action:activity
+control	Show the queue	action:queue
+control	Clear the queue	action:clearqueue
+control	Start with Windows on	action:startupon
+control	Start with Windows off	action:startupoff
+control	Hotkeys on	action:hotkeyson
+control	Hotkeys off.	action:hotkeysoff
+control	Normal approvals	action:normal
+control	Strict approvals	action:strict
+control	Bypass approvals	action:bypass
+control	Go on please	action:resume
+control	Speak slower.	action:speakslower
+control	SPEAK FASTER!	action:speakfaster
+control	Please open settings	action:opensettings
+control	Close settings please	action:closesettings
+control	use the USB array microphone	microphone:usb array
+control	use the conference room microphone	microphone:conference room
+control	use the Realtek microphone	microphone:realtek
+control	use the wireless lapel microphone	microphone:wireless lapel
+control	use the laptop microphone	microphone:laptop
+control	use the external microphone	microphone:external
+control	use the default microphone	microphone:default
+control	use the built in microphone	microphone:built in
+control	use the Jabra microphone	microphone:jabra
+control	use the desk two microphone	microphone:desk two
+control	use the studio microphone	microphone:studio
+control	use the Bluetooth headset microphone	microphone:bluetooth headset
+control	Go to listening settings	section:listening
+control	Go to agent settings	section:agent
+control	Go to microphone settings	section:microphone
+control	Go to bar settings	section:bar
+control	Go to about settings	section:about
+control	Go to startup settings	section:startup
+control	Go to approvals settings	section:approvals
+control	Go to hotkeys settings	section:hotkeys
+control	Go to general settings	section:general
+control	show numbers for links	numberrole:links
+control	show numbers for text boxes	numberrole:text boxes
+control	show numbers for headings	numberrole:headings
+control	show numbers for checkboxes	numberrole:checkboxes
+control	show numbers for tabs	numberrole:tabs
+control	show numbers for fields	numberrole:fields
+control	show numbers for images	numberrole:images
+control	show numbers for menus	numberrole:menus
+control	test microphone one	testmicrophone:1
+control	use microphone one	microphone:1
+control	test microphone 2	testmicrophone:2
+control	use microphone 2	microphone:2
+control	test microphone three	testmicrophone:3
+control	use microphone three	microphone:3
+control	test microphone four	testmicrophone:4
+control	use microphone four	microphone:4
+control	test microphone 5	testmicrophone:5
+control	use microphone 5	microphone:5
+control	test microphone six	testmicrophone:6
+control	use microphone six	microphone:6
+control	keep scrolling up	keepscrolling:up
+control	keep scrolling left	keepscrolling:left
+control	keep scrolling right	keepscrolling:right
+hint	click thirty eight	verb:click number:38
+hint	click forty-two	verb:click number:42
+hint	click sixteen	verb:click number:16
+hint	click six one	verb:click number:61
+hint	click two zero four	verb:click number:204
+hint	click 97	verb:click number:97
+hint	click one hundred	verb:click number:100
+hint	click five	verb:click number:5
+hint	click eleven	verb:click number:11
+hint	click one eight	verb:click number:18
+hint	right click six one	verb:rightclick number:61
+hint	right click two zero four	verb:rightclick number:204
+hint	right click 97	verb:rightclick number:97
+hint	right click one hundred	verb:rightclick number:100
+hint	right click five	verb:rightclick number:5
+hint	right click eleven	verb:rightclick number:11
+hint	right click one eight	verb:rightclick number:18
+hint	right click 70	verb:rightclick number:70
+hint	right click sixty three	verb:rightclick number:63
+hint	right click 9 2	verb:rightclick number:92
+hint	double click one hundred	verb:doubleclick number:100
+hint	double click five	verb:doubleclick number:5
+hint	double click eleven	verb:doubleclick number:11
+hint	double click one eight	verb:doubleclick number:18
+hint	double click 70	verb:doubleclick number:70
+hint	double click sixty three	verb:doubleclick number:63
+hint	double click 9 2	verb:doubleclick number:92
+hint	double click fifty six	verb:doubleclick number:56
+hint	double click fourteen	verb:doubleclick number:14
+hint	double click three zero	verb:doubleclick number:30
+hint	open one eight	verb:open number:18
+hint	open 70	verb:open number:70
+hint	open sixty three	verb:open number:63
+hint	open 9 2	verb:open number:92
+hint	open fifty six	verb:open number:56
+hint	open fourteen	verb:open number:14
+hint	open three zero	verb:open number:30
+hint	open eighty	verb:open number:80
+hint	open ninety nine	verb:open number:99
+hint	open 134	verb:open number:134
+hint	check 9 2	verb:check number:92
+hint	check fifty six	verb:check number:56
+hint	check fourteen	verb:check number:14
+hint	check three zero	verb:check number:30
+hint	check eighty	verb:check number:80
+hint	check ninety nine	verb:check number:99
+hint	check 134	verb:check number:134
+hint	check seventeen	verb:check number:17
+hint	check thirty eight	verb:check number:38
+hint	check forty-two	verb:check number:42
+hint	focus three zero	verb:focus number:30
+hint	focus eighty	verb:focus number:80
+hint	focus ninety nine	verb:focus number:99
+hint	focus 134	verb:focus number:134
+hint	focus seventeen	verb:focus number:17
+hint	focus thirty eight	verb:focus number:38
+hint	focus forty-two	verb:focus number:42
+hint	focus sixteen	verb:focus number:16
+hint	focus six one	verb:focus number:61
+hint	focus two zero four	verb:focus number:204
+hint	hover 134	verb:hover number:134
+hint	hover seventeen	verb:hover number:17
+hint	hover thirty eight	verb:hover number:38
+hint	hover forty-two	verb:hover number:42
+hint	hover sixteen	verb:hover number:16
+hint	hover six one	verb:hover number:61
+hint	hover two zero four	verb:hover number:204
+hint	hover 97	verb:hover number:97
+hint	hover one hundred	verb:hover number:100
+hint	hover five	verb:hover number:5
+hint	what is forty-two	verb:explain number:42
+hint	what is sixteen	verb:explain number:16
+hint	what is six one	verb:explain number:61
+hint	what is two zero four	verb:explain number:204
+hint	what is 97	verb:explain number:97
+hint	what is one hundred	verb:explain number:100
+hint	what is five	verb:explain number:5
+hint	what is eleven	verb:explain number:11
+hint	what is one eight	verb:explain number:18
+hint	what is 70	verb:explain number:70
+edit	type good morning	inserttext:good morning
+edit	type literal period	inserttext:period
+edit	type cap aditi	inserttext:aditi
+edit	type sixty four	inserttext:64
+edit	type all caps gst	inserttext:gst
+edit	type rupee sign nine	inserttext:₹9
+edit	type hello question mark	inserttext:hello?
+edit	type one two three	inserttext:123
+edit	type please stop	inserttext:please stop
+edit	type a dot b	inserttext:a.b
