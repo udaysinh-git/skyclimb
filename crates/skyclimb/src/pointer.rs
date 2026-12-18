@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use skyclimb_overlay::{Done, MoveOptions, Overlay, OverlayOptions, Rect, Speed, Ticket};
+use skyclimb_overlay::{AnnotOptions, Clear, Done, MoveOptions, Overlay, OverlayOptions, Rect, Shape, Speed, TargetState, Ticket};
 
 use crate::sys::win32;
 
@@ -25,6 +25,12 @@ use crate::sys::win32;
 const START_WAIT: Duration = Duration::from_millis(500);
 /// Longest wait for arrival in `deliberate` mode.
 const DELIBERATE_WAIT: Duration = Duration::from_millis(600);
+/// Annotation group of the ring shown on an act's target and the tick or cross after it.
+pub const ACT_GROUP: &str = "act";
+/// How long the target ring stays while the act runs.
+const RING_MS: u32 = 600;
+/// How long the tick or cross stays after the act.
+const OUTCOME_MS: u32 = 900;
 /// A fresh rect whose centre is further than this from where the pointer was sent gets a correcting snap.
 const MOVED_PX: i32 = 2;
 
@@ -307,6 +313,18 @@ impl Pointer {
             match ov.target_rect(rect, opts) {
                 Ok(t) => {
                     sent = Some(rect);
+                    // A brief ring on the target while the act runs, so the user sees what is acted on. Queued,
+                    // never waited for: the act does not slow down.
+                    ap.calls += 1;
+                    let ring = Shape::Target {
+                        rect,
+                        state: TargetState::Active,
+                        n: None,
+                    };
+                    let _ = ov.clear(Clear::Group(ACT_GROUP.into()));
+                    if ov.annotate(ring, AnnotOptions::group(ACT_GROUP).ttl(RING_MS)).is_err() {
+                        ap.errors += 1;
+                    }
                     if blocking {
                         ticket = Some(t);
                     } else {
@@ -355,6 +373,25 @@ impl Pointer {
             }
         }
         self.errors += ap.errors;
+    }
+
+    /// A tick (`ok`) or a cross on the target the act went to, shown briefly. Never waits.
+    pub fn outcome(&mut self, ap: &ActPointer, ok: bool) {
+        if !ap.used || ap.calls == 0 {
+            return;
+        }
+        let (Some((_, rect)), State::Ready(ov)) = (self.last.as_ref(), &self.state) else {
+            return;
+        };
+        let _ = ov.clear(Clear::Group(ACT_GROUP.into()));
+        let mark = Shape::Target {
+            rect: *rect,
+            state: if ok { TargetState::Done } else { TargetState::Wrong },
+            n: None,
+        };
+        if ov.annotate(mark, AnnotOptions::group(ACT_GROUP).ttl(OUTCOME_MS)).is_err() {
+            self.errors += 1;
+        }
     }
 
     /// Fill in arrival facts if the glide has finished. Never waits.

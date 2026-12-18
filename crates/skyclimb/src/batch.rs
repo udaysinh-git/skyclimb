@@ -782,10 +782,13 @@ impl Run<'_> {
                 let pulse = matches!(&sent.dispatch, Dispatch::Sent { pattern, result, .. }
                     if act::click_like(pattern) && !matches!(result, Err((_, true))));
                 self.pointer.after(&mut ap, sent.hook.take().flatten(), pulse);
+                self.pointer
+                    .outcome(&ap, matches!(&sent.dispatch, Dispatch::Sent { result: Ok(_), .. }));
                 sent
             }
             Ok(Err(e)) => {
                 self.pointer.after(&mut ap, None, false);
+                self.pointer.outcome(&ap, false);
                 return Err(Stop::new(Mark::Failed, format!("{text}: {e}")));
             }
             Err(e) => {

@@ -359,6 +359,10 @@ pub enum Ctl {
     Dictation(bool),
     /// "What time is it": said from the clock.
     Time,
+    /// "Clear the screen": the captions and every mark the agent drew go.
+    ClearScreen,
+    /// "Show that again": the last answer's marks and caption come back.
+    ShowAgain,
     /// "Add a word": the settings window at My words.
     MyWords,
     /// "Use sonnet" / "use opus": the Claude model for the next session (applied by a restart).
@@ -458,10 +462,18 @@ pub fn control(text: &str) -> Option<Ctl> {
         "show the bar" | "show yourself" | "show skyclimb" | "show the pop up" | "show the popup" | "come back" => Ctl::Hide(false),
         "quit skyclimb" | "exit skyclimb" | "close skyclimb" | "quit sky climb" | "exit sky climb" | "close sky climb" => Ctl::Quit,
         "what can i say" | "help" | "what can you do" | "what are the commands" | "show the commands" | "list the commands" => Ctl::Help,
-        "voice replies off" | "turn off voice replies" | "be quiet" | "quiet please" | "no voice replies" | "voice off" => {
-            Ctl::Voice(false)
-        }
-        "voice replies on" | "turn on voice replies" | "talk to me" | "voice on" => Ctl::Voice(true),
+        "voice replies off"
+        | "turn off voice replies"
+        | "be quiet"
+        | "quiet please"
+        | "no voice replies"
+        | "voice off"
+        | "stop talking"
+        | "don't talk"
+        | "dont talk" => Ctl::Voice(false),
+        "voice replies on" | "turn on voice replies" | "talk to me" | "voice on" | "start talking" | "speak to me" => Ctl::Voice(true),
+        "clear the screen" | "hide the marks" | "clear the marks" | "clear the drawings" | "dismiss" | "dismiss that" => Ctl::ClearScreen,
+        "show that again" | "show me that again" | "show it again" | "draw that again" => Ctl::ShowAgain,
         "sounds off" | "turn off the sounds" | "turn the sounds off" | "no sounds" => Ctl::Sounds(false),
         "sounds on" | "turn on the sounds" | "turn the sounds on" => Ctl::Sounds(true),
         "which microphone"
@@ -737,6 +749,11 @@ mod tests {
         assert_eq!(control("quit skyclimb"), Some(Ctl::Quit));
         assert_eq!(control("What can I say?"), Some(Ctl::Help));
         assert_eq!(control("voice replies off"), Some(Ctl::Voice(false)));
+        assert_eq!(control("Stop talking."), Some(Ctl::Voice(false)));
+        assert_eq!(control("talk to me"), Some(Ctl::Voice(true)));
+        assert_eq!(control("Clear the screen."), Some(Ctl::ClearScreen));
+        assert_eq!(control("hide the marks"), Some(Ctl::ClearScreen));
+        assert_eq!(control("show that again"), Some(Ctl::ShowAgain));
         assert_eq!(control("sounds on"), Some(Ctl::Sounds(true)));
         assert_eq!(control("use microphone 2"), Some(Ctl::MicNumber(2)));
         assert_eq!(control("switch to mic two"), Some(Ctl::MicNumber(2)));

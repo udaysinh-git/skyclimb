@@ -1727,7 +1727,9 @@ pub const HELP: &[(&str, &str)] = &[
     ("circle that logo", "marks anything on screen, pictures too"),
     ("what is that on screen 2", "looks at a whole screen"),
     ("add a word", "teaches it a name it mishears"),
-    ("voice replies off", "quiet replies"),
+    ("talk to me / stop talking", "spoken replies on or off"),
+    ("clear the screen", "takes the marks away"),
+    ("show that again", "draws the last answer again"),
     ("hide the bar", "hides this bar"),
     ("quit skyclimb", "asks, then quits"),
 ];

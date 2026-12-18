@@ -6,6 +6,7 @@ mod approve;
 mod apps;
 mod batch;
 mod bench;
+mod caption;
 mod check;
 mod cursor;
 mod diff;

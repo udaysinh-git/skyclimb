@@ -81,7 +81,7 @@ mod tests {
         let s = Settings::default();
         assert_eq!(
             popup_args(&s).join(" "),
-            "--stt local --speech-model parakeet --claude-model opus --speak brief --hotkey Ctrl+Alt+Space \
+            "--stt local --speech-model parakeet --claude-model opus --speak off --hotkey Ctrl+Alt+Space \
              --cancel-hotkey Ctrl+Alt+Backspace --type-hotkey Ctrl+Alt+T --unload-after-secs 120"
         );
         assert_eq!(

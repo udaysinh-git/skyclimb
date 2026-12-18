@@ -788,19 +788,12 @@ impl Marks {
 
     /// Removes marks by id, or all. Returns how many went.
     pub fn clear(&mut self, ids: Option<&[String]>) -> usize {
-        let Ok(mut s) = self.state.lock() else { return 0 };
-        prune(&mut s);
-        let ov = s.ov.clone();
-        let before = s.marks.len();
-        s.marks.retain_mut(|m| {
-            if ids.is_none_or(|ids| ids.contains(&m.id)) {
-                unpaint(ov.as_ref(), m);
-                false
-            } else {
-                true
-            }
-        });
-        before - s.marks.len()
+        clear_in(&self.state, ids)
+    }
+
+    /// What the reply captions read without the engine lock.
+    pub fn view(&self) -> View {
+        View(self.state.clone())
     }
 
     /// Everything gone (a stop cleared the overlay).
@@ -892,6 +885,34 @@ impl Marks {
                 true
             }
         });
+        // Numbered targets (their badge sits on the top left corner), on screen: an arrow aimed at
+        // that corner ends at an edge instead, so the number stays readable.
+        let mut badged: Vec<[i32; 4]> = s.marks.iter().filter(|m| m.kind == Kind::Step).map(|m| m.screen()).collect();
+        for (sp, res) in &specs {
+            if sp.life == Life::Step || sp.kind == Kind::Step {
+                match (&sp.on, res) {
+                    (OnArg::Ref(_), Some(r)) => badged.push(r.node.rect),
+                    (OnArg::Rect(rc), _) => badged.push(offset(*rc, frame[0], frame[1])),
+                    (OnArg::Screen(rc), _) => badged.push(*rc),
+                    _ => {}
+                }
+            }
+        }
+        let mut specs = specs;
+        for (sp, _) in specs.iter_mut() {
+            if let Some([fx, fy, tx, ty]) = sp.line {
+                let (from, to) = ((fx + frame[0], fy + frame[1]), (tx + frame[0], ty + frame[1]));
+                let s = skyclimb_overlay::diag::dpi_at(to.0, to.1) as f32 / 96.0;
+                for b in &badged {
+                    let Some(r) = rect(*b) else { continue };
+                    let end = skyclimb_overlay::arrow_end_clear_of_badge(from, to, r, s);
+                    if end != to {
+                        sp.line = Some([fx, fy, end.0 - frame[0], end.1 - frame[1]]);
+                        break;
+                    }
+                }
+            }
+        }
         let mut out = String::new();
         let mut step_n = s.marks.iter().filter(|m| m.life == Life::Step).count() as u32;
         let spoke0 = self.spoke.load(std::sync::atomic::Ordering::SeqCst);
@@ -982,6 +1003,46 @@ impl Marks {
                 .spawn(move || track(st, notes, mode, spoke));
         }
         Ok(out)
+    }
+}
+
+fn clear_in(state: &Arc<Mutex<State>>, ids: Option<&[String]>) -> usize {
+    let Ok(mut s) = state.lock() else { return 0 };
+    prune(&mut s);
+    let ov = s.ov.clone();
+    let before = s.marks.len();
+    s.marks.retain_mut(|m| {
+        if ids.is_none_or(|ids| ids.contains(&m.id)) {
+            unpaint(ov.as_ref(), m);
+            false
+        } else {
+            true
+        }
+    });
+    before - s.marks.len()
+}
+
+/// The marks as the reply captions see them: where the agent's latest marks are, and "clear the
+/// screen". Never needs the engine lock (a tool call may hold it for a long time).
+#[derive(Clone)]
+pub struct View(Arc<Mutex<State>>);
+
+impl View {
+    /// Screen rects of the visible marks drawn in the last `within`, in the order they were drawn.
+    /// Captions and pinned marks are left out.
+    pub fn recent(&self, within: Duration) -> Vec<[i32; 4]> {
+        let Ok(s) = self.0.lock() else { return Vec::new() };
+        s.marks
+            .iter()
+            .filter(|m| m.hidden.is_none() && m.life != Life::Pin && !matches!(m.on, On::Caption) && m.born.elapsed() <= within)
+            .map(|m| m.screen())
+            .filter(|r| r[2] > r[0] && r[3] > r[1])
+            .collect()
+    }
+
+    /// Takes every mark away ("clear the screen"). Returns how many went.
+    pub fn clear_all(&self) -> usize {
+        clear_in(&self.0, None)
     }
 }
 

@@ -306,6 +306,18 @@ impl Voice {
 
     /// Voice replies off by the user ("voice replies off", the menu): replies, notes, guide lines
     /// and errors are not said. Approval questions still are, so they can be answered by voice.
+    /// Speech on at this level, or off. Turning it on starts the speaker if it never ran (the
+    /// session began silent, the default).
+    pub fn set_verbosity(&mut self, v: Verbosity) {
+        if v != Verbosity::Off && self.speaker.is_none() {
+            self.speaker = Some(start_speaker(&self.choice, self.silent, self.tx.clone()));
+        }
+        if v == Verbosity::Off {
+            self.stop();
+        }
+        self.verbosity = v;
+    }
+
     pub fn set_quiet(&mut self, on: bool) {
         self.quiet = on;
         if on {

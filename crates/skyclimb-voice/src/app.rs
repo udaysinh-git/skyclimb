@@ -218,6 +218,8 @@ const POINT_WAIT: Duration = Duration::from_millis(700);
 const NEW_TASK_GAP: Duration = Duration::from_millis(1500);
 /// While an instant command has acted on the open clause, its end waits this long.
 const HOLD_OPEN_MS: u64 = 700;
+/// The reply on screen grows at most this often while the model writes it.
+const CAPTION_EVERY: Duration = Duration::from_millis(200);
 
 /// H3, R3-11: whether a spoken clause may answer approval `id`. All of these must hold: the
 /// clause has a real speech onset after the question was said in full (`said`), that onset was
@@ -636,6 +638,8 @@ struct Core {
     first_run_note: Option<&'static str>,
     /// "My words", ready for the correction pass on every recognised clause.
     words: skyclimb_vocab::Lexicon,
+    /// When the reply on screen was last updated as the model wrote it.
+    caption_at: Option<Instant>,
     /// The last clause handled (as corrected), when, and whether it went to the model: what
     /// "that's spelled ..." corrects.
     last_clause: Option<(String, Instant, bool)>,
@@ -796,6 +800,7 @@ impl Core {
             restart: None,
             first_run_note: None,
             words: skyclimb_vocab::Lexicon::default(),
+            caption_at: None,
             last_clause: None,
             spell_wait: None,
             voiceid: None,
@@ -838,8 +843,9 @@ pub fn run(o: CoreOpts, tx: Sender<Ev>, rx: Receiver<Ev>, popup: Option<PopupHan
                 .map(|v| v.name)
                 .find(|n| n.starts_with(&format!("{}supertonic-2", crate::host::NEURAL_PREFIX)));
             let _ = s.save(&path);
-            c.first_run_note =
-                Some("Everything is on, bypass included. Turn things down in Settings, Safety. Pick a reply voice in Settings, Voice.");
+            c.first_run_note = Some(
+                "Everything is on, bypass included. Answers are written on screen; say talk to me to hear them. Turn things down in Settings, Safety.",
+            );
         } else if report.from_version < skyclimb_ui::settings::VERSION || crate::startup::MIGRATED.load(std::sync::atomic::Ordering::SeqCst)
         {
             // Moved once to everything on (the owner's decision); saved so it is said once.
@@ -2066,11 +2072,11 @@ impl Core {
                 F::Replies => match s.replies {
                     skyclimb_ui::settings::Replies::Off => self.set_voice(false),
                     skyclimb_ui::settings::Replies::Brief => {
-                        self.voice.verbosity = Verbosity::Brief;
+                        self.voice.set_verbosity(Verbosity::Brief);
                         self.set_voice(true);
                     }
                     skyclimb_ui::settings::Replies::Full => {
-                        self.voice.verbosity = Verbosity::Full;
+                        self.voice.set_verbosity(Verbosity::Full);
                         self.set_voice(true);
                     }
                 },
@@ -2590,9 +2596,47 @@ impl Core {
         }
     }
 
+    /// Writes `text` on screen as a reply card of `kind` (answer, question, failed, status): beside
+    /// the marks the agent just drew, else above the bar while it shows.
+    fn caption(&mut self, kind: &str, text: &str) {
+        let t = text.trim();
+        if t.is_empty() {
+            return;
+        }
+        let bar = match (self.ui.shown(), self.popup.as_ref().and_then(|p| p.window_rect())) {
+            (true, Some(r)) => format!(" bar={},{},{},{}", r[0], r[1], r[2], r[3]),
+            _ => String::new(),
+        };
+        self.control.send(format!("caption {kind}{bar} :{}", crate::commands::pipe_text(t)));
+    }
+
+    /// "Talk to me" / "stop talking", and the Replies setting. Spoken replies start at Brief when they
+    /// were off; turning them off leaves only the on-screen replies and the short sounds. A spoken
+    /// change is saved, so it holds after a restart.
     fn set_voice(&mut self, on: bool) {
+        use skyclimb_ui::settings::Replies;
+        if on && self.voice.verbosity == Verbosity::Off {
+            self.voice.set_verbosity(Verbosity::Brief);
+        }
         self.voice.set_quiet(!on);
-        self.set_status(if on { "Voice replies on" } else { "Voice replies off" });
+        let want = match (on, self.voice.verbosity) {
+            (false, _) => Replies::Off,
+            (true, Verbosity::Full) => Replies::Full,
+            (true, _) => Replies::Brief,
+        };
+        if self.ui_set.replies != want {
+            self.ui_set.replies = want;
+            if self.o.persist {
+                let p = skyclimb_ui::settings::default_path();
+                let (mut file, _) = skyclimb_ui::Settings::load(&p);
+                file.replies = want;
+                let _ = file.save(&p);
+                if let Some(h) = self.popup.as_ref().and_then(|p| p.settings_window()) {
+                    h.settings_changed(file);
+                }
+            }
+        }
+        self.set_status(if on { "Speaking replies" } else { "Replies on screen only" });
     }
 
     fn set_cues(&mut self, on: bool) {
@@ -3523,6 +3567,14 @@ impl Core {
                 );
             }
             Ctl::Voice(on) => self.set_voice(on),
+            Ctl::ClearScreen => {
+                self.control.send("screen clear");
+                self.set_status("Cleared");
+            }
+            Ctl::ShowAgain => {
+                self.control.send("screen again");
+                self.set_status("Showing it again");
+            }
             Ctl::Sounds(on) => self.set_cues(on),
             Ctl::MicNumber(n) => {
                 self.refresh_mics();
@@ -4783,6 +4835,9 @@ impl Core {
                 c.rec.model = true;
                 c.rec.clause = Some(c.id);
                 if !self.task_running() {
+                    // The next command clears the last reply on screen.
+                    self.control.send("caption clear");
+                    self.caption_at = None;
                     self.task_start = Some(now);
                     self.task_visible = false;
                     self.task_question = phrases::is_question(&c.text);
@@ -5115,8 +5170,23 @@ impl Core {
             }
             BrainEvent::ToolCall { name, summary } => {
                 timing::event("tool_call", at, json!({ "tool": name, "text": summary }));
+                // A short live status on screen, built from the call (never from model prose).
+                if !self.perceiving && self.primed && self.task_running() && summary != name {
+                    self.caption("status", &format!("{summary}\u{2026}"));
+                }
                 self.set_status(&summary);
                 self.step = summary;
+            }
+            BrainEvent::Text(text) => {
+                // The reply as the model writes it, on screen, at most about five times a second.
+                if !self.perceiving
+                    && self.primed
+                    && self.task_running()
+                    && self.caption_at.is_none_or(|t| at.saturating_duration_since(t) >= CAPTION_EVERY)
+                {
+                    self.caption_at = Some(at);
+                    self.caption(reply_kind(&text, false), &text);
+                }
             }
             BrainEvent::Outline(text) => {
                 let terms = crate::eleven::keyterms_from_outline(&text, self.o.keyterm_titles);
@@ -5198,6 +5268,13 @@ impl Core {
                         self.control.send(format!("queue {} q{q}", if cancelled { "stop" } else { "done" }));
                     }
                     self.finish(rec);
+                }
+                // Show, do not talk: the whole reply goes on screen, beside the marks it is about.
+                self.caption_at = None;
+                if cancelled || text.trim().is_empty() {
+                    self.control.send("caption clear");
+                } else {
+                    self.caption(reply_kind(&text, is_error), &text);
                 }
                 if !cancelled {
                     let t = one_line(&text);
@@ -5363,6 +5440,17 @@ fn numbered_parts(text: &str) -> Vec<(u32, String)> {
     }
     out.retain(|(_, t)| !t.is_empty());
     out
+}
+
+/// How a reply is shown: a failure, a question back to the user, or an answer.
+fn reply_kind(text: &str, is_error: bool) -> &'static str {
+    if is_error {
+        "failed"
+    } else if text.trim_end().ends_with('?') {
+        "question"
+    } else {
+        "answer"
+    }
 }
 
 fn one_line(s: &str) -> String {
@@ -5645,6 +5733,23 @@ mod tests {
         // Bare "stop" still stops the engine.
         c.cancel("Stopped");
         assert!(c.stopped.is_some());
+    }
+
+    #[test]
+    fn replies_are_shown_by_kind_and_speech_turns_on_by_voice() {
+        assert_eq!(reply_kind("Export is in the File menu.", false), "answer");
+        assert_eq!(reply_kind("Which folder? ", false), "question");
+        assert_eq!(reply_kind("Could not find Export.", true), "failed");
+        // A session that began silent (the default) starts speaking on "talk to me" and stops again.
+        let (mut c, _rx) = test_core();
+        assert_eq!(c.voice.verbosity, Verbosity::Off);
+        c.do_ctl(Ctl::Voice(true));
+        assert_eq!(c.voice.verbosity, Verbosity::Brief);
+        assert!(c.voice.replies_on());
+        assert_eq!(c.ui_set.replies, skyclimb_ui::settings::Replies::Brief);
+        c.do_ctl(Ctl::Voice(false));
+        assert!(!c.voice.replies_on());
+        assert_eq!(c.ui_set.replies, skyclimb_ui::settings::Replies::Off);
     }
 
     #[test]

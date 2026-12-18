@@ -180,6 +180,26 @@ const SPI_GETHIGHCONTRAST: u32 = 0x0042;
 const HCF_HIGHCONTRASTON: u32 = 0x1;
 
 /// Windows' "Show animations in Windows" setting. True when it cannot be read.
+/// The Windows app theme is light (`AppsUseLightTheme` is 1). Dark when unset or unreadable.
+pub fn light_theme() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let mut v: u32 = 0;
+    let mut n: u32 = 4;
+    // SAFETY: reads one DWORD into `v`, whose size is passed in `n`.
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut n),
+        )
+    }
+    .is_ok();
+    ok && v == 1
+}
 pub fn client_area_animation() -> bool {
     let mut on = windows::core::BOOL(1);
     let ok = unsafe {

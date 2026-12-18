@@ -46,7 +46,7 @@ target\release\skyclimb.exe
 
 With no arguments (or `skyclimb up`) it checks that Claude Code is on PATH and logged in, fetches the speech model if it is missing (130 MB from huggingface.co, pinned files with SHA-256 checks and a progress line), then starts the pop-up. The pop-up starts Claude Code, which starts the engine. Everything runs in one job object, so closing the console, Ctrl+C or quitting the pop-up ends all of it.
 
-It starts listening straight away, always on, with the Windows voice for replies. The settings window changes that (see Settings).
+It starts listening straight away, always on, and answers on screen instead of out loud: the agent points at things, draws on them and writes its reply in a card beside them. Say "talk to me" to hear replies too. The settings window changes all of this (see Settings).
 
 `skyclimb doctor` prints a short health report: versions, the speech model, the settings file (and anything in it that was reset), the reply voices and whether the chosen one is installed, the wake phrase model when the wake phrase is on, the taskbar for the tray icon, the default microphone by name (it is not opened), whether the hotkeys are free, whether Claude Code is found and logged in, and the lines that register the engine with Claude Code, opencode and Codex.
 
@@ -102,7 +102,9 @@ Every action has a spoken form. The second and third columns are the same action
 | "next voice", "use the supertonic voice" | Settings, Voice | | Changes the reply voice. |
 | "Sky, ..." | | | Marks speech as meant for skyclimb (see Listening). |
 | "use microphone 2", "which microphone" | the arrow next to the mic, menu | | Picks or names the microphone. |
-| "voice replies off", "voice replies brief", "sounds off" | menu, Settings | | Spoken replies or the short sounds. |
+| "talk to me", "stop talking", "sounds off" | menu, Settings | | Spoken replies (off by default) or the short sounds. |
+| "clear the screen", "hide the marks", "dismiss" | | | Takes away the marks and the reply on screen. |
+| "show that again" | | | Draws the last marks and reply again. |
 | "open settings", "go to voice settings", "close settings" | menu, double-click the tray icon | | The settings window. |
 | "hide the bar", "show the bar" | menu, click the tray icon | | The bar comes back by itself when something needs you. |
 | "type a request" | the keyboard button on the bar | Ctrl+Alt+T | Type an instruction instead of speaking. |
@@ -181,7 +183,7 @@ Dictated text goes through the engine's guarded typing path. It refuses password
 
 ## Voices
 
-Replies are spoken with the Windows voice by default. Settings, Voice, Reply voice lists every voice by name with a plain description ("Juniper, American woman, Phonon"), a weight word (Light, Medium or Heavy, for the memory it uses while speaking) and the measured cost. A few suggested voices come first; the Show row filters by women, men or light voices. Each row has Preview, which plays one sentence in that voice without changing anything, and Use. By voice: "next voice", "previous voice", "use Michael", and "preview voices", which plays each suggested voice saying its name until you say "stop".
+When speech is on, replies use the Windows voice unless you pick another. Settings, Voice, Reply voice lists every voice by name with a plain description ("Juniper, American woman, Phonon"), a weight word (Light, Medium or Heavy, for the memory it uses while speaking) and the measured cost. A few suggested voices come first; the Show row filters by women, men or light voices. Each row has Preview, which plays one sentence in that voice without changing anything, and Use. By voice: "next voice", "previous voice", "use Michael", and "preview voices", which plays each suggested voice saying its name until you say "stop".
 
 A neural voice sounds more natural and costs memory while it is loaded. It loads the first time it is needed, while the Windows voice (or a cached copy of a common short phrase) says the first reply, and it unloads after a minute without speech.
 
@@ -202,7 +204,9 @@ Measured on the development machine (2 threads, memory while speaking, first sou
 
 Phonon runs through the `ptts` crate on the CPU: loading takes about 0.9 s, the first reply after a cold start about 1.2 s, then about 140 ms, and memory falls back to about 43 MB once it unloads.
 
-Replies are written to be heard: one short sentence, dates and numbers said as words, no symbols or lists.
+Replies are shown, not spoken, unless you ask for speech. When you ask what something is, where it is, how to do something or to be shown, the agent answers by drawing: a ring or box on the thing with a short label, numbered marks for several places, an arrow for the next one. Its reply sentence appears in a card beside the first mark with a thin line to it, or above the bar when there is nothing to point at. The card follows the Windows light or dark app theme like the bar, wraps long text, stays at least 2.5 seconds and longer for longer text, stays while the pointer rests on it, and goes at the next command or on "dismiss". It never covers the thing it points at, stays on that thing's monitor, never takes the keyboard or a click, and is left out of the pictures the agent takes. A question back to you appears the same way. While the agent works, a one-line status ("Opening Export...") sits above the bar; it is made from the tool call, not from anything the model wrote. Each control the agent acts on gets a brief ring as the pointer reaches it, then a tick, or a cross when it did not work.
+
+With speech on ("talk to me", or Settings, Voice, Replies), replies are also said in one short sentence.
 
 skyclimb does not listen to itself. While it speaks, what the microphone hears is ignored, except "stop", which still cuts it off.
 

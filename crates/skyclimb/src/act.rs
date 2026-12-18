@@ -206,6 +206,10 @@ pub struct Engine {
     pub(crate) voice_direct: bool,
     /// R5-10: how the last batch ended, typed (`begin` clears it).
     pub(crate) last_outcome: Option<crate::steps::Outcome>,
+    /// The last `draw` that put marks up (window and marks), for "show that again".
+    pub(crate) last_draw: Option<(String, Vec<serde_json::Value>)>,
+    /// The overlay slot the pointer fills, shared with the reply captions.
+    pub(crate) ov_slot: OvSlot,
     /// Number hints, the grid and dictation the user runs by voice (control pipe, `voiceops`).
     pub(crate) voice: crate::voiceops::Voice,
     /// A grid click: the exact point the next click step goes down at (`voiceops`). Taken by the
@@ -530,6 +534,8 @@ impl Engine {
             guides,
             voice_direct: false,
             last_outcome: None,
+            last_draw: None,
+            ov_slot: slot.clone(),
             voice: crate::voiceops::Voice::default(),
             grid_point: None,
         })
@@ -766,10 +772,12 @@ impl Engine {
                 let pulse = matches!(&sent.dispatch, Dispatch::Sent { pattern, result, .. }
                     if click_like(pattern) && !matches!(result, Err((_, true))));
                 pointer.after(&mut ap, sent.hook.take().flatten(), pulse);
+                pointer.outcome(&ap, matches!(&sent.dispatch, Dispatch::Sent { result: Ok(_), .. }));
                 sent
             }
             Ok(Err(e)) => {
                 pointer.after(&mut ap, None, false);
+                pointer.outcome(&ap, false);
                 return Err(e);
             }
             Err(e) => {

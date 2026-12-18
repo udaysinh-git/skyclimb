@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// The format written by this build.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 macro_rules! str_enum {
     ($(#[$m:meta])* $name:ident { $($var:ident = $s:literal),+ $(,)? } default $def:ident) => {
@@ -39,7 +39,7 @@ str_enum!(
 );
 str_enum!(
     /// Spoken replies (`--speak`).
-    Replies { Off = "off", Brief = "brief", Full = "full" } default Brief
+    Replies { Off = "off", Brief = "brief", Full = "full" } default Off
 );
 str_enum!(
     /// Where speech is recognised (`--stt`).
@@ -258,7 +258,8 @@ impl Default for Settings {
             // their spoken code either way.
             careful_with_media: false,
             recognise_voice: false,
-            replies: Replies::Brief,
+            // Show, do not talk (the owner's decision): replies are written on screen.
+            replies: Replies::Off,
             voice: None,
             speech_rate: 1.0,
             read_back: false,
@@ -486,6 +487,10 @@ impl Settings {
         }
         if from < 3 {
             migrate_v2(&mut map);
+        }
+        if from < 4 {
+            // Version 4: replies are shown on screen, not spoken (`"talk to me`" turns speech on).
+            map.insert("replies".into(), Value::String("off".into()));
         }
         // Start from the defaults and take each key that parses in its place.
         let Value::Object(mut base) = serde_json::to_value(Settings::default()).unwrap_or(Value::Null) else {
@@ -767,7 +772,7 @@ mod tests {
         assert!(!p.with_extension("json.tmp").exists());
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.contains("\"future_thing\""));
-        assert!(text.contains("\"version\": 3"));
+        assert!(text.contains(&format!("\"version\": {VERSION}")));
     }
 
     #[test]
@@ -807,7 +812,7 @@ mod tests {
         let (s, r) =
             Settings::from_json(r#"{"version":2,"approvals":"strict","drag":false,"claude_model":"sonnet","sounds":false}"#).unwrap();
         assert_eq!(r.from_version, 2);
-        assert_eq!(s.version, 3);
+        assert_eq!(s.version, VERSION);
         assert_eq!(s.approvals, Approvals::Bypass);
         assert!(s.drag && s.images && s.paste_typing && s.notes);
         assert_eq!(s.claude_model, "opus");
@@ -847,7 +852,8 @@ mod tests {
         .unwrap();
         assert_eq!(r.from_version, 1);
         assert_eq!(s.version, VERSION);
-        assert_eq!(s.replies, Replies::Full);
+        // Version 4 shows replies on screen whatever an older file said.
+        assert_eq!(s.replies, Replies::Off);
         assert_eq!(s.listen_mode, ListenMode::Wake);
         assert_eq!(s.speech_rate, 1.5);
         assert_eq!(s.hotkey_talk, "Ctrl+Shift+F9");
@@ -889,7 +895,7 @@ mod tests {
         let a = Settings::default();
         let mut b = a.clone();
         b.drag = false;
-        b.replies = Replies::Off;
+        b.replies = Replies::Full;
         assert_eq!(a.diff(&b), vec![Field::Replies, Field::Drag]);
         let mut c = a.clone();
         c.words.push(Word {

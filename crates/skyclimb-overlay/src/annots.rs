@@ -19,6 +19,8 @@ pub const APPEAR_MS: f64 = 160.0;
 pub const DRAW_MS: f64 = 250.0;
 /// Slide to new geometry after `update`.
 pub const MOVE_MS: f64 = 100.0;
+/// A reply card under the pointer is kept this much longer, again and again.
+const PIN_MS: u64 = 800;
 /// Fade out after a clear or ttl.
 pub const CLEAR_MS: f64 = 150.0;
 /// One breath of a pulsing highlight.
@@ -265,6 +267,10 @@ impl Annots {
         }
         // Start one frame into the slide so the frame drawn right away already shows movement.
         it.from = Some((current, now - Duration::from_micros(16_667)));
+        // A reply that grows as the model writes stays long enough to read what it says now.
+        if let (Shape::Reply { text, .. }, Some(e)) = (&next, it.expires) {
+            it.expires = Some(e.max(now + Duration::from_millis(crate::reply::read_ms(text) as u64)));
+        }
         it.shape = next;
         it.update_sent = Some(sent);
         it.update_first_us = None;
@@ -363,8 +369,21 @@ impl Annots {
         let mut drew = false;
         let visible = self.visible;
         let ambient_due = now >= self.last_ambient + AMBIENT_FRAME;
+        // A reply card stays while the pointer rests on it, so it can be read to the end.
+        let mut cursor = None;
         for it in &mut self.items {
             if it.closing.is_none() && it.expires.is_some_and(|e| now >= e) {
+                if matches!(it.shape, Shape::Reply { .. })
+                    && let Some(b) = it.text_box
+                    && let Some((x, y)) = *cursor.get_or_insert_with(sys::cursor_pos)
+                    && x >= b.l
+                    && x < b.r
+                    && y >= b.t
+                    && y < b.b
+                {
+                    it.expires = Some(now + Duration::from_millis(PIN_MS));
+                    continue;
+                }
                 it.closing = Some(now);
             }
         }

@@ -26,7 +26,8 @@ A message starting 'Pre-parsed:' is already understood: do exactly that, usually
 'Pointing at:' names the element under the user's pointer when they said this, that or here. \
 When the user asks to be shown how, start a guide (batch mode guide, one step per control through to the end of the task, a short say per step; name menu and list items even when not on screen yet) and do not act; the user does the steps. \
 On NEEDS_APPROVAL stop and say in a few words what waits; the user answers by voice and you get 'The user approved aN', then retry with that approval. \
-Your reply is read aloud: one short, plain sentence, the way a person would say it. No lists, symbols, markdown or file paths; say dates and numbers as words a listener follows.";
+Show, do not tell. Every answer about something on screen (what is this, where is, how do I, show me) is one draw call: a ring or box on each thing (on eN, or [x,y,w,h] on a cN picture) with a label of at most four words, step marks numbered n for several places, an arrow for then here. Never answer in prose what you can point at, and never narrate what you are doing. \
+Your reply is written on screen next to your marks: one short plain sentence, or an empty line when the marks say it all. No lists, symbols, markdown or file paths.";
 
 const PRIMING: &str = "Warm-up check, not a task: reply with OK and call no tools.";
 
@@ -95,6 +96,8 @@ pub enum BrainEvent {
     },
     /// Text returned by a `snapshot` or `windows` call (used for recogniser keyterms).
     Outline(String),
+    /// The text block the model is writing, so far (streamed onto the screen).
+    Text(String),
     /// A turn ended. `cancelled` when it was interrupted.
     TurnEnd {
         text: String,
@@ -446,16 +449,61 @@ fn summarise_tool(name: &str, input: &Value) -> String {
             t.trim().to_string()
         }
         "batch" => {
-            let n = input.get("steps").and_then(|v| v.as_array()).map_or(0, |a| a.len());
-            format!("Running {n} steps")
+            let steps = input.get("steps").and_then(|v| v.as_array());
+            let n = steps.map_or(0, |a| a.len());
+            // The first step in words ("Opening Export"), else a count.
+            match steps.and_then(|a| a.first()).and_then(step_words) {
+                Some(w) if n > 1 => format!("{w}, then {} more", n - 1),
+                Some(w) => w,
+                None => format!("Running {n} steps"),
+            }
         }
+        "draw" => "Showing you".to_string(),
+        "find" => "Finding it".to_string(),
+        "desk" => match s("op") {
+            "launch" => "Opening the app".to_string(),
+            "close" => "Closing the window".to_string(),
+            "focus" => "Switching windows".to_string(),
+            _ => "Arranging windows".to_string(),
+        },
         other => other.to_string(),
     }
+}
+
+/// One batch step as a short status ("Opening Export", "Typing in Name"), from its op and the name
+/// of its control. Built here from the call, never from model prose.
+fn step_words(step: &Value) -> Option<String> {
+    let name = step
+        .get("target")
+        .and_then(|t| t.get("name").and_then(Value::as_str).or_else(|| t.as_str()))
+        .or_else(|| step.get("name").and_then(Value::as_str))
+        .map(|n| n.trim().chars().take(32).collect::<String>())
+        .filter(|n| !n.is_empty());
+    let verb = match step.get("op").and_then(Value::as_str)? {
+        "click" => "Clicking",
+        "expand" => "Opening",
+        "collapse" => "Closing",
+        "select" => "Choosing",
+        "set" | "type" => "Typing in",
+        "check" => "Checking",
+        "uncheck" => "Unchecking",
+        "focus" => "Going to",
+        "scroll" => "Scrolling",
+        "press" => "Pressing keys",
+        "drag" => "Dragging",
+        _ => return None,
+    };
+    Some(match name {
+        Some(n) if verb != "Pressing keys" => format!("{verb} {n}"),
+        _ => verb.to_string(),
+    })
 }
 
 fn read_stdout(stdout: std::process::ChildStdout, tx: Sender<crate::app::Ev>) {
     let send = |e: BrainEvent| tx.send(crate::app::Ev::Brain(e, Instant::now())).is_ok();
     let mut last_text = String::new();
+    // The text block the model is writing now.
+    let mut writing = String::new();
     // tool_use id -> tool name, to recognise outline results.
     let mut tool_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for line in BufReader::new(stdout).lines() {
@@ -522,11 +570,21 @@ fn read_stdout(stdout: std::process::ChildStdout, tx: Sender<crate::app::Ev>) {
             }
             "stream_event" => {
                 let ev = &v["event"];
-                if ev.get("type").and_then(|t| t.as_str()) == Some("content_block_start")
-                    && ev.pointer("/content_block/type").and_then(|t| t.as_str()) == Some("tool_use")
-                {
+                let et = ev.get("type").and_then(|t| t.as_str());
+                let block = ev.pointer("/content_block/type").and_then(|t| t.as_str());
+                if et == Some("content_block_start") && block == Some("tool_use") {
                     let name = ev.pointer("/content_block/name").and_then(|n| n.as_str()).unwrap_or("").to_string();
                     send(BrainEvent::ToolStart(name))
+                } else if et == Some("content_block_start") && block == Some("text") {
+                    writing.clear();
+                    true
+                } else if et == Some("content_block_delta")
+                    && ev.pointer("/delta/type").and_then(|t| t.as_str()) == Some("text_delta")
+                    && let Some(d) = ev.pointer("/delta/text").and_then(|t| t.as_str())
+                {
+                    // The reply as the model writes it, shown on screen as it grows.
+                    writing.push_str(d);
+                    send(BrainEvent::Text(writing.clone()))
                 } else {
                     true
                 }
@@ -726,6 +784,37 @@ impl BrainLink for StubBrain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_live_status_comes_from_the_call_not_from_prose() {
+        let batch = serde_json::json!({ "steps": [
+            { "op": "expand", "target": { "name": "File" } },
+            { "op": "click", "target": { "name": "Export" } }
+        ]});
+        assert_eq!(summarise_tool("mcp__skyclimb__batch", &batch), "Opening File, then 1 more");
+        let one = serde_json::json!({ "steps": [{ "op": "type", "name": "Search", "value": "secret words" }] });
+        // The typed text never shows, only where it goes.
+        assert_eq!(summarise_tool("mcp__skyclimb__batch", &one), "Typing in Search");
+        let keys = serde_json::json!({ "steps": [{ "op": "press", "value": "ctrl+s" }] });
+        assert_eq!(summarise_tool("mcp__skyclimb__batch", &keys), "Pressing keys");
+        assert_eq!(summarise_tool("mcp__skyclimb__draw", &serde_json::json!({})), "Showing you");
+        assert_eq!(
+            summarise_tool("mcp__skyclimb__desk", &serde_json::json!({ "op": "launch" })),
+            "Opening the app"
+        );
+        assert_eq!(
+            summarise_tool("mcp__skyclimb__batch", &serde_json::json!({ "steps": [{ "op": "wait" }] })),
+            "Running 1 steps"
+        );
+    }
+
+    #[test]
+    fn the_prompt_asks_for_marks_and_no_narration() {
+        assert!(SYSTEM_PROMPT.contains("Show, do not tell"));
+        assert!(SYSTEM_PROMPT.contains("one draw call"));
+        assert!(SYSTEM_PROMPT.contains("never narrate"));
+        assert!(!SYSTEM_PROMPT.contains("read aloud"));
+    }
 
     #[test]
     fn approval_questions_come_from_fields() {

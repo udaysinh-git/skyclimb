@@ -517,6 +517,8 @@ struct Control {
     #[cfg_attr(not(feature = "test-control"), allow(dead_code))]
     test_control: bool,
     guides: crate::guide::Hub,
+    /// Replies written on screen (`caption`, `screen clear`).
+    captions: Arc<crate::caption::Captions>,
     /// The secret the pop-up that started this engine gave it (SKYCLIMB_PAIR): every message must
     /// carry it. None when nothing paired with this engine.
     pair: Option<String>,
@@ -756,6 +758,51 @@ impl Control {
                 }
                 note(format!("the user turned {name} {v}"));
                 format!("option {name} {v}")
+            }
+            // Show, do not talk: what the model said, a question, a failure or a status line, written
+            // on screen as a reply card. Display only; nothing in any app is read or changed.
+            ("caption", Some("clear")) => {
+                self.captions.clear(self.captions.overlay().as_ref());
+                "caption cleared".into()
+            }
+            ("caption", Some(_)) => {
+                let line = match crate::caption::parse(rest) {
+                    Ok(l) => l,
+                    Err(e) => return format!("bad {e}"),
+                };
+                let ov = match self.captions.overlay() {
+                    Some(ov) => ov,
+                    // The overlay starts on first use: through the engine, which owns it.
+                    None => match self.lock_briefly() {
+                        Ok(mut e) => match e.pointer.annotations() {
+                            Some(ov) => ov,
+                            None => return "caption not shown: the overlay is not available".into(),
+                        },
+                        Err(m) => return m,
+                    },
+                };
+                self.captions.show(&ov, line)
+            }
+            // "Clear the screen" / "hide the marks": the reply cards and every mark go.
+            ("screen", Some("clear")) => {
+                let n = self.captions.clear_screen();
+                note("the user cleared the screen: every mark is gone".into());
+                format!("screen cleared, {n} mark(s)")
+            }
+            // "Show that again": the last marks the agent drew and its last answer come back.
+            ("screen", Some("again")) => {
+                let drew = match self.lock_briefly() {
+                    Ok(mut e) => e.redraw_last(),
+                    Err(m) => Err(m),
+                };
+                let caption = match (self.captions.last(), self.captions.overlay()) {
+                    (Some(l), Some(ov)) => self.captions.show(&ov, l),
+                    _ => "no caption".into(),
+                };
+                match drew {
+                    Ok(_) => format!("shown again; {caption}"),
+                    Err(e) => format!("marks not redrawn ({e}); {caption}"),
+                }
             }
             ("point", _) => {
                 let at_ms = match arg {
@@ -1287,6 +1334,7 @@ pub fn run(o: ServeOpts) -> Result<(), String> {
         stop: engine.safety.stop.clone(),
         notes: engine.notes.clone(),
         allowed,
+        captions: Arc::new(crate::caption::Captions::new(engine.ov_slot.clone(), engine.marks.view())),
         engine: Arc::new(Mutex::new(engine)),
         cursor,
         test_control: o.test_control,
@@ -1389,7 +1437,7 @@ pub fn run(o: ServeOpts) -> Result<(), String> {
 
 /// Dictated text from its pipe line: `%25`, `%0A`, `%0D` and `%09` back to `%`, line break,
 /// carriage return and tab (the pop-up's `pipe_text`); anything else stays as it is.
-fn pipe_text(s: &str) -> String {
+pub(crate) fn pipe_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(i) = rest.find('%') {

@@ -44,6 +44,9 @@ mod gscene;
 mod hints_draw;
 pub mod preview;
 mod raster;
+pub mod reply;
+#[cfg(test)]
+mod reply_shots;
 mod scene;
 #[allow(unsafe_code)]
 mod sys;
@@ -134,6 +137,48 @@ pub type AnnotId = u64;
 
 /// Longest annotation text (labels and captions), in characters. Text wraps to at most three lines.
 pub const MAX_TEXT_CHARS: usize = 120;
+
+/// Where an arrow aimed at `to` on `target` should end so its head stays clear of the step number
+/// badge on the target's top left corner. Unchanged when it lands away from that corner; otherwise
+/// the midpoint of the target edge nearest `from` that is clear of the badge, just outside the edge.
+/// `scale` is the monitor's DPI over 96.
+pub fn arrow_end_clear_of_badge(from: (i32, i32), to: (i32, i32), target: Rect, scale: f32) -> (i32, i32) {
+    let badge = (target.left as f32, target.top as f32);
+    let near = |p: (i32, i32), r: f32| ((p.0 as f32 - badge.0).powi(2) + (p.1 as f32 - badge.1).powi(2)).sqrt() < r;
+    if !near(to, 30.0 * scale) {
+        return to;
+    }
+    let gap = (6.0 * scale).round() as i32;
+    let (cx, cy) = target.center();
+    let candidates = [
+        (target.left - gap, cy),
+        (cx, target.bottom + gap),
+        (target.right + gap, cy),
+        (cx, target.top - gap),
+    ];
+    let d2 = |p: &(i32, i32)| ((p.0 - from.0) as i64).pow(2) + ((p.1 - from.1) as i64).pow(2);
+    // How close the straight run from `from` to `p` passes the badge (the arrow's last stretch).
+    let clearance = |p: &(i32, i32)| {
+        let (ax, ay, bx, by) = (from.0 as f32, from.1 as f32, p.0 as f32, p.1 as f32);
+        let (vx, vy) = (bx - ax, by - ay);
+        let len2 = (vx * vx + vy * vy).max(1.0);
+        let k = (((badge.0 - ax) * vx + (badge.1 - ay) * vy) / len2).clamp(0.0, 1.0);
+        ((ax + k * vx - badge.0).powi(2) + (ay + k * vy - badge.1).powi(2)).sqrt()
+    };
+    let clear: Vec<&(i32, i32)> = candidates
+        .iter()
+        .filter(|p| !near(**p, 26.0 * scale) && clearance(p) >= 22.0 * scale)
+        .collect();
+    match clear.into_iter().min_by_key(|p| d2(p)) {
+        Some(p) => *p,
+        // Every way in passes the badge: the one that passes it widest.
+        None => candidates
+            .iter()
+            .max_by(|a, b| clearance(a).total_cmp(&clearance(b)))
+            .copied()
+            .unwrap_or((cx, target.bottom + gap)),
+    }
+}
 
 /// The small named palette annotations are drawn from. `Accent` is the pointer colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -289,6 +334,16 @@ impl TargetState {
     }
 }
 
+/// What a reply card says: an answer, a question back to the user, a failure, or a one-line status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReplyKind {
+    #[default]
+    Answer,
+    Question,
+    Failed,
+    Status,
+}
+
 /// One annotation's geometry. All coordinates are physical screen pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
@@ -345,6 +400,17 @@ pub enum Shape {
     /// "show grid": a 3 x 3 grid over `area`, cells numbered 1 to 9 row by row. `depth` is how many
     /// times the user has already narrowed it (0 for the whole window).
     Grid { area: Rect, depth: u8 },
+    /// What the agent would have said, written on screen: a callout with a leader line beside `about`,
+    /// or a caption bubble above `near` (the bar), or near the bottom of the monitor holding `at`. Never
+    /// over `about`, `near` or `avoid` when there is room. See [`reply`].
+    Reply {
+        text: String,
+        kind: ReplyKind,
+        about: Option<Rect>,
+        near: Option<Rect>,
+        at: (i32, i32),
+        avoid: Vec<Rect>,
+    },
 }
 
 /// One numbered tag of [`Shape::Hints`].
@@ -406,13 +472,17 @@ impl Shape {
             Shape::Scrim { .. } => "scrim",
             Shape::Hints { .. } => "hints",
             Shape::Grid { .. } => "grid",
+            Shape::Reply { .. } => "reply",
         }
     }
 
     /// True for the shapes placed as text boxes beside an anchor (labels, callouts, step lists), which
     /// keep clear of each other.
     pub fn is_text_box(&self) -> bool {
-        matches!(self, Shape::Label { .. } | Shape::Callout { .. } | Shape::StepList { .. })
+        matches!(
+            self,
+            Shape::Label { .. } | Shape::Callout { .. } | Shape::StepList { .. } | Shape::Reply { .. }
+        )
     }
 
     /// Replace the geometry, keeping the style. Fails when the geometry does not fit this kind.
@@ -464,6 +534,9 @@ impl Shape {
                 *area = *r;
                 *depth = depth.saturating_add(1);
             }
+            // New text as the model writes, or the thing it is about moved.
+            (Shape::Reply { text, .. }, Geom::Text(t)) if !t.trim().is_empty() => *text = t.clone(),
+            (Shape::Reply { about, .. }, Geom::Rect(r)) => *about = Some(*r),
             _ => return bad(),
         }
         Ok(s)
@@ -500,6 +573,9 @@ impl Shape {
                     })
             }
             Shape::Grid { area, .. } => rect_ok(area) && area.width() >= 3 && area.height() >= 3,
+            Shape::Reply {
+                text, about, near, avoid, ..
+            } => !text.trim().is_empty() && about.as_ref().is_none_or(rect_ok) && near.as_ref().is_none_or(rect_ok) && avoid.len() <= 64,
         };
         if ok {
             Ok(())
@@ -523,6 +599,8 @@ pub enum Geom {
     /// A new tag list for [`Shape::Hints`] (tags added or removed). Tags whose text stays slide to
     /// their new boxes.
     Tags(Vec<HintTag>),
+    /// New text for a [`Shape::Reply`].
+    Text(String),
 }
 
 impl Geom {
@@ -533,6 +611,7 @@ impl Geom {
             Geom::Points(_) => "points",
             Geom::Point(..) => "a point",
             Geom::Tags(_) => "tags",
+            Geom::Text(_) => "text",
         }
     }
 }
@@ -1145,6 +1224,43 @@ impl Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_arrow_into_a_numbered_target_ends_clear_of_its_badge() {
+        for s in [1.0f32, 1.25, 1.5] {
+            let px = |v: f32| (v * s).round() as i32;
+            for (w, h) in [(84.0, 30.0), (60.0, 20.0), (40.0, 40.0)] {
+                let t = Rect::from_xywh(px(300.0), px(200.0), px(w), px(h));
+                // The badge sits on the ring's top left corner, 3 px outside the target.
+                let badge = (t.left as f32 - 3.0 * s, t.top as f32 - 3.0 * s);
+                for from in [
+                    (px(150.0), px(180.0)),
+                    (px(320.0), px(80.0)),
+                    (px(330.0), px(360.0)),
+                    (px(600.0), px(190.0)),
+                ] {
+                    let tip = arrow_end_clear_of_badge(from, (t.left + 2, t.top - 2), t, s);
+                    let d = ((tip.0 as f32 - badge.0).powi(2) + (tip.1 as f32 - badge.1).powi(2)).sqrt();
+                    // Badge radius about 11.5, its halo, and half the arrow head.
+                    assert!(d >= 18.0 * s, "{s} {w}x{h} from {from:?}: tip {tip:?} is {d} from the badge");
+                    let inside = tip.0 > t.left && tip.0 < t.right && tip.1 > t.top && tip.1 < t.bottom;
+                    assert!(!inside, "tip {tip:?} inside {t:?}");
+                    // Its last straight run passes the badge with room for the head too.
+                    let (ax, ay, bx, by) = (from.0 as f32, from.1 as f32, tip.0 as f32, tip.1 as f32);
+                    let (vx, vy) = (bx - ax, by - ay);
+                    let k = (((badge.0 - ax) * vx + (badge.1 - ay) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+                    let pass = ((ax + k * vx - badge.0).powi(2) + (ay + k * vy - badge.1).powi(2)).sqrt();
+                    assert!(
+                        pass >= 18.0 * s,
+                        "{s} {w}x{h} from {from:?}: the arrow passes {pass} from the badge"
+                    );
+                }
+                // An arrow aimed elsewhere on the target is left alone.
+                let to = (t.right - 4, t.bottom - 4);
+                assert_eq!(arrow_end_clear_of_badge((0, 0), to, t, s), to);
+            }
+        }
+    }
 
     fn done() -> Done {
         Done {

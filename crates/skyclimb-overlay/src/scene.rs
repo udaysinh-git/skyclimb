@@ -485,6 +485,30 @@ pub fn build_avoiding(shape: &Shape, look: &Look, mons: &[MonitorInfo], text: &m
             f.text_box = Some(bx);
         }
         Shape::Hints { .. } | Shape::Grid { .. } => crate::hints_draw::build(shape, look, mons, text, &mut ops, &mut f),
+        Shape::Reply {
+            text: t,
+            kind,
+            about,
+            near,
+            at,
+            avoid: extra,
+        } => {
+            let mut keep: Vec<IRect> = extra.iter().map(irect).collect();
+            keep.extend_from_slice(avoid);
+            crate::reply::build(
+                t,
+                *kind,
+                about.as_ref(),
+                near.as_ref(),
+                *at,
+                look,
+                mons,
+                text,
+                &keep,
+                &mut ops,
+                &mut f,
+            )
+        }
         _ => crate::gscene::build(shape, look, mons, text, avoid, &mut ops, &mut f),
     }
     Scene { ops, facts: f }

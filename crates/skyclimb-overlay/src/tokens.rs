@@ -47,6 +47,8 @@ pub struct Tokens {
     pub(crate) halo_w: f32,
     pub(crate) motion: bool,
     pub(crate) high_contrast: bool,
+    /// The Windows app theme is light: reply cards use the pill's light surfaces.
+    pub(crate) light: bool,
 }
 
 impl Tokens {
@@ -68,6 +70,7 @@ impl Tokens {
             halo_w: 1.0,
             motion: true,
             high_contrast: false,
+            light: false,
         }
     }
 
@@ -105,7 +108,14 @@ impl Tokens {
         if let Some(c) = crate::sys::high_contrast_colors() {
             t = t.high_contrast(c.0, c.1, c.2, c.3);
         }
+        t.light = crate::sys::light_theme();
         t
+    }
+
+    /// Reply cards in the light app theme (`true`) or the dark one.
+    pub fn with_light(mut self, light: bool) -> Tokens {
+        self.light = light;
+        self
     }
 
     /// Whether pulses, scaling and shakes play.

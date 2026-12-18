@@ -783,13 +783,13 @@ fn edge_toward(b: (f32, f32, f32, f32), p: Pt) -> Pt {
     (c.0 + dx * k, c.1 + dy * k)
 }
 
-fn hits(b: &IRect, avoid: &[IRect], m: i32) -> bool {
+pub(crate) fn hits(b: &IRect, avoid: &[IRect], m: i32) -> bool {
     avoid
         .iter()
         .any(|a| !IRect::new(a.l - m, a.t - m, a.r + m, a.b + m).intersect(b).is_empty())
 }
 
-fn inside_work(b: &IRect, work: &Rect, m: f32) -> bool {
+pub(crate) fn inside_work(b: &IRect, work: &Rect, m: f32) -> bool {
     b.l as f32 >= work.left as f32 + m
         && b.r as f32 <= work.right as f32 - m
         && b.t as f32 >= work.top as f32 + m

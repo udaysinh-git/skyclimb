@@ -459,6 +459,12 @@ impl Engine {
         Ok(out)
     }
 
+    /// "Show that again": the last marks the agent drew, drawn again where their elements are now.
+    pub fn redraw_last(&mut self) -> Result<String, String> {
+        let (w, m) = self.last_draw.clone().ok_or("nothing was drawn yet")?;
+        self.draw(&w, &m, None)
+    }
+
     /// `draw`: add marks on `window`, clear some, or list them.
     pub fn draw(&mut self, window: &str, marks_json: &[Value], clear: Option<&Value>) -> Result<String, String> {
         let t0 = Instant::now();
@@ -482,6 +488,8 @@ impl Engine {
             }
             return Ok(out);
         }
+        // "Show that again" draws these once more.
+        self.last_draw = Some((window.to_string(), marks_json.to_vec()));
         // On a picture (cN): coordinates are the picture's pixels.
         if crate::extras::vision::capture_ref(window).is_some() {
             out.push_str(&self.draw_on_picture(window, marks_json)?);

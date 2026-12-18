@@ -658,7 +658,7 @@ impl Ui {
         let s = &self.settings;
         match id {
             Ctl::ListenMode => (vec!["Always listening", "Wake phrase", "Hold to talk"], s.listen_mode.index()),
-            Ctl::Replies => (vec!["Off", "Brief", "Full"], s.replies.index()),
+            Ctl::Replies => (vec!["On screen", "Brief", "Full"], s.replies.index()),
             Ctl::Stt => (vec!["On this PC", "ElevenLabs"], s.stt.index()),
             Ctl::SpeechModel => (vec!["Parakeet", "Kroko"], s.speech_model.index()),
             Ctl::Mode => (vec!["Act", "Guide"], s.mode.index()),
@@ -1081,7 +1081,9 @@ impl Ui {
             }
             Section::Voice => {
                 let desc = match s.replies {
-                    Replies::Off => "skyclimb stays silent. Questions still show on screen.",
+                    Replies::Off => {
+                        "Answers and questions are written on screen, next to what they are about. Say \u{201c}talk to me\u{201d} to hear them."
+                    }
                     Replies::Brief => "Questions, errors, and a short note after slow tasks.",
                     Replies::Full => "Also reads replies in full.",
                 };
@@ -3372,7 +3374,7 @@ pub(crate) mod tests {
         key(&mut u, &mut h, 0x09);
         assert_eq!(u.focus, Some(Focus::Ctl(Ctl::Replies)));
         key(&mut u, &mut h, 0x27);
-        assert_eq!(u.settings.replies, Replies::Full);
+        assert_eq!(u.settings.replies, Replies::Brief);
         key(&mut u, &mut h, 0x24);
         assert_eq!(u.settings.replies, Replies::Off);
         // Shift+Tab goes back to the section list.
