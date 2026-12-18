@@ -10,6 +10,10 @@
 //! landing on the element, or its value, toggle, selection or expansion changing.
 //!
 //! Marks are never drawn on password fields, and text that asks for a password or a code is refused.
+//!
+//! Marks on a picture (`draw` on `cN`, see `vision`) come here in screen pixels: on a window picture
+//! they are relative to the window's frame and follow it; on a display picture they stay where they
+//! are drawn. They default to `hold`: until cleared, replaced, or HOLD_MS.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -35,6 +39,8 @@ const FLASH_MS: u32 = 2500;
 const FRAME_TICK: Duration = Duration::from_millis(33);
 const UIA_TICK: Duration = Duration::from_millis(400);
 const STEP_TICK: Duration = Duration::from_millis(150);
+/// How long a `hold` mark (the default on a picture) stays.
+pub const HOLD_MS: u32 = 90_000;
 
 pub fn rect(r: [i32; 4]) -> Option<Rect> {
     (r[2] > r[0] && r[3] > r[1]).then_some(Rect {
@@ -63,6 +69,14 @@ pub enum Kind {
     /// The element ringed, a callout with its name and the text, and thin connectors to up to three
     /// related controls with short tags. Fades 4 s after the pop-up stops speaking, or after 8 s.
     Explain,
+    /// A hand-drawn ring around the rect, with a margin.
+    Circle,
+    /// A hand-drawn ellipse that fits the rect.
+    Ellipse,
+    /// A soft fill with an outline (yellow unless a tone is given).
+    Highlight,
+    /// A numbered dot centred on the rect (or point).
+    Marker,
 }
 
 /// Explain marks: how long they stay, and after the pop-up finished speaking.
@@ -82,9 +96,13 @@ impl Kind {
             "spot" => Kind::Spot,
             "underline" => Kind::Underline,
             "explain" => Kind::Explain,
+            "circle" => Kind::Circle,
+            "ellipse" => Kind::Ellipse,
+            "highlight" => Kind::Highlight,
+            "marker" => Kind::Marker,
             o => {
                 return Err(format!(
-                    "unknown kind {o:?} (box, ring, arrow, step, label, note, spot, underline, explain)"
+                    "unknown kind {o:?} (box, ring, circle, ellipse, highlight, marker, arrow, step, label, note, spot, underline, explain)"
                 ));
             }
         })
@@ -100,6 +118,10 @@ impl Kind {
             Kind::Spot => "spot",
             Kind::Underline => "underline",
             Kind::Explain => "explain",
+            Kind::Circle => "circle",
+            Kind::Ellipse => "ellipse",
+            Kind::Highlight => "highlight",
+            Kind::Marker => "marker",
         }
     }
 }
@@ -111,6 +133,8 @@ pub enum Life {
     Pin,
     /// A step the user is to do: completes when they do it.
     Step,
+    /// Until cleared, replaced or HOLD_MS (the default for marks on a picture).
+    Hold,
 }
 
 /// Where a mark is drawn.
@@ -120,8 +144,17 @@ pub enum On {
     El(u64, Key),
     /// A rect relative to the window's frame.
     Rel([i32; 4]),
+    /// A rect on the screen (a display picture): stays where it is.
+    Screen([i32; 4]),
     /// No anchor: a caption on the primary monitor.
     Caption,
+}
+
+impl On {
+    /// Follows a window (the tracker watches it).
+    fn anchored(&self) -> bool {
+        matches!(self, On::El(..) | On::Rel(_))
+    }
 }
 
 /// A mark as the agent asked for it, validated.
@@ -136,12 +169,17 @@ pub struct Spec {
     pub life: Life,
     /// Explain: related controls (ref, short tag).
     pub links: Vec<(u64, String)>,
+    /// An arrow from a point to a point: from x, y, to x, y, in the same pixels as `on`.
+    pub line: Option<[i32; 4]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OnArg {
     Ref(u64),
+    /// Relative to the window's frame.
     Rect([i32; 4]),
+    /// Screen pixels (a display picture).
+    Screen([i32; 4]),
     None,
 }
 
@@ -155,26 +193,66 @@ fn tone(s: &str) -> Result<Color, String> {
     })
 }
 
+/// Whole numbers from a JSON array (fractions rounded), each within 20000.
+fn numbers(a: &[Value]) -> Option<Vec<i64>> {
+    let n: Vec<i64> = a.iter().filter_map(|v| v.as_f64()).map(|f| f.round() as i64).collect();
+    (n.len() == a.len() && n.iter().all(|x| x.abs() <= 20_000)).then_some(n)
+}
+
+/// A point `[x, y]`.
+fn point(v: Option<&Value>, what: &str) -> Result<Option<(i32, i32)>, String> {
+    match v {
+        None => Ok(None),
+        Some(Value::Array(a)) if a.len() == 2 => match numbers(a) {
+            Some(n) => Ok(Some((n[0] as i32, n[1] as i32))),
+            None => Err(format!("{what}: [x,y], two whole numbers")),
+        },
+        Some(_) => Err(format!("{what}: [x,y], two whole numbers")),
+    }
+}
+
 /// Parses and checks one mark. Pure, so it is unit tested.
 pub fn parse(v: &Value) -> Result<Spec, String> {
+    parse_in(v, false)
+}
+
+/// Parses one mark; `picture`: on a capture, where `on` may be a point `[x,y]`, an arrow may go
+/// `from` a point `to` a point, and marks hold by default.
+pub fn parse_in(v: &Value, picture: bool) -> Result<Spec, String> {
     let m = v.as_object().ok_or("a mark must be an object")?;
-    const KEYS: &[&str] = &["kind", "on", "text", "n", "tone", "life", "id", "links"];
+    const KEYS: &[&str] = &["kind", "on", "text", "n", "tone", "life", "id", "links", "from", "to"];
     if let Some(k) = m.keys().find(|k| !KEYS.contains(&k.as_str())) {
         return Err(format!("unknown mark field {k:?}"));
     }
     let kind = Kind::parse(m.get("kind").and_then(Value::as_str).ok_or("mark needs kind")?)?;
-    let on = match m.get("on") {
+    let mut on = match m.get("on") {
         None => OnArg::None,
-        Some(Value::String(s)) => OnArg::Ref(crate::session::parse_ref(s)?),
+        Some(Value::String(s)) if !picture => OnArg::Ref(crate::session::parse_ref(s)?),
         Some(Value::Array(a)) if a.len() == 4 => {
-            let n: Vec<i64> = a.iter().filter_map(Value::as_i64).collect();
-            if n.len() != 4 || n[2] <= 0 || n[3] <= 0 || n.iter().any(|x| x.abs() > 20_000) {
+            let n = numbers(a).filter(|n| n[2] > 0 && n[3] > 0);
+            let Some(n) = n else {
                 return Err("on [x,y,w,h]: four whole numbers, w and h above 0".into());
-            }
+            };
             let (x, y, w, h) = (n[0] as i32, n[1] as i32, n[2] as i32, n[3] as i32);
             OnArg::Rect([x, y, x + w, y + h])
         }
+        Some(p @ Value::Array(a)) if picture && a.len() == 2 => {
+            let (x, y) = point(Some(p), "on")?.unwrap_or_default();
+            OnArg::Rect([x, y, x + 1, y + 1])
+        }
+        Some(_) if picture => return Err("on: [x,y,w,h] or [x,y] in the picture's pixels".into()),
         Some(_) => return Err("on: a ref such as \"e12\" or [x,y,w,h] in window pixels".into()),
+    };
+    let line = match (point(m.get("from"), "from")?, point(m.get("to"), "to")?) {
+        (None, None) => None,
+        (Some(f), Some(t)) if kind == Kind::Arrow => {
+            if on == OnArg::None {
+                on = OnArg::Rect([f.0.min(t.0), f.1.min(t.1), f.0.max(t.0) + 1, f.1.max(t.1) + 1]);
+            }
+            Some([f.0, f.1, t.0, t.1])
+        }
+        _ if kind != Kind::Arrow => return Err("from and to: only on an arrow".into()),
+        _ => return Err("an arrow needs both from [x,y] and to [x,y]".into()),
     };
     let text = m
         .get("text")
@@ -189,12 +267,17 @@ pub fn parse(v: &Value) -> Result<Spec, String> {
             return Err("text asks for a password or a code: never shown".into());
         }
     }
-    let life = match m.get("life").and_then(Value::as_str).unwrap_or("turn") {
+    let life = match m
+        .get("life")
+        .and_then(Value::as_str)
+        .unwrap_or(if picture { "hold" } else { "turn" })
+    {
         "flash" => Life::Flash,
         "turn" => Life::Turn,
         "pin" => Life::Pin,
         "step" => Life::Step,
-        o => return Err(format!("unknown life {o:?} (flash, turn, pin, step)")),
+        "hold" => Life::Hold,
+        o => return Err(format!("unknown life {o:?} (flash, turn, pin, step, hold)")),
     };
     let n = m.get("n").and_then(Value::as_u64).map(|n| n.clamp(1, 99) as u32);
     let id = m.get("id").and_then(Value::as_str).map(|s| s.trim().to_string());
@@ -254,9 +337,10 @@ pub fn parse(v: &Value) -> Result<Spec, String> {
             .and_then(Value::as_str)
             .map(tone)
             .transpose()?
-            .unwrap_or(Color::Accent),
+            .unwrap_or(if kind == Kind::Highlight { Color::Warning } else { Color::Accent }),
         life,
         links,
+        line,
     })
 }
 
@@ -293,6 +377,10 @@ struct Live {
     /// Explain: when it fades, and the spoken-end count when it was drawn.
     expire: Option<Instant>,
     spoke0: u64,
+    /// An arrow between two points: from x, y, to x, y, relative like `rel`.
+    line: Option<[i32; 4]>,
+    /// Hold marks: when they go.
+    until: Option<Instant>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,6 +430,10 @@ enum Place {
     Seg(usize),
     /// Explain connector `i`: (element, related control).
     Link(usize),
+    /// An arrow from one point to another.
+    Line,
+    /// A label at an arrow's tail.
+    From,
 }
 
 #[derive(Default)]
@@ -362,6 +454,9 @@ fn paint(ov: &Overlay, m: &Live) -> Vec<(AnnotId, Place)> {
     let mut opts = AnnotOptions::group(GROUP).color(if m.life == Life::Step && m.done { Color::Neutral } else { m.tone });
     if m.life == Life::Flash {
         opts = opts.ttl(FLASH_MS.saturating_sub(m.born.elapsed().as_millis() as u32).max(200));
+    }
+    if let Some(u) = m.until {
+        opts = opts.ttl((u.saturating_duration_since(Instant::now()).as_millis() as u32).max(200));
     }
     let r = if matches!(m.on, On::Caption) { None } else { rect(m.screen()) };
     let mut push = |x: skyclimb_overlay::Result<AnnotId>, place: Place| {
@@ -437,6 +532,17 @@ fn paint(ov: &Overlay, m: &Live) -> Vec<(AnnotId, Place)> {
                 Place::Rect,
             );
         }
+        (Kind::Arrow, Some(_)) if m.line.is_some() => {
+            let [fx, fy, tx, ty] = m.line.unwrap_or_default();
+            let (dx, dy) = (m.frame[0], m.frame[1]);
+            push(ov.arrow((fx + dx, fy + dy), (tx + dx, ty + dy), opts.clone()), Place::Line);
+            if let Some(t) = &m.text {
+                push(
+                    ov.label(t.clone(), Anchor::Point(fx + dx, fy + dy), Side::Auto, opts.clone()),
+                    Place::From,
+                );
+            }
+        }
         (Kind::Underline, Some(_)) => {
             for (i, (a, b)) in m.lines().into_iter().enumerate() {
                 push(ov.line(a, b, opts.clone()), Place::Seg(i));
@@ -448,6 +554,23 @@ fn paint(ov: &Overlay, m: &Live) -> Vec<(AnnotId, Place)> {
                 Kind::Ring => push(ov.circle(r, opts.clone()), Place::Rect),
                 Kind::Arrow => push(ov.arrow_to(r, Side::Auto, opts.clone()), Place::Rect),
                 Kind::Spot => push(ov.spotlight(&[r], opts.clone()), Place::Rect),
+                Kind::Circle => push(ov.circle(r, opts.clone()), Place::Rect),
+                Kind::Ellipse => push(ov.annotate(Shape::Circle { rect: r, enclose: false }, opts.clone()), Place::Rect),
+                Kind::Highlight => push(
+                    ov.annotate(
+                        Shape::Highlight {
+                            rect: r,
+                            style: HighlightStyle::Outline,
+                            fill: true,
+                        },
+                        opts.clone(),
+                    ),
+                    Place::Rect,
+                ),
+                Kind::Marker => {
+                    let (cx, cy) = r.center();
+                    push(ov.marker(m.n, cx, cy, opts.clone()), Place::Rect);
+                }
                 _ => {
                     let style = if m.life == Life::Step && !m.done {
                         HighlightStyle::Pulse
@@ -562,6 +685,17 @@ fn move_to(ov: Option<&Overlay>, m: &Live) {
                 Some(to) => Geom::Rects(vec![r, to]),
                 None => continue,
             },
+            Place::Line => match m.line {
+                Some([fx, fy, tx, ty]) => {
+                    let (dx, dy) = (m.frame[0], m.frame[1]);
+                    Geom::Points(vec![(fx + dx, fy + dy), (tx + dx, ty + dy)])
+                }
+                None => continue,
+            },
+            Place::From => match m.line {
+                Some([fx, fy, ..]) => Geom::Point(fx + m.frame[0], fy + m.frame[1]),
+                None => continue,
+            },
         };
         let _ = ov.update(*id, g);
     }
@@ -655,6 +789,7 @@ impl Marks {
     /// Removes marks by id, or all. Returns how many went.
     pub fn clear(&mut self, ids: Option<&[String]>) -> usize {
         let Ok(mut s) = self.state.lock() else { return 0 };
+        prune(&mut s);
         let ov = s.ov.clone();
         let before = s.marks.len();
         s.marks.retain_mut(|m| {
@@ -676,12 +811,14 @@ impl Marks {
     }
 
     pub fn list(&self) -> String {
-        let Ok(s) = self.state.lock() else { return String::new() };
+        let Ok(mut s) = self.state.lock() else { return String::new() };
+        prune(&mut s);
         let mut out = String::new();
         for m in &s.marks {
             let on = match &m.on {
                 On::El(r, _) => format!("e{r}"),
                 On::Rel(_) => "rect".into(),
+                On::Screen(_) => "screen".into(),
                 On::Caption => "caption".into(),
             };
             let r = m.screen();
@@ -714,10 +851,16 @@ impl Marks {
         refs: HashMap<Key, u64>,
     ) -> Result<String, String> {
         let ov = ov.ok_or("the overlay is not available, so nothing can be drawn")?;
-        let frame = win32::frame_bounds(hwnd)
-            .or_else(|| win32::window_rect(hwnd))
-            .ok_or("window rect unavailable")?;
+        // Marks on a display picture have no window: their rects are the screen's.
+        let frame = if hwnd == 0 {
+            [0; 4]
+        } else {
+            win32::frame_bounds(hwnd)
+                .or_else(|| win32::window_rect(hwnd))
+                .ok_or("window rect unavailable")?
+        };
         let mut s = self.state.lock().map_err(|_| "marks state poisoned")?;
+        prune(&mut s);
         s.ov = Some(ov.clone());
         for (k, r) in refs {
             s.refs.insert((hwnd, k), r);
@@ -777,17 +920,24 @@ impl Marks {
                     (On::El(r.r, r.key), rel, label, Some(seen(&r.node)), hidden)
                 }
                 (OnArg::Rect(rc), _) => (On::Rel(*rc), *rc, String::new(), None, None),
+                (OnArg::Screen(rc), _) => (On::Screen(*rc), *rc, String::new(), None, None),
                 _ => (On::Caption, [0; 4], String::new(), None, None),
             };
             if sp.life == Life::Step {
                 step_n += 1;
             }
+            // Markers count up on their own unless numbered.
+            let marker_n = if sp.kind == Kind::Marker && sp.n.is_none() {
+                Some(s.marks.iter().filter(|m| m.kind == Kind::Marker).count() as u32 + 1)
+            } else {
+                None
+            };
             let mut m = Live {
                 id: id.clone(),
                 kind: if sp.life == Life::Step { Kind::Step } else { sp.kind },
                 // An underline's text is the phrase it marks, not a label.
                 text: if sp.kind == Kind::Underline { None } else { sp.text },
-                n: sp.n.unwrap_or(if sp.life == Life::Step { step_n } else { 1 }),
+                n: sp.n.or(marker_n).unwrap_or(if sp.life == Life::Step { step_n } else { 1 }),
                 tone: sp.tone,
                 life: sp.life,
                 hwnd,
@@ -807,6 +957,8 @@ impl Marks {
                 links,
                 expire: (sp.kind == Kind::Explain).then(|| Instant::now() + Duration::from_millis(EXPLAIN_MS)),
                 spoke0,
+                line: sp.line,
+                until: (sp.life == Life::Hold).then(|| Instant::now() + Duration::from_millis(HOLD_MS as u64)),
             };
             if m.hidden.is_none() {
                 m.annots = paint(&ov, &m);
@@ -821,7 +973,7 @@ impl Marks {
             out.push('\n');
             s.marks.push(m);
         }
-        let anchored = s.marks.iter().any(|m| !matches!(m.on, On::Caption));
+        let anchored = s.marks.iter().any(|m| m.on.anchored());
         if anchored && !s.tracker {
             s.tracker = true;
             let (st, notes, mode, spoke) = (self.state.clone(), self.notes.clone(), self.link.clone(), self.spoke.clone());
@@ -831,6 +983,19 @@ impl Marks {
         }
         Ok(out)
     }
+}
+
+/// Drops hold marks whose time is up (the overlay faded them out on its own).
+fn prune(s: &mut State) {
+    let ov = s.ov.clone();
+    s.marks.retain_mut(|m| {
+        if m.until.is_some_and(|u| Instant::now() >= u) {
+            unpaint(ov.as_ref(), m);
+            false
+        } else {
+            true
+        }
+    });
 }
 
 fn note(notes: &Arc<Mutex<Vec<String>>>, s: String) {
@@ -858,9 +1023,10 @@ fn track(state: Arc<Mutex<State>>, notes: Arc<Mutex<Vec<String>>>, link: link::S
         thread::sleep(FRAME_TICK);
         let Ok(mut s) = state.lock() else { return };
         let ov = s.ov.clone();
-        // Flash marks end with their ttl.
+        // Flash marks end with their ttl, hold marks with theirs.
         s.marks
             .retain(|m| m.life != Life::Flash || m.born.elapsed() < Duration::from_millis(FLASH_MS as u64));
+        prune(&mut s);
         // Explain marks: 8 s, or 4 s after the pop-up stops speaking, whichever comes first.
         let spoken = spoke.load(std::sync::atomic::Ordering::SeqCst);
         let ov0 = s.ov.clone();
@@ -879,13 +1045,13 @@ fn track(state: Arc<Mutex<State>>, notes: Arc<Mutex<Vec<String>>>, link: link::S
             }
             true
         });
-        if !s.marks.iter().any(|m| !matches!(m.on, On::Caption)) {
+        if !s.marks.iter().any(|m| m.on.anchored()) {
             s.tracker = false;
             return;
         }
         // Window gone, minimised or moved.
         let mut gone: Vec<String> = Vec::new();
-        for m in s.marks.iter_mut().filter(|m| !matches!(m.on, On::Caption)) {
+        for m in s.marks.iter_mut().filter(|m| m.on.anchored()) {
             if !win32::is_window(m.hwnd) {
                 unpaint(ov.as_ref(), m);
                 gone.push(format!("mark {} gone (window closed)", m.id));
@@ -919,7 +1085,7 @@ fn track(state: Arc<Mutex<State>>, notes: Arc<Mutex<Vec<String>>>, link: link::S
                 m.hidden = want_hidden;
             }
         }
-        s.marks.retain(|m| win32::is_window(m.hwnd) || matches!(m.on, On::Caption));
+        s.marks.retain(|m| !m.on.anchored() || win32::is_window(m.hwnd));
         for g in gone {
             note(&notes, g);
         }

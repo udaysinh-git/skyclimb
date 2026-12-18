@@ -281,17 +281,46 @@ pub const DRAG_OFF: &str = "refused: drag is off (the user can start the engine 
 /// `--paste-typing on`.
 pub static PASTE_TYPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The drag and paste-typing values from the command line, kept the first time bypass is set
-/// or cleared, so leaving bypass ("ask me again") puts them back.
-static OWN: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+/// The user's own drag and paste-typing choices (the command line's, then the settings
+/// window's), kept apart from bypass, so leaving bypass ("ask me again") puts them back.
+static OWN_DRAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OWN_PASTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OWN_INIT: std::sync::Once = std::sync::Once::new();
+static BYPASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Bypass turns drag and paste typing on; leaving it restores the command line's values.
-pub fn bypass_extras(on: bool) {
+fn own_init() {
     use std::sync::atomic::Ordering::Relaxed;
-    let own = *OWN.get_or_init(|| (DRAG.load(Relaxed), PASTE_TYPING.load(Relaxed)));
-    let (drag, paste) = extras_for(on, own);
+    OWN_INIT.call_once(|| {
+        OWN_DRAG.store(DRAG.load(Relaxed), Relaxed);
+        OWN_PASTE.store(PASTE_TYPING.load(Relaxed), Relaxed);
+    });
+}
+
+fn extras_apply() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (drag, paste) = extras_for(BYPASS.load(Relaxed), (OWN_DRAG.load(Relaxed), OWN_PASTE.load(Relaxed)));
     DRAG.store(drag, Relaxed);
     PASTE_TYPING.store(paste, Relaxed);
+}
+
+/// Bypass turns drag and paste typing on; leaving it restores the user's own values.
+pub fn bypass_extras(on: bool) {
+    own_init();
+    BYPASS.store(on, std::sync::atomic::Ordering::Relaxed);
+    extras_apply();
+}
+
+/// The settings window turned drag or paste typing on or off while the engine runs.
+pub fn set_own(drag: Option<bool>, paste: Option<bool>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    own_init();
+    if let Some(d) = drag {
+        OWN_DRAG.store(d, Relaxed);
+    }
+    if let Some(p) = paste {
+        OWN_PASTE.store(p, Relaxed);
+    }
+    extras_apply();
 }
 
 /// Drag and paste typing while bypass is `on`, given the command line's own values.

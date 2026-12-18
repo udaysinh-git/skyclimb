@@ -1,0 +1,44 @@
+# Words that never take part in a correction: the intent grammar's vocabulary (string literals in
+# crates/skyclimb-intent/src), the bench's command verbs, function words, numbers and the wake word.
+# A recognised run of words is cut at any of these. One word per item, lower case.
+a abort about act active activity actually again agent all ampersand and android apostrophe app
+approvals arrange at audio back backslash bar between bit bluetooth both bottom boxes bracket brave
+break brief bring browser buttons buy by bypass calc calculator calendar camera can cancel caps
+cent center centre change chatgpt check checkboxes chrome claude clear click clock close code colon
+comma command continue control copilot copy corner could create current cursor dash delete
+desktop dictate dictating dictation disable discord display do dock docker dollar dont dot double
+down dropdowns edge edit eight eighteen eighth eighty eleven enable end enter equals esc escape
+everything everywhere excel exchange exclamation exit explain explorer eyes faster fields fifteen
+fifth fifty figma file files filter find fire firefox first five focus for forget format forty
+forward four fourteen fourth free from full fullscreen fullstop general go google grid guide half
+hand hash here hide hint hit hold hotkeys hover how hundred hyphen in instead interchange into is it
+items jump just keep key kill kindly last launch layout leave left line links list listening
+literal little look lot lots lower mail make manager mark max maximise maximize maximum me mean menu
+mic mice microphone microsoft middle mind mini minimise minimize minus mode monitor more mouse move
+my network never nevermind new next nine nineteen ninety ninth no normal not note notepad notes now
+number numbers obsidian of off ok okay on one onedrive onenote open opera or other out outlook over
+pad page paint panel paragraph parenthesis password passwords paste pause pay per percent period
+photos place placements places play please plus point postman powerpoint powershell press previous
+primary privacy prompt push put quarter question queue quit quote radio rate read redo refresh reload
+remove repeat replies request restore resume return revert right rows run rupee rupees safety save
+say school scratch screen scroll scrolling search second select semi semicolon send set settings
+seven seventeen seventh seventy shift show shut shutdown side sign single six sixteen sixth sixty
+size sky skyclimb slack slash sleep sliders slightly slow slower snap so sorry sound space speak
+speed split spotify spreadsheet square stack star start startup state sticky stop strict strike
+studio summarize swap switch tab tabs tail take task teams tell ten tenth terminal test text that the
+them then these thing third thirteen thirty this three throw tile to toggle too top turn twelve
+twenty two type typing uh um undo uninstall unmaximize up update upper use visual voice vs vscode
+wait wake was way what whatsapp which wifi window windows with word write your zero zoom
+# Bench verbs and app names (crates/skyclimb-voice/src/score.rs).
+remove set cancel sort hide rename quit print increase decrease add empty pin unpin reply install
+restart lock drag mute unmute minimize maximize youtube gmail telegram taskmanager word teams
+# Function words, pronouns, fillers and polite words.
+an the to of in on at by with from and or but nor if than as is are was were be been being am it
+its this that these those my mine me your yours our ours their theirs his her hers him she he they
+we us them can could would should will shall may might must do does did done not no yes yeah yep
+nope okay ok hey hi hello thanks thank please now then here there up down what which who whom whose
+how why when where all some any just also so very too um uh hmm like well oh ah er actually
+basically literally really maybe let lets let's i'm it's that's don't can't won't isn't aren't
+didn't doesn't i'll you'll we'll i've you've i'd you'd
+# Spoken numbers beyond the grammar's.
+thousand million lakh crore dozen

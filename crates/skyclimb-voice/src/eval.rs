@@ -4,6 +4,9 @@
 //! reported as audio-clock time plus the measured decode time of the step that produced it,
 //! which is what a live microphone sees on this machine. Previews run inline here (on the live
 //! path they run on their own thread), and their cost is reported separately.
+//!
+//! With `SKYCLIMB_VOCAB=FILE` in the environment (a word list as `bench --vocab` takes), each
+//! file's text also goes through the "My words" correction pass, and the WER is given both ways.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -59,6 +62,15 @@ pub fn run(model_dir: &Path, wavs: &[String], o: &EvalOpts) -> Result<(), String
     let stt = Stt::new(&files, &o.stt)?;
     eprintln!("model {} loaded in {} ms", model_dir.display(), t_load.elapsed().as_millis());
     let mut l = Listener::new(stt, o.listen);
+    let lex = match std::env::var_os("SKYCLIMB_VOCAB") {
+        Some(f) => {
+            let words = crate::bench::vocab::load_file(Path::new(&f))?;
+            eprintln!("my words: {} entries from {}", words.len(), Path::new(&f).display());
+            Some(crate::bench::vocab::Lexicon::new(&words))
+        }
+        None => None,
+    };
+    let mut tot_err_on = 0;
     println!("file\tdur_s\tfirst_words_ms\tclause_after_speech_end_ms\tmax_step_ms\trtf_live\tpreview_ms_per_s\terrs/words\ttext");
     let (mut tot_err, mut tot_words) = (0, 0);
     let mut all_fp = Vec::new();
@@ -176,6 +188,16 @@ pub fn run(model_dir: &Path, wavs: &[String], o: &EvalOpts) -> Result<(), String
         let (e, n) = reference.as_deref().map(|r| wer(r, &hyp.replace('|', " "))).unwrap_or((0, 0));
         tot_err += e;
         tot_words += n;
+        if let Some(lex) = &lex {
+            // The pass runs on each clause, as in the pop-up.
+            let fixed: Vec<String> = texts.iter().map(|t| crate::bench::vocab::correct(t, lex).text).collect();
+            let fixed = fixed.join(" | ");
+            let (e2, _) = reference.as_deref().map(|r| wer(r, &fixed.replace('|', " "))).unwrap_or((0, 0));
+            tot_err_on += e2;
+            if fixed != hyp && o.show_text {
+                eprintln!("  my words: {fixed}");
+            }
+        }
         let fp = match (first_words, onset) {
             (Some(p), Some(on)) => p - on,
             _ => f64::NAN,
@@ -212,5 +234,11 @@ pub fn run(model_dir: &Path, wavs: &[String], o: &EvalOpts) -> Result<(), String
         median(&mut all_st),
         median(&mut all_rtf)
     );
+    if lex.is_some() {
+        println!(
+            "MY WORDS\tWER {:.1}% ({tot_err_on}/{tot_words}) after the correction pass",
+            100.0 * tot_err_on as f64 / tot_words.max(1) as f64
+        );
+    }
     Ok(())
 }

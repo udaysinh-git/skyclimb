@@ -7,6 +7,8 @@ description = "Voice pop-up for skyclimb: streams speech into a warm headless Cl
 publish = false
 
 [dependencies]
+# My words: correction pass, spelling by voice, seeding, model context, hot words.
+skyclimb-vocab = { path = "../skyclimb-vocab" }
 # Instant local commands (window layout, focus, launch, undo) and the window operations they use.
 skyclimb-intent = { path = "../skyclimb-intent" }
 skyclimb-winops = { path = "../skyclimb-winops" }
@@ -43,6 +45,7 @@ features = [
     "Win32_Media_Audio_Endpoints",
     "Win32_Security",
     "Win32_Security_Cryptography",
+    "Win32_Security_Authentication_Identity",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",

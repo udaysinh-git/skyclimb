@@ -209,6 +209,7 @@ transcripts only with --save-text).";
 
 const COMMANDS: &[&str] = &[
     "listen",
+    "restart-selftest",
     "bench",
     "download-model",
     "transcribe",
@@ -230,30 +231,12 @@ const COMMANDS: &[&str] = &[
 /// `skyclimb-voice doctor`: what the pop-up needs, checked without opening the microphone or
 /// starting Claude Code's model. One line per check, `ok` or `missing`/`taken` and a hint.
 /// Exit status 1 when something the pop-up cannot run without is missing.
-/// The settings window's engine options for a session: the approvals level as the owner chose
-/// it (bypass included; the engine turns drag and paste typing on itself while bypassed and off
-/// again after), the mode and the pointer. Images, notes, the queue file and unpaired control
-/// still need their command-line flags.
-fn safe_engine_args(s: &skyclimb_ui::Settings) -> Vec<String> {
-    use skyclimb_ui::settings::AgentMode;
-    let mut out = vec!["--approvals".to_string(), s.approvals.as_str().to_string()];
-    let mode = if s.mode == AgentMode::Guide { "guide" } else { "act" };
-    out.extend([
-        "--mode".to_string(),
-        mode.to_string(),
-        "--pointer".to_string(),
-        s.pointer.as_str().to_string(),
-    ]);
-    // A fuller approval log and the agent's pointer in recordings loosen nothing.
-    if s.audit_names {
-        out.extend(["--audit-names".to_string(), "on".to_string()]);
-    }
-    if s.pointer_in_capture {
-        out.push("--pointer-visible-in-capture".into());
-    }
-    out
+/// The settings window's engine options for a session, all of them as saved (the owner's
+/// decision: every option is a plain toggle kept in the settings file). Drag, window pictures,
+/// paste typing, notes, the task file and audit names also change live (`option NAME on|off`).
+fn session_engine_args(s: &skyclimb_ui::Settings) -> Vec<String> {
+    skyclimb_ui::flags::engine_args(s)
 }
-
 fn doctor(a: &Args) -> Result<(), String> {
     let mut bad = false;
     println!("skyclimb-voice {}", env!("CARGO_PKG_VERSION"));
@@ -412,6 +395,101 @@ fn doctor(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// Every option the pop-up reads (checked against this file by a test). An option not here is
+/// an error with its name, so `skyclimb up --typo` says so instead of quitting silently.
+const POPUP_FLAGS: &[&str] = &[
+    "--after-pid",
+    "--approval",
+    "--approvals",
+    "--barge-db",
+    "--beam",
+    "--bypass",
+    "--cancel-hotkey",
+    "--claude",
+    "--claude-model",
+    "--consequential-pause-ms",
+    "--count",
+    "--cues",
+    "--debug-transcripts",
+    "--echo-timing",
+    "--eleven-chunk-ms",
+    "--eleven-commit",
+    "--eleven-cover-ms",
+    "--eleven-language",
+    "--eleven-model",
+    "--eleven-preroll-ms",
+    "--eleven-region",
+    "--eleven-release",
+    "--eleven-vad-secs",
+    "--eleven-zero-retention",
+    "--fast",
+    "--font",
+    "--from",
+    "--help",
+    "--hold-max-ms",
+    "--hotkey",
+    "--hotwords",
+    "--hotwords-score",
+    "--keep-audio",
+    "--keyterm-titles",
+    "--listen-at-start",
+    "--mic",
+    "--model",
+    "--model-dir",
+    "--no-brain",
+    "--no-hotkeys",
+    "--no-instant",
+    "--no-perceive",
+    "--offline-model",
+    "--ort-arena",
+    "--ort-mem-pattern",
+    "--ort-opt",
+    "--ort-prepack",
+    "--out",
+    "--pad-ms",
+    "--pause-ms",
+    "--preview-ms",
+    "--prompts",
+    "--real",
+    "--root",
+    "--save-text",
+    "--second-lazy",
+    "--second-max-secs",
+    "--second-pass",
+    "--session-opts",
+    "--show",
+    "--show-text",
+    "--skyclimb",
+    "--speak",
+    "--speak-silent",
+    "--speech-model",
+    "--stable-ms",
+    "--stage",
+    "--startup",
+    "--step-ms",
+    "--stt",
+    "--stub-brain",
+    "--stub-control",
+    "--stub-log",
+    "--stub-mcp",
+    "--text",
+    "--threads",
+    "--trim-ws",
+    "--type-hotkey",
+    "--ui-demo",
+    "--unload-after-secs",
+    "--wav",
+    "--wav-dir",
+    "--yes",
+];
+
+/// The first option in `args` the pop-up does not know.
+fn unknown_flag(args: &[String]) -> Option<&str> {
+    args.iter()
+        .map(String::as_str)
+        .find(|a| a.starts_with("--") && a.len() > 2 && !POPUP_FLAGS.contains(a))
+}
+
 struct Args(Vec<String>);
 
 impl Args {
@@ -510,7 +588,15 @@ fn brain_config(a: &Args) -> Result<Option<BrainConfig>, String> {
         pipe: brain::pipe_name(),
         server_args: Vec::new(),
         server_env: Vec::new(),
-        extra_prompt: None,
+        // My words: names the recogniser may misspell, so the model can read them right.
+        extra_prompt: skyclimb_vocab::prompt_line(
+            &skyclimb_ui::Settings::load(&skyclimb_ui::settings::default_path())
+                .0
+                .words
+                .iter()
+                .map(|w| skyclimb_vocab::Word::from_parts(&w.word, &w.sounds_like, w.auto))
+                .collect::<Vec<_>>(),
+        ),
     }))
 }
 
@@ -529,7 +615,7 @@ fn speech_model(a: &Args) -> Result<model::SpeechModel, String> {
 fn claude_model(a: &Args) -> String {
     a.value("--claude-model")
         .or_else(|| a.value("--model").filter(|v| model::SpeechModel::parse(v).is_none()))
-        .unwrap_or_else(|| "sonnet".into())
+        .unwrap_or_else(|| "opus".into())
 }
 
 fn model_dir(a: &Args, may_download: bool) -> Result<PathBuf, String> {
@@ -737,6 +823,27 @@ fn run() -> Result<(), String> {
     }
     match first {
         Some("bench") => return bench::run(bench_opts(&a)?),
+        // `skyclimb restart-check`'s stand-in pop-up: no window, microphone or model.
+        Some("restart-selftest") => {
+            if a.value("--stage").as_deref() == Some("2") {
+                if !a.flag("--debug-transcripts") {
+                    return Err("restart-selftest: the restarted pop-up lost its options".into());
+                }
+                if let Some(pid) = a.value("--after-pid").and_then(|p| p.parse::<u32>().ok()) {
+                    startup::wait_for(pid);
+                }
+                println!("restart-selftest: second start with its options");
+                return Ok(());
+            }
+            let mut old = a.0[1..].to_vec();
+            old.splice(0..0, ["restart-selftest".to_string(), "--stage".into(), "2".into()]);
+            startup::respawn(&startup::restart_args(&old, std::process::id()))?;
+            if !startup::EXIT_FOR_RESTART.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("restart-selftest: no launcher to hand the restart to (run skyclimb restart-check)".into());
+            }
+            println!("restart-selftest: first start, asking the launcher to restart");
+            return Ok(());
+        }
         Some("e2e") if a.flag("--real") => return e2e_real::run(&a.0[1..]),
         Some("e2e") => return e2e::run(&a.0[1..]),
         Some("e2e-helper") => return e2e::helper(a.0.get(1).map(String::as_str).unwrap_or("Skyclimb test")),
@@ -899,6 +1006,11 @@ fn run() -> Result<(), String> {
     // The pop-up proper (no command, microphone input): the settings window's saved choices
     // apply as flags after the command line's own.
     let popup_run = first.is_none() && !a.flag("--text") && a.value("--wav").is_none();
+    if first.is_none()
+        && let Some(f) = unknown_flag(&a.0)
+    {
+        return Err(format!("unknown option '{f}'; see skyclimb-voice --help for the options"));
+    }
     if a.flag("--startup") {
         startup::detach_console();
     }
@@ -1024,13 +1136,16 @@ fn run() -> Result<(), String> {
         let level =
             skyclimb_ui::settings::Approvals::parse(&v).ok_or_else(|| format!("--approvals: unknown value '{v}' (ask, strict, bypass)"))?;
         let p = skyclimb_ui::settings::default_path();
-        let (mut s, _) = skyclimb_ui::Settings::load(&p);
+        let (mut s, r) = skyclimb_ui::Settings::load(&p);
+        if !r.missing && r.from_version < skyclimb_ui::settings::VERSION {
+            startup::MIGRATED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         s.approvals = level;
         s.save(&p).map_err(|e| format!("{}: {e}", p.display()))?;
     }
     let ui_settings = {
         let p = skyclimb_ui::settings::default_path();
-        p.is_file().then(|| {
+        (popup_run || p.is_file()).then(|| {
             let mut s = skyclimb_ui::Settings::load(&p).0;
             startup::overlay(&mut s);
             s
@@ -1113,11 +1228,10 @@ fn run() -> Result<(), String> {
                 sys::claim_hotkey(h);
                 cfg.server_args.extend(["--stop-key".to_string(), "off".to_string()]);
             }
-            // Engine settings from the settings window, for this session: only those that do not
-            // loosen anything (strict approvals, the mode, the pointer). The file can be written by
-            // any program of this user, so bypass and the extra capabilities stay command-line only.
+            // Engine settings from the settings window, all of them (defaults when there is no
+            // file yet: everything on).
             if let (Some(s), app::BrainChoice::Claude(cfg)) = (&ui_settings, &mut opts.brain) {
-                cfg.server_args.extend(safe_engine_args(s));
+                cfg.server_args.extend(session_engine_args(s));
             }
             // The loosening options confirmed in the settings window of the pop-up that restarted
             // this one (see `startup`).
@@ -1209,6 +1323,10 @@ fn main() {
         eprintln!("skyclimb-voice: {e}");
         std::process::exit(1);
     }
+    // "Restart now" under `skyclimb up`: the launcher starts the new pop-up.
+    if startup::EXIT_FOR_RESTART.load(std::sync::atomic::Ordering::SeqCst) {
+        std::process::exit(startup::RESTART_EXIT);
+    }
 }
 
 #[cfg(test)]
@@ -1216,28 +1334,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_file_keeps_the_approvals_level_and_nothing_else_loosens() {
-        // The owner's decision: the approvals level (bypass too) comes from the settings file.
-        let mut s = skyclimb_ui::Settings {
-            approvals: skyclimb_ui::settings::Approvals::Bypass,
-            unpaired_control: true,
-            images: true,
-            ..Default::default()
-        };
-        let a = safe_engine_args(&s).join(" ");
-        assert!(a.contains("--approvals bypass"), "{a}");
-        // Drag and paste typing come with bypass inside the engine, so they end with it.
-        assert!(
-            !a.contains("unpaired") && !a.contains("images") && !a.contains("drag") && !a.contains("paste"),
-            "{a}"
-        );
-        assert!(a.contains("--mode") && a.contains("--pointer"), "{a}");
-        s.approvals = skyclimb_ui::settings::Approvals::Ask;
-        s.drag = true;
-        let a = safe_engine_args(&s).join(" ");
-        assert!(a.contains("--approvals ask") && !a.contains("drag"), "{a}");
+    fn the_settings_file_decides_every_engine_option() {
+        // The owner's decision: everything on by default, bypass included, each a plain toggle.
+        let mut s = skyclimb_ui::Settings::default();
+        let a = session_engine_args(&s).join(" ");
+        for f in ["--approvals bypass", "--drag on", "--paste-typing on", "--notes on", "--mode act"] {
+            assert!(a.contains(f), "{f} in {a}");
+        }
+        assert!(!a.contains("unpaired"), "{a}");
         s.approvals = skyclimb_ui::settings::Approvals::Strict;
-        assert!(safe_engine_args(&s).join(" ").contains("--approvals strict"));
+        s.drag = false;
+        let a = session_engine_args(&s).join(" ");
+        assert!(a.contains("--approvals strict") && !a.contains("--drag"), "{a}");
+    }
+    #[test]
+    fn every_option_read_is_known_and_typos_are_caught() {
+        let src = include_str!("main.rs");
+        for m in [".flag(\"", ".value(\"", ".num(\""] {
+            for part in src.split(m).skip(1) {
+                let f = part.split('"').next().unwrap_or_default();
+                if f.starts_with("--") {
+                    assert!(POPUP_FLAGS.contains(&f), "{f} is read but not in POPUP_FLAGS");
+                }
+            }
+        }
+        let v = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        assert_eq!(unknown_flag(&v("--bypass --debug-transcripts --claude-model opus")), None);
+        assert_eq!(unknown_flag(&v("--bypass --claude-modle opus")), Some("--claude-modle"));
     }
 
     #[test]

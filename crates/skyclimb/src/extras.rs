@@ -1,5 +1,6 @@
 //! Pointing ("this", "that"), pictures of one window or element, and notes: the engine side of
-//! `find at:"cursor"`, `snapshot image`, `note` and the control pipe's `point`.
+//! `find at:"cursor"`, `snapshot image`, `note` and the control pipe's `point`. Display pictures,
+//! capture ids and drawing or clicking on a picture are in `vision`.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -7,26 +8,31 @@ use std::time::Instant;
 
 use serde_json::json;
 
-use crate::act::{self, Engine, JOB_TIMEOUT, respawn, surfaces, why_unanswered};
+use crate::act::{Engine, JOB_TIMEOUT, respawn, why_unanswered};
 use crate::log::V;
 use crate::marks::{self, Resolved};
 use crate::notes;
 use crate::outline::{self, Key, line_of, quote, role};
 use crate::png;
-use crate::session::{Lookup, WinId, parse_ref};
+use crate::session::WinId;
 use crate::sys::uia::Node;
 use crate::sys::win32::{self, Hwnd};
 use crate::wire::Shot;
 
-/// `--images on`: `snapshot image` works. Off by default (R3-18): a picture can hold whatever the
-/// window shows.
+/// Baseline JPEG for screen pictures.
+#[path = "jpeg.rs"]
+pub mod jpeg;
+/// Display pictures, capture ids and their mapping back to the screen.
+#[path = "vision.rs"]
+pub mod vision;
+
+/// `snapshot image` works while this is set; main sets it from `--images` at start. A picture can
+/// hold whatever the screen shows (R3-18), so windows with a password field are never pictured and
+/// the front window's password fields are painted over on a display picture.
 pub static IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Longest side of a picture sent to the agent.
-pub const MAX_SIDE: u32 = 1024;
-
-/// Windows that are the desktop or the taskbar: never pictured.
-const NEVER: &[&str] = &["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
+/// Windows that are the desktop or the taskbar: never pictured as a window.
+pub(crate) const NEVER: &[&str] = &["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
 
 /// What the pointer is on.
 pub struct Hit {
@@ -41,8 +47,11 @@ pub struct Hit {
     pub line: String,
 }
 
-/// Capture, crop, mask, scale and encode (runs where UI Automation runs: the worker).
+/// Capture, crop, mask, scale and encode (runs where UI Automation runs: the worker). `max_side` with
+/// `vision::JPEG_OK` set: a large picture may come back as JPEG (the caller labels it by its bytes).
 pub fn shot(h: Hwnd, crop: [i32; 4], masks: &[[i32; 4]], max_side: u32) -> Result<Shot, String> {
+    let jpeg_ok = max_side & vision::JPEG_OK != 0;
+    let max_side = max_side & !vision::JPEG_OK;
     let t = Instant::now();
     let (wr, full) = crate::sys::capture::window(h)?;
     let capture_us = t.elapsed().as_micros() as u64;
@@ -67,8 +76,7 @@ pub fn shot(h: Hwnd, crop: [i32; 4], masks: &[[i32; 4]], max_side: u32) -> Resul
         }
     }
     let (src_w, src_h) = (pic.w, pic.h);
-    let pic = png::downscale(&pic, max_side);
-    let data = png::encode(&pic);
+    let (pic, data) = vision::encode(&pic, max_side, vision::Fmt::Auto, jpeg_ok);
     Ok(Shot {
         w: pic.w,
         h: pic.h,
@@ -81,7 +89,7 @@ pub fn shot(h: Hwnd, crop: [i32; 4], masks: &[[i32; 4]], max_side: u32) -> Resul
     })
 }
 
-fn inside(r: [i32; 4], x: i32, y: i32) -> bool {
+pub(crate) fn inside(r: [i32; 4], x: i32, y: i32) -> bool {
     x >= r[0] && x < r[2] && y >= r[1] && y < r[3]
 }
 
@@ -198,101 +206,6 @@ impl Engine {
             let _ = self.marks.add(ov, hit.top, vec![(spec, Some(res))], refs);
         }
         Ok(hit.line)
-    }
-
-    /// `snapshot image`: a PNG of the window or of one element of it, and a line about it.
-    pub fn picture(&mut self, window: &str, what: &str) -> Result<(String, Vec<u8>), String> {
-        let t0 = Instant::now();
-        if !IMAGES.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err("snapshot image is off in this engine (the user can start it with --images on)".into());
-        }
-        let win = self.session.win(window)?;
-        if !win.id.alive() {
-            return Err(format!("w{} is gone", win.n));
-        }
-        let (h, pid, wn) = (win.id.hwnd, win.id.pid, win.n);
-        if NEVER.contains(&win32::class_name(h).as_str()) {
-            return Err("the desktop and the taskbar are never captured".into());
-        }
-        if win32::is_minimized(h) {
-            return Err(format!("w{wn} is minimized: nothing to capture"));
-        }
-        let what = what.trim();
-        let shared = self.worker.clone();
-        let mut link = crate::link::lock(&shared)?;
-        let extra = surfaces(h, pid, None);
-        let acq = act::read(&mut link, h, extra.clone())?;
-        // Password fields are masked from this read; a partial read may have missed one.
-        if acq.partial {
-            return Err(format!(
-                "w{wn} was read only in part, so every password field cannot be masked: not captured"
-            ));
-        }
-        let (target, crop) = if what == "window" {
-            (h, win32::window_rect(h).ok_or("window rect unavailable")?)
-        } else {
-            let r = parse_ref(what).map_err(|_| format!("image: \"window\" or eN, not {what:?}"))?;
-            let key = match win.refs.lookup(r) {
-                Lookup::Live(k) => k.clone(),
-                Lookup::Retired => return Err(format!("stale e{r}")),
-                Lookup::Unknown => return Err(format!("unknown e{r} in w{wn}: snapshot first")),
-            };
-            let n = act::find(&acq.nodes, &key).ok_or_else(|| format!("e{r} is not on screen now"))?;
-            if n.password {
-                return Err(format!("e{r} is a password field: not captured"));
-            }
-            if n.offscreen || n.rect[2] <= n.rect[0] || n.rect[3] <= n.rect[1] {
-                return Err(format!("e{r} is scrolled out of view or has no size"));
-            }
-            let (cx, cy) = ((n.rect[0] + n.rect[2]) / 2, (n.rect[1] + n.rect[3]) / 2);
-            // The main window or the popup of it that holds the element.
-            let host = std::iter::once(h)
-                .chain(extra.iter().copied())
-                .rfind(|&w| win32::window_rect(w).is_some_and(|wr| inside(wr, cx, cy)))
-                .unwrap_or(h);
-            (host, n.rect)
-        };
-        // R3-18: a window that holds a protected control (a password field, anywhere in it) is never
-        // captured, masked or not: masks placed from a read can miss a field that moves.
-        if acq.nodes.iter().any(|n| n.password) {
-            return Err(format!("w{wn} has a password field: not captured"));
-        }
-        let shot = match link.capture(target, crop, Vec::new(), MAX_SIDE, JOB_TIMEOUT) {
-            Ok(r) => r?,
-            Err(e) => return Err(format!("{}{}", why_unanswered(&e, "capture"), respawn(&mut link))),
-        };
-        // A password field that appeared while the picture was taken throws it away.
-        let after =
-            act::read(&mut link, h, extra).map_err(|e| format!("w{wn} could not be read again after the capture ({e}): not captured"))?;
-        if after.partial || after.nodes.iter().any(|n| n.password) {
-            return Err(format!("w{wn} showed a password field during the capture: not captured"));
-        }
-        drop(link);
-        let kb = shot.png.len().div_ceil(1024);
-        let mut text = format!(
-            "w{wn} {what} image {}x{} png {kb} KB, capture {} ms, encode {} ms",
-            shot.w,
-            shot.h,
-            shot.capture_us / 1000,
-            shot.encode_us / 1000
-        );
-        if (shot.w, shot.h) != (shot.src_w, shot.src_h) {
-            let _ = write!(text, ", scaled from {}x{}", shot.src_w, shot.src_h);
-        }
-        text.push('\n');
-        if shot.masked > 0 {
-            let _ = writeln!(text, "note: {} password field(s) masked", shot.masked);
-        }
-        self.record(&[
-            ("op", V::S("picture")),
-            ("bytes", V::U(shot.png.len() as u64)),
-            ("w", V::U(shot.w as u64)),
-            ("h", V::U(shot.h as u64)),
-            ("capture_us", V::U(shot.capture_us)),
-            ("encode_us", V::U(shot.encode_us)),
-            ("us", V::U(t0.elapsed().as_micros() as u64)),
-        ]);
-        Ok((text, shot.png))
     }
 
     /// The notes file for `app`: "global" (or none), or the app of window wN.

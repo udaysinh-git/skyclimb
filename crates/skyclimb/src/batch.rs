@@ -55,6 +55,29 @@ fn err_stop(e: String, mark: Mark, text: &str) -> Stop {
 }
 const FIND_MAX: usize = 100;
 const COMBOBOX_CT: i32 = 50003;
+const WINDOW_CT: i32 = 50032;
+/// A step's name that matches nothing exactly is tried as a guess after this long (the real control
+/// may still be on its way in a dialog that is opening).
+const LOOSE_AFTER: Duration = Duration::from_millis(400);
+
+/// A resolved target: an element (key, ref, rect, label), or the closed list (ref) that holds the
+/// named item.
+enum Hit {
+    El(Key, u64, [i32; 4], String),
+    List(u64, String),
+}
+
+/// The items inside the last window nested in a read (the newest dialog), when there is one.
+fn newest_dialog(v: &View) -> Option<Vec<bool>> {
+    let d = v.items.iter().rposition(|it| it.ct == WINDOW_CT && it.parent.is_some())?;
+    let mut inside = vec![false; v.items.len()];
+    for i in 0..v.items.len() {
+        if let Some(p) = v.items[i].parent {
+            inside[i] = p == d || inside[p];
+        }
+    }
+    Some(inside)
+}
 
 /// The one pattern call for a batch action, chosen from the element's fresh state.
 pub fn decide(action: Action, value: Option<&str>, n: &Node) -> Result<Pattern, String> {
@@ -272,6 +295,8 @@ struct Run<'a> {
     /// A grid click (`voiceops`): its click steps are mouse clicks at this point, on the owner of
     /// the element under it, with the mouse-fallback rules.
     grid_point: Option<(i32, i32)>,
+    /// The name a step asked for when its control was found by a loose match (a guessed name).
+    matched: Option<String>,
 }
 
 impl Run<'_> {
@@ -436,16 +461,28 @@ impl Run<'_> {
         }
     }
 
-    /// Resolves a step's target to (key, ref, rect, label). Selectors poll until exactly one element
-    /// matches or `until` passes; several matches stop at once.
+    /// Resolves a step's target to (key, ref, rect, label), strictly: the exact name only (a drag).
     fn target(&mut self, s: &Subject, until: Instant) -> Result<(Key, u64, [i32; 4], String), Stop> {
+        match self.target_hit(s, until, None)? {
+            Hit::El(k, r, rect, l) => Ok((k, r, rect, l)),
+            Hit::List(..) => Err(Stop::new(Mark::Failed, "not_found: an item of a closed list")),
+        }
+    }
+
+    /// Resolves a step's target. Selectors poll until exactly one element matches or `until` passes;
+    /// several matches stop at once. For an action (`loose`), a name that matches nothing exactly may
+    /// be a guess: after LOOSE_AFTER, or at the end of the wait, the one close match is taken (and named
+    /// in `self.matched`), or, for a click or select, the one combo box in the newest dialog is taken as
+    /// the closed list the item is in. Nothing found: the stop lists what is there to act on, with refs.
+    fn target_hit(&mut self, s: &Subject, until: Instant, loose: Option<Action>) -> Result<Hit, Stop> {
+        let t0 = Instant::now();
         let sel = match s {
             Subject::Ref(r) => {
                 return match self.win.refs.lookup(*r) {
                     Lookup::Live(k) => {
                         let k = k.clone();
                         let (rect, label) = self.win.refs.meta(*r).map(|m| (m.rect, m.label.clone())).unwrap_or_default();
-                        Ok((k, *r, rect, label))
+                        Ok(Hit::El(k, *r, rect, label))
                     }
                     Lookup::Retired => Err(Stop::new(Mark::Failed, format!("stale e{r}"))),
                     Lookup::Unknown => Err(Stop::new(Mark::Failed, format!("unknown e{r}: snapshot or find first"))),
@@ -464,7 +501,7 @@ impl Run<'_> {
             match resolve(&v, sel) {
                 Found::One(i) if !v.partial => {
                     let it = &v.items[i];
-                    return Ok((it.key.clone(), it.r, it.rect, it.label.clone()));
+                    return Ok(Hit::El(it.key.clone(), it.r, it.rect, it.label.clone()));
                 }
                 Found::Many(m) => {
                     let mut st = Stop::new(Mark::Failed, format!("ambiguous target ({} matches)", m.len()));
@@ -474,15 +511,44 @@ impl Run<'_> {
                 }
                 Found::One(_) | Found::None => partial = v.partial,
             }
-            if Instant::now() >= until {
-                return Err(Stop::new(
+            let last = Instant::now() >= until;
+            if let Some(action) = loose
+                && !v.partial
+                && (last || t0.elapsed() >= LOOSE_AFTER)
+            {
+                // The newest dialog of the read, when the read holds one: where a guessed item is.
+                let newest = newest_dialog(&v);
+                if let Some(i) = steps::loose(&v, sel, &|_| true) {
+                    let it = &v.items[i];
+                    self.matched = sel.name.clone();
+                    return Ok(Hit::El(it.key.clone(), it.r, it.rect, it.label.clone()));
+                }
+                if matches!(action, Action::Click | Action::Select)
+                    && let Some(c) = steps::closed_list(&v, sel, &|i| newest.as_ref().is_some_and(|m| m[i]) || sel.within.is_some())
+                {
+                    return Ok(Hit::List(v.items[c].r, sel.name.clone().unwrap_or_default()));
+                }
+            }
+            if last {
+                let mut st = Stop::new(
                     Mark::Failed,
                     if partial {
                         "not_found: the read was partial, so a single match cannot be proven".into()
                     } else {
                         format!("not_found: {}", steps::selector_label(sel))
                     },
-                ));
+                );
+                // What is there instead, closest first, so the next call can use refs.
+                if !partial {
+                    let newest = newest_dialog(&v);
+                    let allow = |i: usize| newest.as_ref().is_none_or(|m| m[i]);
+                    let _ = writeln!(
+                        st.detail,
+                        "on screen: {}",
+                        steps::on_screen(&v, sel.name.as_deref(), &allow, 10, u64::MAX)
+                    );
+                }
+                return Err(st);
             }
             let pause = Duration::from_millis(BACKOFF_MS[k.min(BACKOFF_MS.len() - 1)]);
             k += 1;
@@ -627,7 +693,16 @@ impl Run<'_> {
         if *subject == Subject::Window {
             return self.press_window(value.unwrap_or_default(), expect, until);
         }
-        let (key, r, rect, label) = self.target(subject, until)?;
+        self.matched = None;
+        let (key, r, rect, label) = match self.target_hit(subject, until, Some(action))? {
+            Hit::El(k, r, rect, l) => (k, r, rect, l),
+            // "select PDF" with no PDF control: the closed list it is in, as a select on that list.
+            Hit::List(list, item) => {
+                let (mark, text) = self.action(idx, rest, Action::Select, &Subject::Ref(list), Some(&item), expect, None, until)?;
+                return Ok((mark, format!("{text} (the list that holds {})", short(&item))));
+            }
+        };
+        let guessed = self.matched.take();
         // Checked again right before acting: resolving may have taken long enough for a dialog to open.
         if let Some((w, title)) = self.unexpected(rest) {
             return Err(self.unexpected_stop(w, &title));
@@ -639,6 +714,10 @@ impl Run<'_> {
             ));
         }
         let mut text = Self::step_text(action, r, &label, value);
+        if let Some(g) = guessed {
+            // The agent learns the real name: `click "Export…" (for "Export as PDF")`.
+            let _ = write!(text, " (for {})", short(&g));
+        }
         self.preview(idx, rect);
         // R4-17: scrolling waits for a quiet moment too, except a scroll the user just asked for
         // by voice (their own act).
@@ -1697,6 +1776,7 @@ impl Engine {
             took_over: false,
             voice_direct,
             grid_point,
+            matched: None,
         };
 
         let mut lines: Vec<StepLine> = plan
@@ -1990,6 +2070,43 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guessed_items_are_looked_for_in_the_newest_dialog() {
+        let it = |ct: i32, parent: Option<usize>, name: &str| Item {
+            ct,
+            parent,
+            name: name.into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let v = View {
+            items: vec![
+                it(WINDOW_CT, None, "Main"),
+                it(COMBOBOX_CT, Some(0), "City:"),
+                it(WINDOW_CT, Some(0), "Export"),
+                it(COMBOBOX_CT, Some(2), "Format:"),
+                it(50000, Some(2), "Save"),
+            ],
+            complete: true,
+            partial: false,
+        };
+        let m = newest_dialog(&v).expect("a dialog");
+        assert_eq!(m, vec![false, false, false, true, true]);
+        let sel = Selector {
+            name: Some("PDF".into()),
+            ..Default::default()
+        };
+        // In the dialog the item's list is Format, not the main window's City.
+        assert_eq!(steps::closed_list(&v, &sel, &|i| m[i]), Some(3));
+        assert_eq!(steps::closed_list(&v, &sel, &|_| true), None, "two lists: no guess");
+        let flat = View {
+            items: v.items[..2].to_vec(),
+            complete: true,
+            partial: false,
+        };
+        assert!(newest_dialog(&flat).is_none());
+    }
 
     #[test]
     fn r5_9_a_drag_end_falls_back_to_itself_only_when_nothing_above_acts() {

@@ -1,0 +1,15 @@
+[package]
+name = "skyclimb-vocab"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+description = "My words for skyclimb: a personal word list, a phonetic correction pass after speech recognition, spelling by voice, seeding from this computer, hot words and model context"
+publish = false
+
+[dependencies]
+# Reading and writing the word list in the settings file (or a vocab.json of the same shape).
+serde_json = "1"
+
+[[bin]]
+name = "skyclimb-vocab"
+path = "src/main.rs"

@@ -92,26 +92,57 @@ pub fn up(args: &[String]) -> Result<(), String> {
     println!(
         "Listening from the start: just speak. Say \"what can I say\" for the list, \"stop\" to stop the agent,\nor \"open settings\". The bar and the tray icon have the same menu.\n\nOptional keys (turn them off in Settings, Hotkeys, or run with --no-hotkeys):\n{HOTKEYS}\n"
     );
-    // A pop-up that ends abnormally after running a while (a crash, not a startup error or a
-    // quit) is started again, a few times at most, so one fault does not end the session.
-    let mut restarts: Vec<std::time::Instant> = Vec::new();
     if args.iter().any(|a| a == "--bypass") || args.windows(2).any(|w| w[0] == "--approvals" && w[1] == "bypass") {
         println!(
             "Bypass is on: nothing asks before acting, and anything heard or shown on screen can steer it.\nSay \"ask me again\" to turn it off. \"Stop\" always stops.\n"
         );
     }
+    supervise(&voice, args.to_vec()).map(|_| ())
+}
+
+/// Runs the pop-up and keeps it running: a restart request starts it again with the command
+/// line it left, a crash after a while starts it again a few times. Returns how many times it
+/// was started.
+fn supervise(voice: &Path, mut args: Vec<String>) -> Result<u32, String> {
+    // A pop-up that ends abnormally after running a while (a crash, not a startup error or a
+    // quit) is started again, a few times at most, so one fault does not end the session.
+    let mut restarts: Vec<std::time::Instant> = Vec::new();
+    let mut starts = 0u32;
     // `--bypass` / `--approvals X` are saved by the first pop-up; a restarted one keeps whatever
     // the owner said since ("ask me again"), so they are not passed again.
-    let mut args: Vec<String> = args.to_vec();
+    // "Restart now": the pop-up writes its new command line here and exits with RESTART_EXIT;
+    // this loop starts it again inside the same job (a pop-up that started its own successor
+    // would see it ended with this process).
+    let restart_file = std::env::temp_dir().join(format!("skyclimb-restart-{}.json", std::process::id()));
     loop {
         let started = std::time::Instant::now();
-        let status = Command::new(&voice)
+        let _ = std::fs::remove_file(&restart_file);
+        starts += 1;
+        let status = Command::new(voice)
             .args(&args)
+            .env("SKYCLIMB_RESTART_FILE", &restart_file)
             .status()
             .map_err(|e| format!("could not start {}: {e}", voice.display()))?;
         args = without_approvals(&args);
+        if status.code() == Some(RESTART_EXIT) {
+            match read_restart(&restart_file) {
+                Some(next) => {
+                    println!("Restarting the pop-up with the new settings...");
+                    args = next;
+                    continue;
+                }
+                None => eprintln!("skyclimb: the pop-up asked to restart but left no command line; starting it as before"),
+            }
+            continue;
+        }
         if status.success() {
-            return Ok(());
+            let _ = std::fs::remove_file(&restart_file);
+            return Ok(starts);
+        }
+        if started.elapsed() < std::time::Duration::from_secs(10) {
+            return Err(format!(
+                "the pop-up exited at once with {status} (its message is above). Options for it go after `skyclimb up`; `skyclimb-voice --help` lists them."
+            ));
         }
         restarts.retain(|t| t.elapsed() < std::time::Duration::from_secs(600));
         if !should_restart(started.elapsed(), restarts.len()) {
@@ -120,6 +151,37 @@ pub fn up(args: &[String]) -> Result<(), String> {
         restarts.push(std::time::Instant::now());
         eprintln!("skyclimb: the pop-up stopped unexpectedly ({status}); starting it again");
     }
+}
+
+/// The exit status of a pop-up that asks to be started again (`skyclimb-voice`'s `RESTART_EXIT`).
+const RESTART_EXIT: i32 = 75;
+
+/// The command line a restarting pop-up left (a JSON list of strings), removed once read.
+fn read_restart(path: &Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let _ = std::fs::remove_file(path);
+    serde_json::from_str::<Vec<String>>(&text).ok()
+}
+
+/// `skyclimb restart-check`: the "Restart now" path under this launcher, with no window, no
+/// microphone and no model. A pop-up in a self-test mode asks to restart through the same file
+/// and exit status the real one uses, inside this process's job object, and its successor must
+/// come up with the command line it left and survive the first one exiting.
+pub fn restart_check() -> Result<(), String> {
+    let voice = voice_exe()?;
+    if !win32::kill_children_on_exit() {
+        return Err("could not create the job object the launcher uses".into());
+    }
+    let t = std::time::Instant::now();
+    let starts = supervise(&voice, vec!["restart-selftest".into(), "--debug-transcripts".into()])?;
+    if starts != 2 {
+        return Err(format!("expected the pop-up to start twice, it started {starts} times"));
+    }
+    println!(
+        "PASS restart under the launcher: started {starts} times, the second with the first one's command line, in {} ms",
+        t.elapsed().as_millis()
+    );
+    Ok(())
 }
 
 fn without_approvals(args: &[String]) -> Vec<String> {
@@ -213,6 +275,18 @@ mod tests {
             without_approvals(&v("--approvals strict --debug-transcripts")),
             v("--debug-transcripts")
         );
+    }
+
+    #[test]
+    fn a_restart_request_carries_the_new_command_line() {
+        let p = std::env::temp_dir().join(format!("skyclimb-restart-test-{}.json", std::process::id()));
+        std::fs::write(&p, r#"["--debug-transcripts","--mic","2"]"#).unwrap();
+        assert_eq!(
+            read_restart(&p),
+            Some(vec!["--debug-transcripts".into(), "--mic".into(), "2".into()])
+        );
+        assert!(!p.exists());
+        assert_eq!(read_restart(&p), None);
     }
 
     #[test]

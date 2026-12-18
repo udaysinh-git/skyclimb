@@ -46,7 +46,7 @@ use crate::app::{Ev, ListenCmd};
 use crate::paint::TextMask;
 use crate::settings::{self, BarPlace};
 use crate::sys::{Credit, Hotkey, key_credit, real_input};
-use crate::ui::{self, Frame, HAlign, Hit, Listen, MenuCmd, Panel, Theme, UiState, View};
+use crate::ui::{self, Frame, HAlign, Hit, Intent, Listen, MenuCmd, Panel, Settle, Theme, UiState, View};
 
 const WM_REFRESH: u32 = WM_APP + 1;
 /// WM_MOUSELEAVE (winuser.h), which the windows crate does not export.
@@ -56,9 +56,13 @@ const WM_SETTINGS: u32 = WM_APP + 2;
 const HOTKEY_TOGGLE: i32 = 1;
 const HOTKEY_CANCEL: i32 = 2;
 const HOTKEY_TYPE: i32 = 3;
+/// WM_CAPTURECHANGED (winuser.h).
+const WM_CAPTURECHANGED: u32 = 0x0215;
 const TIMER_ESC: usize = 1;
 const TIMER_ANIM: usize = 2;
-const TIMER_LEAVE: usize = 3;
+/// Hover intent: runs only while the pointer rests on, or has just left, the bar.
+const TIMER_HOVER: usize = 3;
+const HOVER_MS: u32 = 30;
 const TIMER_CARD: usize = 4;
 const TIMER_ARM: usize = 5;
 const TIMER_TICK: usize = 6;
@@ -67,7 +71,8 @@ const TIMER_FULL: usize = 7;
 const ESC_WINDOW: Duration = Duration::from_millis(600);
 /// Yes, No and Resume do nothing this long after they were painted.
 pub const ARM: Duration = Duration::from_millis(400);
-const GROW_MS: f32 = 160.0;
+/// A menu or microphone list stays open this long after the pointer leaves it.
+const PANEL_LEAVE: Duration = Duration::from_millis(1500);
 /// Every window this program shows has a class name starting with this: the engine refuses
 /// windows of these classes by name (UI spec 13.2).
 pub const CLASS: PCWSTR = w!("SkyclimbVoicePopup");
@@ -312,16 +317,22 @@ struct WinState {
     /// The window that had the keyboard before typing started; it gets it back after.
     before_typing: isize,
     drag: Option<Drag>,
-    anim_start: Option<Instant>,
-    /// The pill size of the last frame, and of the one drawn (mid-animation).
-    last_pill: Option<(f32, f32)>,
-    drawn_pill: Option<(f32, f32)>,
+    /// Hover intent: whether the extra controls are out.
+    intent: Intent,
+    /// The held and easing geometry of the pill.
+    settle: Settle,
+    /// Place the bar from its settings on the next render even if the pointer is near (after a
+    /// drop, a reset, a scale change).
+    refit: bool,
     card_at: Option<Instant>,
     resume_at: Option<(u64, Instant)>,
     timers: u32,
     tracking: bool,
     /// The anchor point on screen of the last frame (physical pixels).
     anchor: (f32, f32),
+    /// The window's top left on screen, and whether the last frame reached the screen.
+    origin: (i32, i32),
+    uploaded: bool,
     last_st: UiState,
     settings: Arc<Mutex<SettingsSlot>>,
     host: crate::host::Shared,
@@ -805,7 +816,6 @@ pub fn run_popup(opts: PopupOpts, tx: Sender<Ev>, ready: impl FnOnce(PopupHandle
         let view = View {
             align: place.align,
             top: place.top,
-            grow: 1.0,
             ..Default::default()
         };
         WIN.with(|w| {
@@ -829,14 +839,16 @@ pub fn run_popup(opts: PopupOpts, tx: Sender<Ev>, ready: impl FnOnce(PopupHandle
                 k: 1.0,
                 before_typing: 0,
                 drag: None,
-                anim_start: None,
-                last_pill: None,
-                drawn_pill: None,
+                intent: Intent::Out,
+                settle: Settle::default(),
+                refit: true,
                 card_at: None,
                 resume_at: None,
                 timers: 0,
                 tracking: false,
                 anchor: (0.0, 0.0),
+                origin: (0, 0),
+                uploaded: false,
                 last_st: UiState::default(),
                 settings: Arc::clone(&slot),
                 host: Arc::clone(&host),
@@ -930,7 +942,48 @@ fn timer(hwnd: HWND, id: usize, ms: u32, on: bool) {
     });
 }
 
-/// Lays out, paints and uploads the window for the current state.
+/// Where the pointer is against the bar: (on the pill or an open panel, within the padded area
+/// around them). Both false while the window is not on screen.
+fn pointer_near(s: &WinState) -> (bool, bool) {
+    if !s.shown {
+        return (false, false);
+    }
+    let mut p = POINT::default();
+    // SAFETY: reads the pointer position.
+    if unsafe { GetCursorPos(&mut p) }.is_err() {
+        return (false, false);
+    }
+    let z = s.frame.zone().moved(s.origin.0 as f32, s.origin.1 as f32);
+    let (x, y) = (p.x as f32, p.y as f32);
+    (z.contains(x, y), z.outset(ui::NEAR * s.k).contains(x, y))
+}
+
+/// Steps the hover intent from where the pointer is now; runs its timer while it is not out.
+fn hover_tick(hwnd: HWND) {
+    let now = Instant::now();
+    let r = with_win(|s| {
+        let (on, near) = pointer_near(s);
+        let leave = if s.view.panel == Panel::None { ui::LEAVE } else { PANEL_LEAVE };
+        let can_open = s.bar.hover_expand || s.view.panel != Panel::None;
+        let was = s.intent;
+        s.intent = was.step(now, on, near, leave, can_open);
+        if was.open() && !s.intent.open() {
+            s.view.hover = None;
+            if matches!(s.view.panel, Panel::Menu | Panel::Mics) {
+                s.view.panel = Panel::None;
+            }
+        }
+        (was.open() != s.intent.open(), s.intent != Intent::Out)
+    });
+    let Some((changed, active)) = r else { return };
+    timer(hwnd, TIMER_HOVER, HOVER_MS, active);
+    if changed {
+        render(hwnd);
+    }
+}
+
+/// Lays out, paints and uploads the window for the current state. A frame equal to the one on
+/// screen is not painted again, so an idle bar costs nothing.
 fn render(hwnd: HWND) {
     let Some(mut st) = with_ui(|u| u.clone()) else { return };
     let (bar, full) = with_win(|s| (s.bar, s.full_screen)).unwrap_or((BarPrefs::fixed(), false));
@@ -961,22 +1014,31 @@ fn render(hwnd: HWND) {
         with_win(|s| {
             s.shown = false;
             s.view.panel = Panel::None;
-            s.last_pill = None;
+            s.intent = Intent::Out;
+            s.settle.reset();
+            s.uploaded = false;
+            s.refit = true;
         });
-        for t in [TIMER_ESC, TIMER_ANIM, TIMER_CARD, TIMER_TICK] {
+        for t in [TIMER_ESC, TIMER_ANIM, TIMER_CARD, TIMER_TICK, TIMER_HOVER] {
             timer(hwnd, t, 0, false);
         }
         return;
     }
+    // A control held down (painted pressed); any press at all holds the layout.
+    let (pressing, pressed) = PRESSED.with(|p| {
+        let p = p.borrow();
+        let hit = p.as_ref().and_then(|p| p.hit).filter(|h| !matches!(h, Hit::Body | Hit::Panel));
+        (p.is_some(), hit)
+    });
     let result = with_win(|s| {
         if let Some(d) = &demo {
-            s.view.inside = d.inside;
             s.view.hover = d.hover;
             s.view.panel = d.panel;
             if let Some(p) = &d.place
                 && *p != s.place
             {
                 s.place = p.clone();
+                s.refit = true;
             }
         }
         s.view.align = s.place.align;
@@ -989,74 +1051,55 @@ fn render(hwnd: HWND) {
         } else if !st.help && s.view.panel == Panel::Help {
             s.view.panel = Panel::None;
         }
-        // The monitor and scale: where a drag is, else the placement's monitor.
-        let (mon, anchor) = match &s.drag {
+        // Held: the pointer is near the bar, the controls are out, or a button is down. Then
+        // nothing moves: same monitor, same anchor, same geometry.
+        let (_, near) = pointer_near(s);
+        let held = s.shown && !s.refit && (near || s.intent != Intent::Out || pressing || s.drag.is_some());
+        let placed = match &s.drag {
             Some(d) if d.moved => {
                 let mut p = POINT::default();
                 // SAFETY: reads the pointer position.
                 let _ = unsafe { GetCursorPos(&mut p) };
                 let a = (d.anchor.0 + (p.x - d.cursor.0) as f32, d.anchor.1 + (p.y - d.cursor.1) as f32);
-                (mon_at(a.0 as i32, a.1 as i32), Some(a))
+                mon_at(a.0 as i32, a.1 as i32).map(|m| (m.dpi as f32 / 96.0, a))
             }
-            // "Follow the pointer": the monitor the pointer is on, unless the pointer is on the bar.
-            _ if s.bar.follow_cursor && !s.view.inside => {
-                let mut p = POINT::default();
-                // SAFETY: reads the pointer position.
-                let _ = unsafe { GetCursorPos(&mut p) };
-                (mon_at(p.x, p.y).or_else(|| mon_for(&s.place.monitor)), None)
+            _ if held => Some((s.k, s.anchor)),
+            _ => {
+                // "Follow the pointer": the monitor the pointer is on.
+                let mon = if s.bar.follow_cursor {
+                    let mut p = POINT::default();
+                    // SAFETY: reads the pointer position.
+                    let _ = unsafe { GetCursorPos(&mut p) };
+                    mon_at(p.x, p.y).or_else(|| mon_for(&s.place.monitor))
+                } else {
+                    mon_for(&s.place.monitor)
+                };
+                mon.map(|m| (m.dpi as f32 / 96.0, anchor_point(&s.place, &m)))
             }
-            _ => (mon_for(&s.place.monitor), None),
         };
-        let mon = mon?;
-        let anchor = anchor.unwrap_or_else(|| anchor_point(&s.place, &mon));
-        s.k = mon.dpi as f32 / 96.0;
+        let (k, anchor) = placed?;
+        s.refit = false;
+        s.k = k;
         s.view.armed = s.card_at.is_some_and(|t| now >= t + ARM);
         s.view.resume_armed = s.resume_at.is_some_and(|(g, t)| st.stopped == Some(g) && now >= t + ARM);
-        // Size animation.
-        match s.anim_start {
-            Some(t) => {
-                s.view.grow = (now.duration_since(t).as_secs_f32() * 1000.0 / GROW_MS).min(1.0);
-                if s.view.grow >= 1.0 {
-                    s.anim_start = None;
-                    s.view.from = None;
-                }
-            }
-            None => {
-                s.view.grow = 1.0;
-                s.view.from = None;
-            }
-        }
-        // "Grow on hover" off: the pointer over the bar alone does not show the controls.
-        let inside = s.view.inside;
-        if !s.bar.hover_expand {
-            s.view.inside = false;
-        }
-        let mut frame = ui::layout(&st, &s.view, s.k, &s.theme, &mut s.text, now);
-        let size = (frame.pill.w, frame.pill.h);
-        if s.drag.is_none()
-            && s.shown
-            && let Some(last) = s.last_pill
-            && last != size
-        {
-            s.view.from = Some(s.drawn_pill.unwrap_or(last));
-            s.view.grow = 0.0;
-            s.anim_start = Some(now);
-            frame = ui::layout(&st, &s.view, s.k, &s.theme, &mut s.text, now);
-        }
-        s.view.inside = inside;
-        s.last_pill = Some(size);
-        s.drawn_pill = match s.view.from {
-            Some((fw, fh)) => {
-                let t = 1.0 - (1.0 - s.view.grow).powi(3);
-                Some((fw + (size.0 - fw) * t, fh + (size.1 - fh) * t))
-            }
-            None => Some(size),
+        let open = match &demo {
+            Some(d) => d.inside,
+            None => s.intent.open() && s.bar.hover_expand,
         };
-        let canvas = ui::paint(&frame, &mut s.text);
+        s.view.inside = open;
+        s.view.pressed = pressed;
+        let want = ui::geom(&st, open || s.view.panel != Panel::None, s.k, &mut s.text, now);
+        let (g, e, animating) = s.settle.step(want, held, now);
+        s.view.geom = Some(g);
+        s.view.expand = Some(e);
+        let frame = ui::layout(&st, &s.view, s.k, &s.theme, &mut s.text, now);
         let x = (anchor.0 - frame.anchor.0).round() as i32;
         let y = (anchor.1 - frame.anchor.1).round() as i32;
         s.anchor = anchor;
-        let ok = upload(hwnd, &canvas, x, y);
+        let same = s.uploaded && s.shown && (x, y) == s.origin && frame == s.frame;
+        let ok = same || upload(hwnd, &ui::paint(&frame, &mut s.text), x, y);
+        s.uploaded = ok;
+        s.origin = (x, y);
         if ok && !s.shown {
             // SAFETY: shows our own window without activating it.
             unsafe {
@@ -1073,7 +1116,7 @@ fn render(hwnd: HWND) {
             s.shown = true;
         }
         s.frame = frame;
-        Some((ok, s.anim_start.is_some()))
+        Some((ok, animating))
     })
     .flatten();
     let Some((ok, animating)) = result else { return };
@@ -1350,6 +1393,8 @@ fn clicked(hwnd: HWND, h: Hit, press: &Press, real_up: bool) {
                 MenuCmd::Hide => send(Ev::Hide(true)),
                 MenuCmd::Help => send(Ev::Help(true)),
                 MenuCmd::Stricter => send(Ev::Stricter),
+                MenuCmd::UseSonnet => send(Ev::UseModel("sonnet")),
+                MenuCmd::UseOpus => send(Ev::UseModel("opus")),
                 // A real click: the window may take the keyboard.
                 MenuCmd::Settings => open_settings_here(None),
                 // SAFETY: our own window; WM_DESTROY tells the core to quit.
@@ -1413,7 +1458,8 @@ fn apply_bar_settings(s: &skyclimb_ui::Settings, fields: &[skyclimb_ui::Field]) 
         settings::save_bar(&place);
         with_win(|w| {
             w.place = place;
-            w.last_pill = None;
+            w.settle.reset();
+            w.refit = true;
         });
     }
     if fields
@@ -1491,7 +1537,6 @@ fn on_tray(hwnd: HWND, lp: LPARAM) {
             if hidden {
                 send(Ev::Hide(false));
             }
-            with_win(|s| s.view.inside = true);
             set_panel(hwnd, Panel::Menu);
         }
         _ => {}
@@ -1509,20 +1554,23 @@ fn finish_drag(hwnd: HWND, cancel: bool) {
         return;
     }
     if cancel {
-        with_win(|s| s.place = d.start);
+        with_win(|s| {
+            s.place = d.start;
+            s.refit = true;
+        });
         render(hwnd);
         return;
     }
-    // Where the pill is now on screen.
+    // Where the pill's core (the anchored part) is now on screen.
     let place = with_win(|s| {
         let mut p = POINT::default();
         // SAFETY: reads the pointer position.
         let _ = unsafe { GetCursorPos(&mut p) };
         let a = (d.anchor.0 + (p.x - d.cursor.0) as f32, d.anchor.1 + (p.y - d.cursor.1) as f32);
         let off = (a.0 - s.frame.anchor.0, a.1 - s.frame.anchor.1);
-        let pill = s.frame.pill.moved(off.0, off.1);
-        let m = mon_at(pill.cx() as i32, pill.cy() as i32)?;
-        Some((drop_place(pill, &m), s.keep_place))
+        let core = s.frame.core.moved(off.0, off.1);
+        let m = mon_at(core.cx() as i32, core.cy() as i32)?;
+        Some((drop_place(core, &m), s.keep_place))
     })
     .flatten();
     if let Some((p, keep)) = place {
@@ -1531,7 +1579,8 @@ fn finish_drag(hwnd: HWND, cancel: bool) {
         }
         with_win(|s| {
             s.place = p;
-            s.last_pill = None;
+            s.settle.reset();
+            s.refit = true;
         });
     }
     render(hwnd);
@@ -1624,7 +1673,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = unsafe { TrackMouseEvent(&mut t) };
                 with_win(|s| s.tracking = true);
             }
-            timer(hwnd, TIMER_LEAVE, 0, false);
             // A drag in progress moves the window; Esc puts it back.
             let dragging = with_win(|s| {
                 let k = s.k;
@@ -1651,28 +1699,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 return LRESULT(0);
             }
-            let h = hit_at(lp);
+            // The control under the pointer is lit; nothing else changes with it.
+            let h = hit_at(lp).filter(|h| *h != Hit::Body);
+            let changed = with_win(|s| std::mem::replace(&mut s.view.hover, h) != h).unwrap_or(false);
+            if changed {
+                render(hwnd);
+            }
+            hover_tick(hwnd);
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
             let changed = with_win(|s| {
-                let c = s.view.hover != h || !s.view.inside;
-                s.view.hover = h;
-                s.view.inside = true;
-                c
+                s.tracking = false;
+                s.view.hover.take().is_some()
             })
             .unwrap_or(false);
             if changed {
                 render(hwnd);
             }
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            let panel = with_win(|s| {
-                s.tracking = false;
-                s.view.panel
-            })
-            .unwrap_or_default();
-            if with_win(|s| s.drag.is_none()).unwrap_or(true) {
-                timer(hwnd, TIMER_LEAVE, if panel == Panel::None { 600 } else { 1500 }, true);
-            }
+            hover_tick(hwnd);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -1689,13 +1734,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     generation,
                 })
             });
+            if h.is_some() {
+                // The button-up comes to us wherever it happens, and counts only on this control.
+                // SAFETY: captures the mouse for our own window.
+                unsafe {
+                    SetCapture(hwnd);
+                }
+            }
             // Only real mouse input moves the bar.
             if h == Some(Hit::Body) && real && !typing() {
                 let mut p = POINT::default();
-                // SAFETY: reads the pointer position and captures the mouse for our window.
+                // SAFETY: reads the pointer position.
                 unsafe {
                     let _ = GetCursorPos(&mut p);
-                    SetCapture(hwnd);
                 }
                 with_win(|s| {
                     s.drag = Some(Drag {
@@ -1706,25 +1757,48 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     })
                 });
             }
+            render(hwnd);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let real = real_input();
+            // Taken before the capture is released (that clears any press left behind).
+            let press = PRESSED.with(|p| p.borrow_mut().take());
             let was_drag = with_win(|s| s.drag.as_ref().map(|d| d.moved)).flatten();
-            if let Some(moved) = was_drag {
-                finish_drag(hwnd, false);
-                if moved {
-                    PRESSED.with(|p| p.borrow_mut().take());
+            match was_drag {
+                Some(true) => {
+                    finish_drag(hwnd, false);
                     return LRESULT(0);
                 }
+                Some(false) => finish_drag(hwnd, false),
+                // SAFETY: releases the capture taken at button-down (harmless without one).
+                None => unsafe {
+                    let _ = ReleaseCapture();
+                },
             }
+            // Hit-tested against the frame on screen now: the layout is held while a button is
+            // down, so a repaint in between leaves the control where it was.
             let up = hit_at(lp);
-            let press = PRESSED.with(|p| p.borrow_mut().take());
-            if let (Some(h), Some(press)) = (up, press) {
+            if let (Some(h), Some(press)) = (up, press.as_ref()) {
                 if press.hit == Some(h) {
-                    clicked(hwnd, h, &press, real);
+                    clicked(hwnd, h, press, real);
                 } else if matches!(h, Hit::Yes | Hit::No) {
                     eprintln!("ignored an approval click that did not go down and up on the button");
+                }
+            }
+            if !matches!(press.and_then(|p| p.hit), Some(Hit::Menu(MenuCmd::Quit))) {
+                render(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            // Capture taken away (or released by us after the press was handled): no click.
+            if lp.0 != hwnd.0 as isize {
+                let had = PRESSED.with(|p| p.borrow_mut().take()).is_some();
+                if with_win(|s| s.drag.is_some()).unwrap_or(false) {
+                    finish_drag(hwnd, true);
+                } else if had {
+                    render(hwnd);
                 }
             }
             LRESULT(0)
@@ -1753,17 +1827,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             match wp.0 {
                 TIMER_ESC => poll_esc(),
-                TIMER_LEAVE => {
-                    timer(hwnd, TIMER_LEAVE, 0, false);
-                    with_win(|s| {
-                        s.view.inside = false;
-                        s.view.hover = None;
-                        if matches!(s.view.panel, Panel::Menu | Panel::Mics) {
-                            s.view.panel = Panel::None;
-                        }
-                    });
-                    render(hwnd);
-                }
+                TIMER_HOVER => hover_tick(hwnd),
+
                 TIMER_ARM => {
                     timer(hwnd, TIMER_ARM, 0, false);
                     render(hwnd);
@@ -1790,7 +1855,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
             // Often sent from inside our own UpdateLayeredWindow: the new size is drawn on the
             // next turn of the message loop.
-            with_win(|s| s.last_pill = None);
+            with_win(|s| {
+                s.settle.reset();
+                s.refit = true;
+            });
             // SAFETY: posting to our own window.
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_REFRESH, WPARAM(0), LPARAM(0));
@@ -1846,9 +1914,98 @@ fn poll_esc() {
     }
 }
 
+/// Renders [`ui::hover_sequence`] offscreen into `dir`: each frame on one backdrop the size of
+/// the whole sequence, placed where the window would be on screen, so a button that holds still
+/// sits on the same pixels in every file. A red ring marks the pointer; a contact sheet per set
+/// stacks all frames with their names and two guide lines (mic left edge, menu right edge of the
+/// first frame). Nothing is shown on screen. Returns the number of files.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn hover_shots(dir: &std::path::Path) -> Result<usize, String> {
+    use crate::paint::{self, Canvas, Rgba};
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let write = |name: String, c: &Canvas, bg: Rgba| -> Result<(), String> {
+        let path = dir.join(name);
+        std::fs::write(&path, paint::png(c.w, c.h, &c.flatten_rgb(bg))).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let mut text = GdiText::new();
+    let mut n = 0;
+    let sets = [
+        (Theme::dark(), "dark", 1.0f32, HAlign::Center, "center"),
+        (Theme::light(), "light", 1.0, HAlign::Center, "center"),
+        (Theme::dark(), "dark", 1.5, HAlign::Center, "center"),
+        (Theme::dark(), "dark", 1.0, HAlign::Right, "right"),
+    ];
+    for (theme, tname, k, align, aname) in sets {
+        text.dark = theme.dark;
+        let bg = if theme.dark { Rgba::hex(0x30343C) } else { Rgba::hex(0xDCE0E6) };
+        let seq = ui::hover_sequence(k, &theme, align, &mut text);
+        let x0 = seq.iter().map(|s| s.origin.0).fold(f32::MAX, f32::min);
+        let y0 = seq.iter().map(|s| s.origin.1).fold(f32::MAX, f32::min);
+        let x1 = seq.iter().map(|s| s.origin.0 + s.frame.w).fold(f32::MIN, f32::max);
+        let y1 = seq.iter().map(|s| s.origin.1 + s.frame.h).fold(f32::MIN, f32::max);
+        let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        let label_w = (200.0 * k) as usize;
+        let mut sheet = Canvas::new(label_w + bw, bh * seq.len());
+        let guides = seq.first().and_then(|s| {
+            let mic = s.frame.rect_of(Hit::Mic)?;
+            let more = s.frame.rect_of(Hit::More)?;
+            Some([s.origin.0 + mic.x - x0, s.origin.0 + more.right() - x0])
+        });
+        let red = Rgba::hex(0xFF3B30);
+        for (i, s) in seq.iter().enumerate() {
+            let c = ui::paint(&s.frame, &mut text);
+            let mut big = Canvas::new(bw, bh);
+            let (ox, oy) = ((s.origin.0 - x0) as usize, (s.origin.1 - y0) as usize);
+            for y in 0..c.h.min(bh.saturating_sub(oy)) {
+                for x in 0..c.w.min(bw.saturating_sub(ox)) {
+                    big.px[(y + oy) * bw + x + ox] = c.px[y * c.w + x];
+                }
+            }
+            let p = (s.pointer.0 - x0, s.pointer.1 - y0);
+            if p.0 >= 0.0 && p.1 >= 0.0 && p.0 < bw as f32 && p.1 < bh as f32 {
+                big.ring(p, 6.0 * k, 1.5 * k, red);
+                big.circle(p, 1.5 * k, red);
+            }
+            write(format!("{}-{tname}-{}-{aname}.png", s.name, (k * 100.0) as u32), &big, bg)?;
+            n += 1;
+            let top = i * bh;
+            for y in 0..bh {
+                for x in 0..bw {
+                    sheet.px[(top + y) * sheet.w + label_w + x] = big.px[y * bw + x];
+                }
+            }
+            if let Some(m) = ui::Text::mask(&mut text, s.name, 12.0 * k, false) {
+                let col = if theme.dark { theme.text } else { theme.text2 };
+                sheet.text(&m, 8.0 * k, top as f32 + (bh as f32 - m.h as f32) / 2.0, col, None);
+            }
+            sheet.fill(paint::Rect::new(0.0, top as f32, sheet.w as f32, 1.0), 0.0, theme.line.alpha(0.6));
+        }
+        if let Some(gx) = guides {
+            for x in gx {
+                sheet.fill(
+                    paint::Rect::new(label_w as f32 + x, 0.0, 1.0, sheet.h as f32),
+                    0.0,
+                    theme.focus.alpha(0.5),
+                );
+            }
+        }
+        write(format!("sheet-{tname}-{}-{aname}.png", (k * 100.0) as u32), &sheet, bg)?;
+        n += 1;
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Offscreen only (GDI text into memory, PNG files); run with `--ignored`.
+    #[test]
+    #[ignore = "writes PNG files to E:\\tmp\\skyclimb-pill"]
+    fn hover_shots_to_tmp() {
+        let n = hover_shots(std::path::Path::new("E:\\tmp\\skyclimb-pill")).unwrap();
+        assert!(n > 4);
+    }
 
     fn mon() -> Mon {
         Mon {

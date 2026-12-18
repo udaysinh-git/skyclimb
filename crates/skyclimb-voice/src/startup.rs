@@ -1,11 +1,13 @@
-//! Starting the pop-up: the settings window's choices as flags, "Restart now", "Start with
-//! Windows" and the engine options that loosen safety.
+//! Starting the pop-up: the settings window's choices as flags, "Restart now" and "Start with
+//! Windows".
 //!
-//! The settings file can be written by any program of this user, so the options that loosen
-//! safety (bypass, drag, window pictures, paste typing, app notes, unpaired control, the task
-//! file) are never read from it. They count only when turned on in the settings window with its
-//! code, and then for the session that "Restart now" starts: the old pop-up passes them to the
-//! new one on its command line (`--session-opts`), and they end when skyclimb quits.
+//! Every engine option is a plain toggle kept in the settings file (the owner's decision), so a
+//! restarted pop-up reads them from there. `--session-opts` is still accepted from older pop-ups.
+//!
+//! "Restart now" under `skyclimb up`: the launcher waits on the pop-up and its job object ends
+//! every process in it when the launcher exits, so a pop-up that started its own successor would
+//! take it down with it. There the pop-up writes the new command line to a file the launcher
+//! named (`SKYCLIMB_RESTART_FILE`) and exits with `RESTART_EXIT`; the launcher starts it again.
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -43,7 +45,13 @@ const DECIDED: &[(&str, bool)] = &[
     ("--unload-after-secs", true),
     ("--listen-at-start", true),
     ("--session-opts", true),
+    ("--beam", true),
+    ("--hotwords", true),
+    ("--hotwords-score", true),
     ("--after-pid", true),
+    // Saved to the settings file by the first pop-up; a restart must not undo "ask me again".
+    ("--approvals", true),
+    ("--bypass", false),
     ("--no-perceive", false),
     ("--no-hotkeys", false),
 ];
@@ -83,29 +91,25 @@ pub fn overlay(s: &mut Settings) {
     }
 }
 
-/// The loosening options on in `s` (what the settings window confirmed in this session).
-fn loosening(s: &Settings) -> Vec<&'static str> {
-    // The approvals level (bypass included) is kept in the settings file itself.
-    [
-        (s.drag, "drag"),
-        (s.images, "images"),
-        (s.paste_typing, "paste_typing"),
-        (s.notes, "notes"),
-        (s.unpaired_control, "unpaired_control"),
-        (s.queue_file, "queue_file"),
-        (s.recognise_voice, "recognise_voice"),
-    ]
-    .into_iter()
-    .filter_map(|(on, n)| on.then_some(n))
-    .collect()
-}
-
 /// The saved choices as pop-up flags, put after the command line's own (the first of a flag
 /// counts, so a flag typed by hand still wins for that run).
 pub fn saved_args(s: &Settings) -> Vec<String> {
     let mut a = skyclimb_ui::flags::popup_args(s);
     if !s.hotkeys_on {
         a.push("--no-hotkeys".into());
+    }
+    // "Bias the recogniser to my words": beam search with the list as hot words (opt-in).
+    if s.hotwords
+        && let Some(f) = hotwords_file(s)
+    {
+        a.extend([
+            "--beam".into(),
+            "4".into(),
+            "--hotwords".into(),
+            f,
+            "--hotwords-score".into(),
+            "1.5".into(),
+        ]);
     }
     a.push("--listen-at-start".into());
     a.push(
@@ -119,10 +123,25 @@ pub fn saved_args(s: &Settings) -> Vec<String> {
     a
 }
 
+/// Writes the hot words file next to the settings (written form and split form per entry).
+fn hotwords_file(s: &Settings) -> Option<String> {
+    let words: Vec<skyclimb_vocab::Word> = s
+        .words
+        .iter()
+        .map(|w| skyclimb_vocab::Word::from_parts(&w.word, &w.sounds_like, w.auto))
+        .collect();
+    let lines = skyclimb_vocab::hotword_lines(&words, 200);
+    if lines.is_empty() {
+        return None;
+    }
+    let p = skyclimb_ui::settings::default_path().with_file_name("hotwords.txt");
+    std::fs::write(&p, lines.join("\n")).ok()?;
+    Some(p.to_string_lossy().into_owned())
+}
+
 /// The command line for the pop-up that "Restart now" starts: the old one without the flags
-/// the settings window decides, the loosening options confirmed in this session, and the old
-/// process to wait for.
-pub fn restart_args(old: &[String], s: &Settings, pid: u32) -> Vec<String> {
+/// the settings window decides, and the old process to wait for.
+pub fn restart_args(old: &[String], pid: u32) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < old.len() {
@@ -135,29 +154,62 @@ pub fn restart_args(old: &[String], s: &Settings, pid: u32) -> Vec<String> {
             }
         }
     }
-    let l = loosening(s);
-    if !l.is_empty() {
-        out.push("--session-opts".into());
-        out.push(l.join(","));
-    }
     out.push("--after-pid".into());
     out.push(pid.to_string());
     out
 }
 
-/// Starts the pop-up again with `args` (no window of its own; it waits for this process).
-#[allow(unsafe_code)]
+/// The settings file moved to a newer version before the pop-up read it (the command line's
+/// `--bypass` saves it first): the pop-up still says what changed.
+pub static MIGRATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The exit status that asks `skyclimb up` to start the pop-up again.
+pub const RESTART_EXIT: i32 = 75;
+
+/// Set when this pop-up handed its restart to the launcher: `main` exits with `RESTART_EXIT`.
+pub static EXIT_FOR_RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Starts the pop-up again with `args`. Under `skyclimb up` the launcher does it (see the
+/// module notes); otherwise a new process, out of any job this one is in when the job allows it,
+/// waits for this one to exit.
 pub fn respawn(args: &[String]) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut c = std::process::Command::new(exe);
-    c.args(args);
-    if !has_console() {
-        // Started at sign-in with no console: the new one gets none either.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        c.creation_flags(CREATE_NO_WINDOW);
+    if let Some(f) = std::env::var_os("SKYCLIMB_RESTART_FILE") {
+        let keep: Vec<&String> = without_after_pid(args);
+        let text = serde_json::to_string(&keep).map_err(|e| e.to_string())?;
+        std::fs::write(&f, text).map_err(|e| format!("{}: {e}", std::path::Path::new(&f).display()))?;
+        EXIT_FOR_RESTART.store(true, std::sync::atomic::Ordering::SeqCst);
+        return Ok(());
     }
-    c.spawn().map(|_| ()).map_err(|e| e.to_string())
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    // Started at sign-in with no console: the new one gets none either.
+    let base = if has_console() { 0 } else { CREATE_NO_WINDOW };
+    let mut last = String::new();
+    for flags in [base | CREATE_BREAKAWAY_FROM_JOB, base] {
+        let mut c = std::process::Command::new(&exe);
+        c.args(args).creation_flags(flags);
+        match c.spawn() {
+            Ok(_) => return Ok(()),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(last)
+}
+
+fn without_after_pid(args: &[String]) -> Vec<&String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--after-pid" {
+            i += 2;
+            continue;
+        }
+        out.push(&args[i]);
+        i += 1;
+    }
+    out
 }
 
 /// `--after-pid N`: waits (up to 15 s) for the pop-up that started this one to exit, so its
@@ -268,27 +320,17 @@ mod tests {
 
     #[test]
     fn restart_keeps_own_flags_and_drops_decided_ones() {
-        let s = Settings::default();
         let got = restart_args(
-            &v("--stt local --mic 2 --claude-model opus --no-perceive --startup --speak full --font Segoe --after-pid 9"),
-            &s,
+            &v(
+                "--stt local --mic 2 --bypass --claude-model opus --no-perceive --startup --speak full --font Segoe --debug-transcripts --after-pid 9",
+            ),
             42,
         );
-        assert_eq!(got, v("--mic 2 --startup --font Segoe --after-pid 42"));
-    }
-
-    #[test]
-    fn restart_carries_only_confirmed_loosening() {
-        let mut s = Settings {
-            drag: true,
-            queue_file: true,
-            approvals: Approvals::Bypass,
-            ..Default::default()
-        };
-        let got = restart_args(&v("--session-opts images"), &s, 7);
-        assert_eq!(got, v("--session-opts drag,queue_file --after-pid 7"));
-        s.drop_loosening();
-        assert_eq!(restart_args(&[], &s, 7), v("--after-pid 7"));
+        assert_eq!(got, v("--mic 2 --startup --font Segoe --debug-transcripts --after-pid 42"));
+        assert_eq!(
+            without_after_pid(&got),
+            v("--mic 2 --startup --font Segoe --debug-transcripts").iter().collect::<Vec<_>>()
+        );
     }
 
     #[test]

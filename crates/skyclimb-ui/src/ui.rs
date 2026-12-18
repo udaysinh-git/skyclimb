@@ -26,11 +26,12 @@ pub enum Section {
     Hotkeys,
     Bar,
     Startup,
+    Words,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 9] = [
+    pub const ALL: [Section; 10] = [
         Section::Microphone,
         Section::Listening,
         Section::Voice,
@@ -39,6 +40,7 @@ impl Section {
         Section::Hotkeys,
         Section::Bar,
         Section::Startup,
+        Section::Words,
         Section::About,
     ];
     pub fn title(self) -> &'static str {
@@ -51,6 +53,7 @@ impl Section {
             Section::Hotkeys => "Hotkeys",
             Section::Bar => "Bar",
             Section::Startup => "Startup",
+            Section::Words => "My words",
             Section::About => "About",
         }
     }
@@ -136,6 +139,12 @@ pub enum Ctl {
     EnrolCancel,
     /// Enrolment: Forget my voice.
     EnrolDelete,
+    /// My words: the new entry being typed.
+    WordAdd,
+    /// My words: Remove on row n.
+    WordRemove(u16),
+    /// My words: bias the recogniser (hot words).
+    Hotwords,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -348,8 +357,9 @@ pub struct Ui {
     pub open: Option<(Ctl, usize)>,
     /// The hotkey being captured.
     pub capture: Option<Ctl>,
-    /// The wake phrase being edited.
+    /// The text being edited, and which field it belongs to (the wake phrase or a new word).
     pub edit: Option<String>,
+    pub edit_for: Ctl,
     credits: u32,
     injected: bool,
     pub confirm: Option<Pending>,
@@ -418,6 +428,7 @@ impl Ui {
             open: None,
             capture: None,
             edit: None,
+            edit_for: Ctl::WakePhrase,
             credits: 0,
             injected: false,
             confirm: None,
@@ -704,6 +715,7 @@ impl Ui {
             Ctl::BarHideFullscreen => s.bar_hide_fullscreen,
             Ctl::StartWithWindows => s.start_with_windows,
             Ctl::ShowBarAtStart => s.show_bar_at_start,
+            Ctl::Hotwords => s.hotwords,
             _ => false,
         }
     }
@@ -727,62 +739,13 @@ impl Ui {
 
     // ------------------------------------------------------------------ changing settings
 
-    /// A change that loosens safety, with the confirm row's question and consequence.
-    fn loosening(&self, id: Ctl, v: &Val) -> Option<(&'static str, &'static str)> {
-        match (id, v) {
-            // The owner's decision: the approvals level changes on a real click with no code; the
-            // line under the selector says plainly what Never means.
-            (Ctl::Approvals, _) => None,
-            (Ctl::Drag, Val::Bool(true)) => Some(("Turn on drag?", "The agent can drag from one point to another.")),
-            (Ctl::Images, Val::Bool(true)) => Some(("Turn on window pictures?", "Snapshots can include an image of the window.")),
-            (Ctl::PasteTyping, Val::Bool(true)) => Some((
-                "Turn on paste for long text?",
-                "Long text goes through the clipboard, where other programs can read it.",
-            )),
-            (Ctl::Notes, Val::Bool(true)) => Some(("Turn on app notes in snapshots?", "Saved notes are added to what the agent reads.")),
-            (Ctl::RecogniseVoice, Val::Bool(true)) => Some((
-                "Answer by voice without the code?",
-                "A yes in your recognised voice will approve without the code. A recording of your voice would pass too.",
-            )),
-            (Ctl::QueueFile, Val::Bool(true)) => Some((
-                "Keep spoken tasks in a file?",
-                "Waiting tasks are kept in queue.json in plain text, where other programs can read them.",
-            )),
-            (Ctl::UnpairedControl, Val::Bool(true)) => Some((
-                "Turn on unpaired control?",
-                "An engine without the pairing secret will accept every control message.",
-            )),
-            _ => None,
-        }
-    }
-
-    /// Asks for the code first when the change loosens safety; otherwise applies it.
+    /// Applies a change: every option is a plain toggle (the owner's decision, no typed code).
     fn request(&mut self, id: Ctl, v: Val, out: &mut Out, host: &mut dyn Host) {
         out.repaint = true;
         if let (Ctl::VoiceFilter, Val::Index(i)) = (id, &v) {
             // A view choice, not a setting.
             self.voice_filter = (*i).min(VOICE_FILTERS.len() - 1);
             return;
-        }
-        if let Some((question, detail)) = self.loosening(id, &v) {
-            let code = Code::new((self.random)(), Instant::now());
-            self.confirm = Some(Pending {
-                ctl: id,
-                val: v,
-                code,
-                typed: String::new(),
-                note: None,
-                question,
-                detail,
-            });
-            self.focus = Some(Focus::Ctl(Ctl::ConfirmCode));
-            self.credits = 0;
-            self.injected = false;
-            return;
-        }
-        // Any other change to the same control drops a waiting confirmation.
-        if self.confirm.as_ref().is_some_and(|p| p.ctl == id) {
-            self.confirm = None;
         }
         self.apply(id, v, out, host);
     }
@@ -854,6 +817,7 @@ impl Ui {
                     Ctl::BarHideFullscreen => &mut s.bar_hide_fullscreen,
                     Ctl::StartWithWindows => &mut s.start_with_windows,
                     Ctl::ShowBarAtStart => &mut s.show_bar_at_start,
+                    Ctl::Hotwords => &mut s.hotwords,
                     _ => return,
                 };
                 *slot = b;
@@ -1051,7 +1015,11 @@ impl Ui {
                 };
                 self.seg_row(l, Ctl::ListenMode, "How it listens", desc, true);
                 let wake_used = s.listen_mode == ListenMode::Wake || s.address_word_only || s.auto_sleep_min > 0;
-                let text = self.edit.clone().unwrap_or_else(|| s.wake_phrase.clone());
+                let text = self
+                    .edit
+                    .clone()
+                    .filter(|_| self.edit_for == Ctl::WakePhrase)
+                    .unwrap_or_else(|| s.wake_phrase.clone());
                 l.inline(
                     Ctl::WakePhrase,
                     "Wake phrase",
@@ -1174,19 +1142,19 @@ impl Ui {
                     l,
                     Ctl::Perceive,
                     "Read the screen first",
-                    &format!("Looks at the screen when listening starts, so it has context.{restart}"),
+                    "Looks at the screen when listening starts, so it has context.",
                 );
                 self.drop_row(
                     l,
                     Ctl::UnloadAfter,
                     "Free the speech model",
-                    &format!("After this long without listening. It reloads in about a second.{restart}"),
+                    "After this long without listening. It reloads in about a second.",
                 );
                 self.toggle_row(
                     l,
                     Ctl::QueueFile,
                     "Keep spoken tasks in a file",
-                    &format!("Waiting tasks survive a restart in queue.json.{restart}"),
+                    "Waiting tasks survive a restart in queue.json.",
                 );
             }
             Section::Safety => {
@@ -1204,7 +1172,7 @@ impl Ui {
                 self.seg_row(l, Ctl::Approvals, "Ask before risky steps", desc, false);
                 l.heading(
                     "Engine options",
-                    "All off by default. Turning one on asks for a code shown here. They apply when you press Restart now and last until skyclimb quits.",
+                    "On by default. Each one applies at once; turn off what you do not want.",
                 );
                 self.toggle_row(
                     l,
@@ -1216,7 +1184,7 @@ impl Ui {
                     l,
                     Ctl::Images,
                     "Window pictures",
-                    "Snapshots can include an image of the window, never one with a password field.",
+                    "The agent can look at a picture of a window or a screen when it needs to (games, images, video). Never a window with a password field.",
                 );
                 self.toggle_row(
                     l,
@@ -1330,6 +1298,50 @@ impl Ui {
                     "Show the bar at start",
                     "Otherwise it appears when something happens.",
                 );
+            }
+            Section::Words => {
+                let text = self.edit.clone().filter(|_| self.edit_for == Ctl::WordAdd).unwrap_or_default();
+                l.stacked(
+                    Ctl::WordAdd,
+                    "Add a word",
+                    "Names and words the recogniser gets wrong. Type how it is written, then = and how it may be heard, and press Enter: UdaySinh = uday singh, today sing. Or say the phrase and then \u{201c}that's spelled U D A Y S I N H\u{201d}. Claude gets this list too.",
+                    Kind::Text {
+                        text,
+                        placeholder: "UdaySinh = uday singh".into(),
+                    },
+                    (l.px(420.0).min(l.w), l.px(32.0)),
+                    true,
+                );
+                self.after(l, Ctl::WordAdd);
+                self.toggle_row(
+                    l,
+                    Ctl::Hotwords,
+                    "Bias the recogniser to my words",
+                    "Beam search with these as hot words. Off is better in tests: names moved little and ordinary words were changed. Applies after restart.",
+                );
+                if s.words.is_empty() {
+                    l.inline_text("No words yet", "", "");
+                }
+                let bw = l.button_w("Remove");
+                for (i, w) in s.words.iter().enumerate().take(u16::MAX as usize) {
+                    let desc = match (w.sounds_like.is_empty(), w.auto) {
+                        (false, _) => format!("Heard as: {}", w.sounds_like.join(", ")),
+                        (true, true) => "From this computer".to_string(),
+                        (true, false) => String::new(),
+                    };
+                    l.inline(
+                        Ctl::WordRemove(i as u16),
+                        &w.word,
+                        &desc,
+                        Kind::Button {
+                            label: "Remove".into(),
+                            primary: false,
+                        },
+                        (bw, l.px(28.0)),
+                        true,
+                        None,
+                    );
+                }
             }
             Section::About => {
                 for (k, v) in &self.data.about {
@@ -1727,7 +1739,7 @@ impl Ui {
 
     fn set_focus(&mut self, f: Option<Focus>) {
         if self.focus != f {
-            if self.focus == Some(Focus::Ctl(Ctl::WakePhrase)) {
+            if matches!(self.focus, Some(Focus::Ctl(Ctl::WakePhrase | Ctl::WordAdd))) {
                 self.commit_edit();
             }
             self.capture = None;
@@ -1927,7 +1939,7 @@ impl Ui {
                     Kind::Key { .. } => self.capture = Some(id),
                     Kind::Text { .. } => {
                         if self.edit.is_none() {
-                            self.begin_edit();
+                            self.begin_edit(id);
                         }
                     }
                     Kind::Button { .. } | Kind::Link { .. } => self.press(id, out, host),
@@ -2006,13 +2018,26 @@ impl Ui {
             Ctl::EnrolStart => host.action(HostAction::EnrolStart),
             Ctl::EnrolCancel => host.action(HostAction::EnrolCancel),
             Ctl::EnrolDelete => host.action(HostAction::EnrolDelete),
+            Ctl::WordRemove(i) if (i as usize) < self.settings.words.len() => {
+                let w = self.settings.words.remove(i as usize);
+                if w.auto && !self.settings.words_removed.iter().any(|r| r.eq_ignore_ascii_case(&w.word)) {
+                    self.settings.words_removed.push(w.word.clone());
+                }
+                self.note = Some((Ctl::WordAdd, format!("Removed {}.", w.word)));
+                out.changed.push(Field::Words);
+            }
             _ => {}
         }
         out.repaint = true;
     }
 
-    fn begin_edit(&mut self) {
-        self.edit = Some(self.settings.wake_phrase.clone());
+    fn begin_edit(&mut self, id: Ctl) {
+        self.edit_for = id;
+        self.edit = Some(if id == Ctl::WakePhrase {
+            self.settings.wake_phrase.clone()
+        } else {
+            String::new()
+        });
         self.credits = 0;
         self.injected = false;
     }
@@ -2023,7 +2048,11 @@ impl Ui {
         let injected = std::mem::take(&mut self.injected);
         let t = text.trim();
         if injected {
-            self.note = Some((Ctl::WakePhrase, "Typing that did not come from your keyboard was ignored.".into()));
+            self.note = Some((self.edit_for, "Typing that did not come from your keyboard was ignored.".into()));
+            return;
+        }
+        if self.edit_for == Ctl::WordAdd {
+            self.add_word(t);
             return;
         }
         if t.is_empty() || t == self.settings.wake_phrase {
@@ -2038,6 +2067,70 @@ impl Ui {
         }
         self.settings.wake_phrase = t.chars().take(40).collect();
         self.deferred.push(Field::WakePhrase);
+    }
+
+    /// Spoken text for this window's text field ("type UdaySinh equals uday singh"): the focused
+    /// field, or the one on the section shown. It is entered as if typed and Enter pressed.
+    pub fn dictate(&mut self, text: &str) -> Out {
+        let mut out = Out {
+            repaint: true,
+            ..Default::default()
+        };
+        let target = match self.focus {
+            Some(Focus::Ctl(id @ (Ctl::WakePhrase | Ctl::WordAdd))) => id,
+            _ => match self.section {
+                Section::Words => Ctl::WordAdd,
+                Section::Listening => Ctl::WakePhrase,
+                _ => {
+                    self.note = None;
+                    return out;
+                }
+            },
+        };
+        // Spoken punctuation for the word list's "=" and ",".
+        let t = text
+            .trim()
+            .trim_end_matches('.')
+            .replace(" equals ", " = ")
+            .replace(" sounds like ", " = ")
+            .replace(" comma ", ", ");
+        self.focus = Some(Focus::Ctl(target));
+        self.edit_for = target;
+        self.edit = Some(t);
+        self.injected = false;
+        self.commit_edit();
+        out.changed.append(&mut self.deferred);
+        out
+    }
+
+    /// A typed "My words" entry ("UdaySinh = uday singh, today sing"), added at the top.
+    fn add_word(&mut self, t: &str) {
+        if t.is_empty() {
+            return;
+        }
+        let Some(w) = parse_word_entry(t) else {
+            self.note = Some((Ctl::WordAdd, "Type a word or name, then = and how it may be heard.".into()));
+            return;
+        };
+        let words = &mut self.settings.words;
+        if let Some(i) = words.iter().position(|x| x.word.eq_ignore_ascii_case(&w.word)) {
+            let mut old = words.remove(i);
+            old.word = w.word.clone();
+            old.auto = false;
+            for s in w.sounds_like {
+                if !old.sounds_like.contains(&s) {
+                    old.sounds_like.push(s);
+                }
+            }
+            old.sounds_like.truncate(6);
+            words.insert(0, old);
+        } else {
+            words.insert(0, w.clone());
+            words.truncate(MAX_WORDS);
+        }
+        self.settings.words_removed.retain(|r| !r.eq_ignore_ascii_case(&w.word));
+        self.note = Some((Ctl::WordAdd, format!("Added {}.", w.word)));
+        self.deferred.push(Field::Words);
     }
 
     fn key(&mut self, vk: u32, mods: u32, out: &mut Out, m: &dyn Measure, host: &mut dyn Host) {
@@ -2058,10 +2151,14 @@ impl Ui {
         out.repaint = true;
 
         // Typing into the wake phrase or the code earns a credit per real character key.
-        let typing_key = matches!(vk, 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2 | 0xE5)
+        let typing_key = matches!(vk, 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2 | 0xE5 | 0xE7)
             && mods & (hotkey::MOD_CONTROL | hotkey::MOD_ALT | hotkey::MOD_WIN) == 0;
-        if typing_key && self.edit.is_none() && self.focus == Some(Focus::Ctl(Ctl::WakePhrase)) && self.capture.is_none() {
-            self.begin_edit();
+        if typing_key
+            && self.edit.is_none()
+            && let Some(Focus::Ctl(id @ (Ctl::WakePhrase | Ctl::WordAdd))) = self.focus
+            && self.capture.is_none()
+        {
+            self.begin_edit(id);
         }
         if typing_key && (self.edit.is_some() || self.focus == Some(Focus::Ctl(Ctl::ConfirmCode))) {
             self.credits = (self.credits + 1).min(8);
@@ -2177,7 +2274,7 @@ impl Ui {
                 match (&w.kind, vk) {
                     (Kind::Text { .. }, BACK) => {
                         if self.edit.is_none() {
-                            self.begin_edit();
+                            self.begin_edit(id);
                         }
                         if let Some(e) = &mut self.edit {
                             e.pop();
@@ -2187,7 +2284,7 @@ impl Ui {
                         if self.edit.is_some() {
                             self.commit_edit();
                         } else {
-                            self.begin_edit();
+                            self.begin_edit(id);
                         }
                     }
                     (Kind::Text { .. }, _) => {}
@@ -2264,7 +2361,8 @@ impl Ui {
         self.credits -= 1;
         out.repaint = true;
         if let Some(e) = &mut self.edit {
-            if e.chars().count() < 40 {
+            let max = if self.edit_for == Ctl::WordAdd { 120 } else { 40 };
+            if e.chars().count() < max {
                 e.push(c);
             }
             return;
@@ -2379,7 +2477,7 @@ impl Ui {
             && let Some(Focus::Ctl(id)) = self.focus
             && let Some(wd) = f.widget(id)
             && id != Ctl::ConfirmCode
-            && !(id == Ctl::WakePhrase && self.edit.is_some())
+            && !(matches!(id, Ctl::WakePhrase | Ctl::WordAdd) && self.edit.is_some())
         {
             focus_ring(sf, wd.rect, wd.kind.radius(), self.scale, p.focus);
         }
@@ -3331,61 +3429,23 @@ pub(crate) mod tests {
         assert_eq!(o.changed, vec![Field::SpeechRate]);
     }
 
+    /// The owner's decision: every option is a plain toggle with no code, applied on a real
+    /// click; an injected click changes nothing.
     #[test]
-    fn loosening_needs_the_code_typed_with_real_keys() {
+    fn options_are_plain_toggles() {
         let (mut u, mut h) = ui();
         go(&mut u, &mut h, Section::Safety);
+        assert!(u.settings.drag);
+        let o = tap(&mut u, &mut h, Ctl::Drag, false);
+        assert!(u.settings.drag && o.changed.is_empty());
         let o = tap(&mut u, &mut h, Ctl::Drag, true);
-        assert!(!u.settings.drag && o.changed.is_empty());
-        let code = u.confirm.as_ref().unwrap().code.spaced().replace(' ', "");
-        assert_eq!(u.focus, Some(Focus::Ctl(Ctl::ConfirmCode)));
-        // Characters without a real key press behind them do not count.
-        for c in code.chars() {
-            u.input(Input::Char(c), true, &FakeMeasure, &mut h);
-        }
-        assert!(!u.settings.drag);
-        assert!(u.confirm.as_ref().unwrap().typed.is_empty());
-        // Real key presses, then the characters.
-        let mut changed = Vec::new();
-        for c in code.chars() {
-            u.input(Input::Key { vk: c as u32, mods: 0 }, true, &FakeMeasure, &mut h);
-            changed.extend(u.input(Input::Char(c), true, &FakeMeasure, &mut h).changed);
-        }
-        // The earlier injected characters spoil this attempt.
-        assert!(!u.settings.drag);
-        assert!(u.confirm.as_ref().unwrap().note.is_some());
-        for c in code.chars() {
-            u.input(Input::Key { vk: c as u32, mods: 0 }, true, &FakeMeasure, &mut h);
-            changed.extend(u.input(Input::Char(c), true, &FakeMeasure, &mut h).changed);
-        }
-        assert!(u.settings.drag);
-        assert_eq!(changed, vec![Field::Drag]);
-        assert!(u.confirm.is_none());
-        // Turning it off again needs no code.
-        tap(&mut u, &mut h, Ctl::Drag, true);
         assert!(!u.settings.drag && u.confirm.is_none());
-    }
-
-    #[test]
-    fn wrong_codes_and_cancel() {
-        let (mut u, mut h) = ui();
-        go(&mut u, &mut h, Section::Safety);
-        tap(&mut u, &mut h, Ctl::Drag, true);
-        assert!(!u.settings.drag);
-        let code = u.confirm.as_ref().unwrap().code.spaced();
-        let wrong = if code == "0 0 0" { "1 1 1" } else { "0 0 0" };
-        let o = u.spoken(&format!("confirm {wrong}"), &mut h);
-        assert!(o.changed.is_empty());
-        assert!(!u.settings.drag);
-        // Esc cancels.
-        key(&mut u, &mut h, 0x1B);
-        assert!(u.confirm.is_none());
-        // Spoken right code confirms.
-        tap(&mut u, &mut h, Ctl::Drag, true);
-        let code = u.confirm.as_ref().unwrap().code.spaced();
-        let o = u.spoken(&format!("confirm {code}"), &mut h);
-        assert!(u.settings.drag);
         assert_eq!(o.changed, vec![Field::Drag]);
+        let o = tap(&mut u, &mut h, Ctl::Drag, true);
+        assert!(u.settings.drag && u.confirm.is_none());
+        assert_eq!(o.changed, vec![Field::Drag]);
+        tap(&mut u, &mut h, Ctl::Images, true);
+        assert!(!u.settings.images && u.confirm.is_none());
     }
 
     /// The owner's decision: the approvals level changes on one real click, both ways, with no
@@ -3394,6 +3454,7 @@ pub(crate) mod tests {
     fn approvals_level_changes_on_a_real_click() {
         let (mut u, mut h) = ui();
         go(&mut u, &mut h, Section::Safety);
+        u.settings.approvals = Approvals::Ask;
         let pt = part(&u, Ctl::Approvals, 2);
         click(&mut u, &mut h, pt, false);
         assert_eq!(u.settings.approvals, Approvals::Ask);
@@ -3474,6 +3535,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn my_words_are_added_with_real_keys_and_removed() {
+        let (mut u, mut h) = ui();
+        u.settings.words.push(Word {
+            word: "skyclimb".into(),
+            sounds_like: vec![],
+            auto: true,
+        });
+        go(&mut u, &mut h, Section::Words);
+        tap(&mut u, &mut h, Ctl::WordAdd, true);
+        assert_eq!(u.edit.as_deref(), Some(""));
+        for c in "UdaySinh = uday singh".chars() {
+            let vk = match c {
+                ' ' => 0x20,
+                '=' => 0xBB,
+                c => c.to_ascii_uppercase() as u32,
+            };
+            key(&mut u, &mut h, vk);
+            u.input(Input::Char(c), true, &FakeMeasure, &mut h);
+        }
+        let o = key(&mut u, &mut h, 0x0D);
+        assert_eq!(o.changed, vec![Field::Words]);
+        assert_eq!(u.settings.words[0].word, "UdaySinh");
+        assert_eq!(u.settings.words[0].sounds_like, vec!["uday singh"]);
+        // The wake phrase is untouched by this edit.
+        assert_eq!(u.settings.wake_phrase, "okay sky");
+        // Removing a word from this computer keeps it from coming back.
+        let o = tap(&mut u, &mut h, Ctl::WordRemove(1), true);
+        assert_eq!(o.changed, vec![Field::Words]);
+        assert_eq!(u.settings.words.len(), 1);
+        assert_eq!(u.settings.words_removed, vec!["skyclimb"]);
+        // Injected clicks remove nothing.
+        tap(&mut u, &mut h, Ctl::WordRemove(0), false);
+        assert_eq!(u.settings.words.len(), 1);
+    }
+
+    #[test]
     fn dropdown_by_mouse_and_mic_choice() {
         let (mut u, mut h) = ui();
         assert_eq!(u.section, Section::Microphone);
@@ -3502,7 +3599,10 @@ pub(crate) mod tests {
         let (mut u, mut h) = ui();
         go(&mut u, &mut h, Section::Agent);
         tap(&mut u, &mut h, Ctl::Perceive, true);
-        assert!(u.restart_needed.contains(&Field::Perceive));
+        assert!(u.restart_needed.is_empty(), "reading the screen first applies at once");
+        go(&mut u, &mut h, Section::Safety);
+        tap(&mut u, &mut h, Ctl::UnpairedControl, true);
+        assert!(u.restart_needed.contains(&Field::UnpairedControl));
         let f = u.layout(&FakeMeasure);
         assert!(f.widget(Ctl::Restart).is_some_and(|w| w.enabled));
         tap(&mut u, &mut h, Ctl::Restart, true);

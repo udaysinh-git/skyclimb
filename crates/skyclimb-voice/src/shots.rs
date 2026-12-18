@@ -310,6 +310,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
             n += 1;
         }
     }
+    n += crate::popup::hover_shots(&dir.join("hover"))?;
     println!("{n} images in {}", dir.display());
     Ok(())
 }

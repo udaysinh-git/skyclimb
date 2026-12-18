@@ -19,8 +19,8 @@ use crate::prompt::Prompts;
 use crate::tools::DeskArgs;
 
 pub const INSTRUCTIONS: &str = "Drives Windows apps through UI Automation. windows gives wN refs; snapshot or find gives eN \
-refs. Prefer batch when more than one action is known; use target selectors for controls that appear later and expect for \
-outcomes. find at:\"cursor\" is what the user points at. Prefer refs: click, set and the like use UI Automation; type, press and drag use the keyboard and mouse on the \
+refs. For several steps send one batch naming each control with target {name}, even ones that appear later or are guessed; no \
+snapshot first. find at:\"cursor\" is what the user points at. Prefer refs: click, set and the like use UI Automation; type, press and drag use the keyboard and mouse on the \
 foreground window. Results show changed lines; after VERIFIED do not snapshot again; snapshot when a result says full, \
 partial, closed or stale. desk arranges, focuses, closes and launches windows; draw shows the user things. \
 NEEDS_APPROVAL id=aN: stop and tell the user what is waiting; retry with approval aN only after they approve. STOPPED by \
@@ -61,7 +61,7 @@ pub struct WindowsArgs {
 
 #[derive(Deserialize)]
 pub struct SnapshotArgs {
-    pub window: String,
+    pub window: Option<String>,
     pub image: Option<String>,
 }
 
@@ -133,7 +133,7 @@ fn windows_schema() -> Arc<JsonObject> {
 }
 
 fn snapshot_schema() -> Arc<JsonObject> {
-    schema(json!({"type":"object","properties":{"window":{"type":"string"},"image":{"type":"string"}},"required":["window"]}))
+    schema(json!({"type":"object","properties":{"window":{"type":"string"},"image":{"type":"string"}}}))
 }
 
 fn act_schema() -> Arc<JsonObject> {
@@ -141,23 +141,23 @@ fn act_schema() -> Arc<JsonObject> {
         "window":{"type":"string"},
         "ref":{"type":"string"},
         "op":{"enum":["click","set_value","toggle","select","expand","collapse","focus","type","press","drag"]},
-        "value":{"type":"string"},
-        "approval":{"type":"string"},
+        "value":{},
+        "approval":{},
         "target":{"type":"object"}
     },"required":["window","op"]}))
 }
 
 fn find_schema() -> Arc<JsonObject> {
     schema(json!({"type":"object","properties":{
-        "window":{"type":"string"},"role":{"type":"string"},"name":{"type":"string"},
-        "within":{"type":"string"},"limit":{"type":"integer"},
+        "window":{"type":"string"},"role":{},"name":{},
+        "within":{},"limit":{"type":"integer"},
         "at":{"const":"cursor"},"at_ms":{"type":"integer"}
     }}))
 }
 
 fn note_schema() -> Arc<JsonObject> {
     schema(json!({"type":"object","properties":{
-        "op":{"enum":["read","add","remove"]},"app":{"type":"string"},"text":{"type":"string"}
+        "op":{"enum":["read","add","remove"]},"app":{},"text":{}
     },"required":["op"]}))
 }
 
@@ -166,7 +166,7 @@ fn batch_schema() -> Arc<JsonObject> {
         "window":{"type":"string"},
         "steps":{"type":"array","items":{"type":"object"}},
         "timeout_ms":{"type":"integer"},
-        "approval":{"type":"string"},
+        "approval":{},
         "mode":{},
         "guide":{},
         "do":{},
@@ -178,8 +178,8 @@ fn desk_schema() -> Arc<JsonObject> {
     schema(json!({"type":"object","properties":{
         "op":{"enum":["snap","tile","state","move","focus","close","launch","undo","apps"]},
         "window":{"type":"string"},"windows":{"type":"array","items":{"type":"string"}},
-        "zone":{"type":"string"},"layout":{"type":"string"},"state":{"type":"string"},
-        "monitor":{"type":"string"},"app":{"type":"string"},"approval":{"type":"string"}
+        "zone":{},"layout":{},"state":{},
+        "monitor":{},"app":{},"approval":{}
     },"required":["op"]}))
 }
 
@@ -212,13 +212,14 @@ impl Server {
     where
         F: FnOnce(&mut Engine) -> Result<String, String> + Send + 'static,
     {
-        self.call_parts(kind, move |e| f(e).map(|s| (s, Vec::new()))).await.map(|(s, _)| s)
+        self.call_parts(kind, move |e| f(e).map(|s| (s, ()))).await.map(|(s, _)| s)
     }
 
-    /// `call` for results that carry bytes too (a picture).
-    async fn call_parts<F>(&self, kind: Kind, f: F) -> Result<(String, Vec<u8>), String>
+    /// `call` for results that carry more than text (pictures).
+    async fn call_parts<F, T>(&self, kind: Kind, f: F) -> Result<(String, T), String>
     where
-        F: FnOnce(&mut Engine) -> Result<(String, Vec<u8>), String> + Send + 'static,
+        F: FnOnce(&mut Engine) -> Result<(String, T), String> + Send + 'static,
+        T: Send + 'static,
     {
         let mutating = kind == Kind::Act;
         let limit = call_limit();
@@ -322,34 +323,44 @@ impl Server {
     }
 
     #[tool(
-        description = "Outline of wN, one element per line: `eN role \"name\" = \"value\" [state]`. image: eN|window for a PNG of it.",
+        description = "Outline of wN, one element per line: `eN role \"name\" = \"value\" [state]`. image: eN|window|screen [N|all] gives pictures cN (screen: display of wN or front, else the pointer's).",
         input_schema = snapshot_schema()
     )]
     async fn snapshot(&self, Parameters(a): Parameters<SnapshotArgs>) -> Result<CallToolResult, String> {
         let Some(img) = a.image else {
+            let window = a.window.ok_or("window missing")?;
             let text = self
                 .call(Kind::Read, move |e| {
-                    let mut s = e.snapshot(&a.window)?;
-                    s.push_str(&e.notes_tail(&a.window));
+                    let mut s = e.snapshot(&window)?;
+                    s.push_str(&e.notes_tail(&window));
                     Ok(s)
                 })
                 .await?;
             return Ok(CallToolResult::success(vec![ContentBlock::text(text)]));
         };
-        let (text, png) = self.call_parts(Kind::Read, move |e| e.picture(&a.window, &img)).await?;
-        Ok(CallToolResult::success(vec![
-            ContentBlock::text(text),
-            ContentBlock::image(crate::png::base64(&png), "image/png"),
-        ]))
+        let (text, pics) = self
+            .call_parts(Kind::Read, move |e| e.pictures(a.window.as_deref(), &img, None, true))
+            .await?;
+        let mut blocks = vec![ContentBlock::text(text)];
+        blocks.extend(pics.into_iter().map(|p| ContentBlock::image(crate::png::base64(&p.bytes), p.mime)));
+        Ok(CallToolResult::success(blocks))
     }
 
     #[tool(
-        description = "Act on eN of wN (or target {at:\"cursor\"}). value: text (set_value/type), chord (press; ref optional), eN (drag to), double|right (click).",
+        description = "Act on eN of wN (or target {at:\"cursor\"}). value: text (set_value/type), chord (press; ref optional), eN (drag to), double|right (click). window cN, ref \"x,y\": click that picture point.",
         input_schema = act_schema()
     )]
     async fn act(&self, Parameters(a): Parameters<ActArgs>) -> Result<String, String> {
         self.call(Kind::Act, move |e| {
             e.marks.end_turn();
+            // A picture point: a coordinate click through the mouse-fallback path.
+            if crate::extras::vision::capture_ref(&a.window).is_some() {
+                if a.op != "click" || a.target.is_some() {
+                    return Err("on a picture cN only click, with ref \"x,y\"".into());
+                }
+                let at = a.eref.ok_or("ref missing: \"x,y\" in the picture")?;
+                return e.click_picture(&a.window, &at, a.value.as_deref(), a.approval);
+            }
             let mut eref = a.eref;
             if let Some(t) = &a.target {
                 if eref.is_some() {
@@ -366,7 +377,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Elements of wN by role and/or name (substring, any case). within: eN or a dialog/pane name. at:\"cursor\" (at_ms: wall-clock ms): the element under the user's pointer, its window and parents.",
+        description = "Elements of wN by role and/or name (substring, any case). within: eN or a dialog/pane name. at:\"cursor\" (at_ms: wall-clock ms): the element under the pointer, its window and parents.",
         input_schema = find_schema()
     )]
     async fn find(&self, Parameters(a): Parameters<FindArgs>) -> Result<String, String> {
@@ -388,7 +399,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Run up to 16 steps in wN; stops at the first failure. mode guide: the user does them, events come as notes; preview: marks only. Then {guide:id,do:next|back|do-step|do-rest|stop}. Step {op,ref|target,value,expect,when,timeout_ms,say,why,demo}: op click(double|right)|set|check|uncheck|select|expand|collapse|focus|scroll(value up|down|top|bottom)|type|press(value chord)|drag(to ref|target), or wait {until}, assert {that}. target {role,name,id,within}: exact name, resolved when run, one match; or {at:\"cursor\"}. Condition {ref|target,exists|gone|enabled|checked|selected,value}, {text} or {dialog}.",
+        description = "Up to 16 steps in wN, stopping at a failure. mode guide: the user does them (events as notes); preview: marks only. Then {guide:id,do:next|back|do-step|do-rest|stop}. Step {op,ref|target,value,expect,when,timeout_ms,say,why,demo}: op click(double|right)|set|check|uncheck|select|expand|collapse|focus|scroll(value up|down|top|bottom)|type|press(value chord)|drag(to ref|target), or wait {until}, assert {that}. target {role,name,id,within} is found when its step runs (near names take the closest, named in the result; list items via their list), or {at:\"cursor\"}. Condition {ref|target,exists|gone|enabled|checked|selected,value}, {text} or {dialog}.",
         input_schema = batch_schema()
     )]
     async fn batch(&self, Parameters(a): Parameters<BatchArgs>) -> Result<String, String> {
@@ -423,7 +434,7 @@ impl Server {
     }
 
     #[tool(
-        description = "snap wN to zone (left, right, top_left, left_third, center, full...), tile windows in layout (side_by_side, stacked, grid, main_and_stack), state (maximize, minimize, restore), move to monitor (next, previous, N), focus, close, launch app (gives wN), undo, apps.",
+        description = "snap wN to zone (left,right,top_left,left_third,center,full...), tile windows in layout (side_by_side,stacked,grid,main_and_stack), state (maximize,minimize,restore), move to monitor (next,previous,N), focus, close, launch app (gives wN), undo, apps.",
         input_schema = desk_schema()
     )]
     async fn desk(&self, Parameters(a): Parameters<DeskArgs>) -> Result<String, String> {
@@ -432,7 +443,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Show the user things on wN. marks [{kind box|ring|arrow|step|label|note|spot|underline (text: phrase)|explain (links [[eN,tag]]), on eN|[x,y,w,h], text, n, tone info|warn|go|plain, life flash|turn|pin|step, id}] follow their element; turn ones clear on the next call, step ones report when the user does it. clear: all|[ids]. light: n. No args: list.",
+        description = "Show the user things on wN. marks [{kind box|ring|arrow|step|label|note|spot|underline (text: phrase)|explain (links [[eN,tag]]), on eN|[x,y,w,h], text, n, tone info|warn|go|plain, life flash|turn|pin|step, id}] follow their element; turn ones clear next call, step ones report when done. clear: all|[ids]. light: n. No args: list. window cN: on [x,y,w,h]|[x,y], from/to [x,y] in picture pixels; kinds circle|ellipse|highlight|marker too.",
         input_schema = draw_schema()
     )]
     async fn draw(&self, Parameters(a): Parameters<DrawArgs>) -> Result<String, String> {
@@ -448,7 +459,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Notes for the app of wN or global (default): read, add a short fact (no secrets), remove by number or words.",
+        description = "Notes for wN's app or global (default): read, add a short fact (no secrets), remove by number or words.",
         input_schema = note_schema()
     )]
     async fn note(&self, Parameters(a): Parameters<NoteArgs>) -> Result<String, String> {
@@ -720,6 +731,31 @@ impl Control {
                 drop(e);
                 note(format!("the user set approvals to {}", want.name()));
                 format!("approvals {}", want.name())
+            }
+            // A settings-window toggle, applied at once (`option drag on`). Only the paired pop-up
+            // reaches this pipe.
+            ("option", Some(_)) => {
+                let mut w = rest.split_whitespace();
+                let (Some(name), Some(v)) = (w.next(), w.next()) else {
+                    return "option NAME on|off".into();
+                };
+                let on = match v {
+                    "on" => true,
+                    "off" => false,
+                    _ => return format!("bad option value {v:?}: on or off"),
+                };
+                use std::sync::atomic::Ordering::Relaxed;
+                match name {
+                    "drag" => crate::keys::set_own(Some(on), None),
+                    "paste_typing" => crate::keys::set_own(None, Some(on)),
+                    "images" => crate::extras::IMAGES.store(on, Relaxed),
+                    "notes" => crate::notes::AUTO.store(on, Relaxed),
+                    "queue_file" => crate::queue::PERSIST.store(on, Relaxed),
+                    "audit_names" => crate::approve::AUDIT_NAMES.store(on, Relaxed),
+                    _ => return format!("unknown option {name:?}"),
+                }
+                note(format!("the user turned {name} {v}"));
+                format!("option {name} {v}")
             }
             ("point", _) => {
                 let at_ms = match arg {
@@ -1400,6 +1436,22 @@ mod tests {
         let paired = status_line(true, q, None, false);
         assert!(paired.starts_with("mode guide waiting a3: click"));
         assert_eq!(status_line(false, None, None, true), "mode act");
+    }
+
+    /// The same budget the live mcp-check measures (`check_extras`), without starting an engine.
+    #[test]
+    fn tools_list_stays_within_its_budget() {
+        let tools = Server::tool_router().list_all();
+        for t in &tools {
+            eprintln!("{}", serde_json::to_string(t).unwrap_or_default());
+        }
+        let json = serde_json::json!({ "tools": tools }).to_string();
+        eprintln!("tools/list about {} tokens", json.len().div_ceil(4));
+        assert!(
+            json.len().div_ceil(4) <= 950,
+            "tools/list is about {} tokens",
+            json.len().div_ceil(4)
+        );
     }
 
     #[test]

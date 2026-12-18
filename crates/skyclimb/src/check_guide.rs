@@ -94,7 +94,7 @@ pub fn run(exe: &Path) -> Result<(), String> {
     r
 }
 
-/// `skyclimb test-probe --pid P <state | invoke NAME | toggle NAME | combo INDEX | center NAME>`: reads or
+/// `skyclimb test-probe --pid P <state | reset | invoke NAME | toggle NAME | combo INDEX | center NAME>`: reads or
 /// plays the user's part on a test window that a check started (the voice end-to-end run uses it). Only
 /// windows of process P whose class is the test window's are touched; nothing is typed or clicked.
 pub fn probe(args: &[String]) -> Result<(), String> {
@@ -103,7 +103,7 @@ pub fn probe(args: &[String]) -> Result<(), String> {
         .position(|a| a == "--pid")
         .and_then(|i| args.get(i + 1))
         .and_then(|v| v.parse().ok())
-        .ok_or("test-probe --pid P <state|invoke NAME|toggle NAME|combo INDEX|center NAME>")?;
+        .ok_or("test-probe --pid P <state|reset|invoke NAME|toggle NAME|combo INDEX|center NAME>")?;
     let rest: Vec<&str> = args.iter().map(String::as_str).skip_while(|a| *a != "--pid").skip(2).collect();
     let main = win32::top_level_windows()
         .into_iter()
@@ -111,6 +111,10 @@ pub fn probe(args: &[String]) -> Result<(), String> {
         .ok_or("no test window for that process")?;
     match rest.as_slice() {
         ["state"] => println!("{}", crate::sys::testwin::probe_state(pid)?),
+        ["reset"] => {
+            reset(pid, main);
+            println!("{}", crate::sys::testwin::probe_state(pid)?);
+        }
         ["center", name] => {
             let (x, y) = crate::sys::testwin::probe_center(pid, name)?;
             println!("{x} {y}");
@@ -133,9 +137,28 @@ pub fn probe(args: &[String]) -> Result<(), String> {
             };
             println!("at {at}");
         }
-        _ => return Err("test-probe --pid P <state|invoke NAME|toggle NAME|combo INDEX|center NAME>".into()),
+        _ => return Err("test-probe --pid P <state|reset|invoke NAME|toggle NAME|combo INDEX|center NAME>".into()),
     }
     Ok(())
+}
+
+/// `test-probe reset`: closes the test window's menus and Export dialog (a posted WM_CLOSE to this
+/// test window's process only; nothing is clicked or typed, focus stays), so the next scenario of a
+/// run starts with nothing open. Each scenario checks a status the one before does not leave.
+fn reset(pid: u32, main: isize) {
+    let mut closed = false;
+    for w in win32::top_level_windows() {
+        if w == main || win32::window_pid(w) != pid || !win32::info(w).visible {
+            continue;
+        }
+        let menu = win32::stored_title(w).ends_with(" menu");
+        if menu || win32::class_name(w) == "SkyclimbTestExport" {
+            closed |= win32::post_close(w);
+        }
+    }
+    if closed {
+        thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// The simulated user: UIA pattern calls on the test window from this process.
@@ -343,10 +366,11 @@ fn flows(exe: &Path, t: &TestWin, pipe_name: &str) -> Result<(), String> {
     let mut problems = Vec::new();
     let mut times: Vec<(String, Duration)> = Vec::new();
     let one: &OsStr = OsStr::new("1");
+    // The trace gives the time per phase (wait, narrow or full read, step and paint, event to marks).
     let mut c = Client::start_env(
         exe,
         &["--pointer", "instant", "--test-control", "--control-pipe", pipe_name],
-        &[("SKYCLIMB_GUIDE_CONFINE", one)],
+        &[("SKYCLIMB_GUIDE_CONFINE", one), ("SKYCLIMB_GUIDE_TRACE", one)],
     )?;
     let sim = Sim {
         worker: uia::Worker::spawn(2000, 2000)?,
@@ -367,6 +391,271 @@ fn flows(exe: &Path, t: &TestWin, pipe_name: &str) -> Result<(), String> {
     } else {
         Err(format!("{} problem(s): {}", problems.len(), problems.join("; ")))
     }
+}
+
+fn text(e: &Value) -> &str {
+    e["text"].as_str().unwrap_or_default()
+}
+
+/// Closes the Export dialog if a case left it open, so the next case starts clean.
+fn close_export(sim: &Sim) {
+    if win32::top_level_windows()
+        .into_iter()
+        .any(|w| win32::window_pid(w) == sim.pid && win32::class_name(w) == "SkyclimbTestExport")
+    {
+        let _ = sim.act("Cancel", BUTTON, Pattern::Invoke);
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Plans the way models wrote them in real runs, followed by the simulated user: a guessed menu item
+/// name, an item of a closed list, a command whose menu is closed (merged steps), going back with the
+/// menu still open and then picking the item, a control that never appears (a failed event), and a
+/// window that keeps changing while the step stays undone (the watchdog).
+fn plans_as_models_write_them(
+    c: &mut Client,
+    sim: &Sim,
+    ev: &Events,
+    w: &str,
+    file: &str,
+    problems: &mut Vec<String>,
+    times: &mut Vec<(String, Duration)>,
+) -> Result<(), String> {
+    println!("\n== plans as models write them ==");
+    let stop = |c: &mut Client, times: &mut Vec<(String, Duration)>, g: &str| {
+        let _ = call(c, times, &format!("stop {g}"), "batch", json!({"guide":g,"do":"stop"}));
+    };
+
+    // A guessed menu item: File is done when the File menu opens (not a wrong turn), and the guess is
+    // matched to Export… and named to the agent.
+    let k = ev.len();
+    let (s, _) = call(
+        c,
+        times,
+        "batch guide (guessed name)",
+        "batch",
+        json!({"window":w,"mode":"guide","steps":[
+            {"op":"click","ref":file,"say":"Open the File menu"},
+            {"op":"click","name":"Export as PDF","say":"Choose Export as PDF"}
+        ]}),
+    )?;
+    let g = gid(&s)?;
+    ev.wait(k, &g, "step", Some(1), 3000);
+    thread::sleep(Duration::from_millis(200));
+    let k = ev.len();
+    sim.act("File", BUTTON, Pattern::Invoke)?;
+    let s2 = ev.wait(k, &g, "step", Some(2), 3000);
+    want(
+        problems,
+        "guessed name: File done when its menu opens, step 2 shown",
+        ev.wait(k, &g, "done", Some(1), 100).is_some() && s2.is_some(),
+    );
+    let rn = ev.wait(k, &g, "renamed", Some(2), 1500);
+    println!("  event: {}", rn.as_ref().map(|e| e.1.to_string()).unwrap_or_default());
+    want(
+        problems,
+        "guessed name: matched to Export\u{2026} and named",
+        rn.is_some_and(|(_, e)| text(&e).contains("Export\u{2026}")),
+    );
+    want(
+        problems,
+        "guessed name: the File menu is not a wrong turn",
+        ev.wait(k, &g, "wrong", None, 10).is_none(),
+    );
+    let k = ev.len();
+    sim.act("Export\u{2026}", BUTTON, Pattern::Invoke)?;
+    want(
+        problems,
+        "guessed name: the guide finishes",
+        ev.wait(k, &g, "finished", None, 3000).is_some(),
+    );
+    stop(c, times, &g);
+    close_export(sim);
+
+    // An item of a closed list ("select PDF"): the Format list is marked first, and the step is done
+    // when the list shows PDF.
+    let k = ev.len();
+    let (s, _) = call(
+        c,
+        times,
+        "batch guide (item of a closed list)",
+        "batch",
+        json!({"window":w,"mode":"guide","steps":[
+            {"op":"click","ref":file},
+            {"op":"click","name":"Export\u{2026}"},
+            {"op":"select","name":"PDF","say":"Pick PDF"},
+            {"op":"click","name":"Save"}
+        ]}),
+    )?;
+    let g = gid(&s)?;
+    ev.wait(k, &g, "step", Some(1), 3000);
+    thread::sleep(Duration::from_millis(200));
+    sim.act("File", BUTTON, Pattern::Invoke)?;
+    ev.wait(k, &g, "step", Some(2), 3000);
+    thread::sleep(Duration::from_millis(150));
+    let k = ev.len();
+    sim.act("Export\u{2026}", BUTTON, Pattern::Invoke)?;
+    let via = ev.wait(k, &g, "via", Some(3), 3000);
+    println!("  event: {}", via.as_ref().map(|e| e.1.to_string()).unwrap_or_default());
+    want(
+        problems,
+        "closed list: PDF is an item of Format, the list is marked first",
+        via.is_some_and(|(_, e)| text(&e).contains("Format")) && ev.wait(k, &g, "step", Some(3), 100).is_some(),
+    );
+    thread::sleep(Duration::from_millis(150));
+    let k = ev.len();
+    sim.choose_combo("SkyclimbTestExport", 1)?;
+    want(
+        problems,
+        "closed list: PDF chosen, step 4 shown",
+        ev.wait(k, &g, "step", Some(4), 3000).is_some(),
+    );
+    thread::sleep(Duration::from_millis(150));
+    let k = ev.len();
+    sim.act("Save", BUTTON, Pattern::Invoke)?;
+    want(
+        problems,
+        "closed list: the guide finishes",
+        ev.wait(k, &g, "finished", None, 3000).is_some(),
+    );
+    stop(c, times, &g);
+    close_export(sim);
+
+    // Merged steps: one step for a command in a closed menu. File is marked first; opening it is not
+    // a wrong turn; picking Export… finishes.
+    let k = ev.len();
+    let (s, _) = call(
+        c,
+        times,
+        "batch guide (command in a closed menu)",
+        "batch",
+        json!({"window":w,"mode":"guide","steps":[{"op":"click","name":"Export\u{2026}","say":"Choose Export"}]}),
+    )?;
+    want(
+        problems,
+        "closed menu: the plan says where the command usually is",
+        s.contains("usually in the File menu"),
+    );
+    let g = gid(&s)?;
+    let via = ev.wait(k, &g, "via", Some(1), 3000);
+    println!("  event: {}", via.as_ref().map(|e| e.1.to_string()).unwrap_or_default());
+    want(
+        problems,
+        "closed menu: File is marked to open first",
+        via.is_some_and(|(_, e)| text(&e).contains("File menu")),
+    );
+    thread::sleep(Duration::from_millis(200));
+    let k = ev.len();
+    sim.act("File", BUTTON, Pattern::Invoke)?;
+    thread::sleep(Duration::from_millis(600));
+    want(
+        problems,
+        "closed menu: opening File is not a wrong turn",
+        ev.wait(k, &g, "wrong", None, 10).is_none(),
+    );
+    let k = ev.len();
+    sim.act("Export\u{2026}", BUTTON, Pattern::Invoke)?;
+    want(
+        problems,
+        "closed menu: the guide finishes",
+        ev.wait(k, &g, "finished", None, 3000).is_some(),
+    );
+    stop(c, times, &g);
+    close_export(sim);
+
+    // The real run's plan (File, Export…, select PDF) with "go back" while the File menu stays open:
+    // the user picks Export… from it, the guide jumps ahead, and PDF then finishes it.
+    let k = ev.len();
+    let (s, _) = call(
+        c,
+        times,
+        "batch guide (back, then the item)",
+        "batch",
+        json!({"window":w,"mode":"guide","steps":[
+            {"op":"click","ref":file,"say":"Click File"},
+            {"op":"click","name":"Export\u{2026}","say":"Choose Export"},
+            {"op":"select","name":"PDF","say":"Pick PDF"}
+        ]}),
+    )?;
+    let g = gid(&s)?;
+    ev.wait(k, &g, "step", Some(1), 3000);
+    thread::sleep(Duration::from_millis(200));
+    sim.act("File", BUTTON, Pattern::Invoke)?;
+    ev.wait(k, &g, "step", Some(2), 3000);
+    let k = ev.len();
+    let _ = call(c, times, "back", "batch", json!({"guide":g,"do":"back"}))?;
+    ev.wait(k, &g, "back", Some(1), 2000);
+    thread::sleep(Duration::from_millis(300));
+    let k = ev.len();
+    sim.act("Export\u{2026}", BUTTON, Pattern::Invoke)?;
+    let j = ev.wait(k, &g, "jumped", Some(2), 3000);
+    want(
+        problems,
+        "back with the menu open, then Export\u{2026}: the guide jumps to step 3",
+        j.is_some() && ev.wait(k, &g, "step", Some(3), 3000).is_some(),
+    );
+    thread::sleep(Duration::from_millis(150));
+    let k = ev.len();
+    sim.choose_combo("SkyclimbTestExport", 1)?;
+    want(
+        problems,
+        "back, then the item: PDF finishes the guide",
+        ev.wait(k, &g, "finished", None, 3000).is_some(),
+    );
+    stop(c, times, &g);
+    close_export(sim);
+
+    // A control that never appears: a failed event that says what is on screen, then the guide ends.
+    let k = ev.len();
+    let (s, _) = call(
+        c,
+        times,
+        "batch guide (never appears)",
+        "batch",
+        json!({"window":w,"mode":"guide","steps":[{"op":"click","role":"button","name":"Publish"}]}),
+    )?;
+    let g = gid(&s)?;
+    let f = ev.wait(k, &g, "failed", Some(1), 16_000);
+    println!("  event: {}", f.as_ref().map(|e| e.1.to_string()).unwrap_or_default());
+    want(
+        problems,
+        "missing for good: a failed event with what is on screen",
+        f.is_some_and(|(_, e)| text(&e).contains("on screen now")),
+    );
+    let (st, _) = call(c, times, "status (failed)", "batch", json!({"guide":g,"do":"status"}))?;
+    want(problems, "missing for good: status says failed", st.contains(" failed ("));
+    want(
+        problems,
+        "missing for good: no stopped event after failed",
+        ev.wait(k, &g, "stopped", None, 300).is_none(),
+    );
+
+    // The watchdog: the window keeps changing (the View menu opens and closes) while the step stays
+    // undone; the agent is told once what is on screen.
+    let k = ev.len();
+    let (s, _) = call(
+        c,
+        times,
+        "batch guide (watchdog)",
+        "batch",
+        json!({"window":w,"mode":"guide","steps":[{"op":"click","role":"button","name":"Invite"}]}),
+    )?;
+    let g = gid(&s)?;
+    ev.wait(k, &g, "step", Some(1), 3000);
+    for _ in 0..4 {
+        thread::sleep(Duration::from_millis(250));
+        sim.act("View", BUTTON, Pattern::Invoke)?;
+    }
+    let st = ev.wait(k, &g, "stuck", Some(1), 3000);
+    println!("  event: {}", st.as_ref().map(|e| e.1.to_string()).unwrap_or_default());
+    want(
+        problems,
+        "watchdog: no progress after changes is reported with what is on screen",
+        st.is_some_and(|(_, e)| text(&e).contains("on screen now")),
+    );
+    stop(c, times, &g);
+    // The View menu is closed again after an even number of clicks.
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -571,6 +860,8 @@ fn checks(
             matches!((shown, done), (Some(a), Some(b)) if a < b),
         );
     }
+
+    plans_as_models_write_them(c, sim, &ev, &w, &file, problems, times)?;
 
     // Already done: a guide whose first step holds is skipped.
     println!("\n== skip, disabled, missing, ambiguous, off-screen ==");

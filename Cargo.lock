@@ -2243,6 +2243,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "skyclimb-vocab"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "skyclimb-voice"
 version = "0.0.1"
 dependencies = [
@@ -2256,6 +2263,7 @@ dependencies = [
  "skyclimb-ramble",
  "skyclimb-speak",
  "skyclimb-ui",
+ "skyclimb-vocab",
  "skyclimb-voiceid",
  "skyclimb-wake",
  "skyclimb-winops",

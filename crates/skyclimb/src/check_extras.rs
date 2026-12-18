@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use super::Client;
 use super::features::{TestWin, call, want};
+use crate::extras::vision;
 use crate::sys::{pipe, testwin, win32};
 
 /// Budgets for what every session pays (bytes / 4).
@@ -113,6 +114,217 @@ fn png_size(b: &[u8]) -> Option<(u32, u32)> {
     let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
     let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
     Some((w, h))
+}
+
+/// JPEG width and height from the SOF0 segment (baseline, as `jpeg::encode` writes).
+fn jpeg_size(b: &[u8]) -> Option<(u32, u32)> {
+    if !b.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let i = b.windows(2).position(|p| p == [0xFF, 0xC0])?;
+    let s = b.get(i + 5..i + 9)?;
+    Some((u16::from_be_bytes([s[2], s[3]]) as u32, u16::from_be_bytes([s[0], s[1]]) as u32))
+}
+
+/// All of a base64 string.
+fn b64(s: &str) -> Vec<u8> {
+    b64_head(s, usize::MAX)
+}
+
+/// An 8-bit RGB or RGBA PNG (as `png::encode` writes) to (width, height, RGB bytes).
+fn png_rgb(b: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    let (w, h) = png_size(b).ok_or("not a PNG")?;
+    let (w, h) = (w as usize, h as usize);
+    let (depth, kind) = (b[24], b[25]);
+    let bpp = match (depth, kind) {
+        (8, 2) => 3,
+        (8, 6) => 4,
+        _ => return Err(format!("PNG depth {depth} colour type {kind} not read here")),
+    };
+    let mut z = Vec::new();
+    let mut i = 8;
+    while i + 12 <= b.len() {
+        let n = u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize;
+        let kind = &b[i + 4..i + 8];
+        let data = b.get(i + 8..i + 8 + n).ok_or("PNG chunk runs past the end")?;
+        if kind == b"IDAT" {
+            z.extend_from_slice(data);
+        }
+        i += 12 + n;
+    }
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&z).map_err(|e| format!("inflate: {e:?}"))?;
+    let stride = w * bpp;
+    if raw.len() < (stride + 1) * h {
+        return Err("PNG data too short".into());
+    }
+    let mut px = vec![0u8; stride * h];
+    for y in 0..h {
+        let f = raw[y * (stride + 1)];
+        let src = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
+        for x in 0..stride {
+            let a = if x >= bpp { px[y * stride + x - bpp] as i16 } else { 0 };
+            let up = if y > 0 { px[(y - 1) * stride + x] as i16 } else { 0 };
+            let c = if x >= bpp && y > 0 {
+                px[(y - 1) * stride + x - bpp] as i16
+            } else {
+                0
+            };
+            let pred = match f {
+                0 => 0,
+                1 => a,
+                2 => up,
+                3 => (a + up) / 2,
+                4 => {
+                    let p = a + up - c;
+                    let (pa, pb, pc) = ((p - a).abs(), (p - up).abs(), (p - c).abs());
+                    if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        up
+                    } else {
+                        c
+                    }
+                }
+                o => return Err(format!("PNG filter {o}")),
+            };
+            px[y * stride + x] = (src[x] as i16 + pred) as u8;
+        }
+    }
+    let rgb = if bpp == 3 {
+        px
+    } else {
+        px.chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect()
+    };
+    Ok((w, h, rgb))
+}
+
+/// The bounding box [x, y, w, h] of pixels within `tol` of `rgb` on every channel.
+fn find_colour(w: usize, h: usize, px: &[u8], rgb: [u8; 3], tol: u8) -> Option<[i64; 4]> {
+    let (mut l, mut t, mut r, mut b) = (usize::MAX, usize::MAX, 0, 0);
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 3;
+            if (0..3).all(|c| px[i + c].abs_diff(rgb[c]) <= tol) {
+                (l, t, r, b) = (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1));
+            }
+        }
+    }
+    (l != usize::MAX).then(|| [l as i64, t as i64, (r - l) as i64, (b - t) as i64])
+}
+
+/// `cN dD WxH` from a picture's line: (capture ref, display, width, height).
+fn capture_line(text: &str) -> Option<(String, usize, u32, u32)> {
+    let mut it = text.lines().next()?.split_whitespace();
+    let c = it.next().filter(|c| vision::capture_ref(c).is_some())?.to_string();
+    let d = it.next()?.strip_prefix('d')?.parse().ok()?;
+    let (w, h) = it.next()?.split_once('x')?;
+    Some((c, d, w.parse().ok()?, h.parse().ok()?))
+}
+
+/// The screen rect [left, top, right, bottom] of mark `id` in a `draw` listing (`id kind on at [x,y,w,h]`).
+fn listed_rect(listing: &str, id: &str) -> Option<[i32; 4]> {
+    let l = listing.lines().find(|l| l.split_whitespace().next() == Some(id))?;
+    let inner = l.split_once("at [")?.1.split_once(']')?.0;
+    let n: Vec<i32> = inner.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    (n.len() == 4).then(|| [n[0], n[1], n[0] + n[2], n[1] + n[3]])
+}
+
+/// Vision on the plain test window: a PNG picture with a capture id, the Chart's red bar found by
+/// pixel search, a circle drawn there by picture pixels, and the mark's screen rect checked against
+/// the mapping and against where the Chart really is.
+fn vision_check(
+    c: &mut Client,
+    times: &mut Vec<(String, Duration)>,
+    problems: &mut Vec<String>,
+    t: &TestWin,
+    wp: &str,
+) -> Result<(), String> {
+    println!();
+    println!("[extras] vision");
+    let frame = win32::window_rect(t.hwnd).ok_or("test window rect")?;
+    let (v, wall) = raw(c, "snapshot", json!({"window":wp,"image":"window png"}))?;
+    times.push(("picture with a capture id".into(), wall));
+    let text = text_of(&v);
+    println!(
+        "--- picture with a capture id: {:.1} ms\n{}",
+        wall.as_secs_f64() * 1000.0,
+        text.trim_end()
+    );
+    let Some((cap, _, pw, ph)) = capture_line(&text) else {
+        problems.push("picture line is `cN dD WxH`".into());
+        return Ok(());
+    };
+    want(
+        problems,
+        "picture line is only the capture id, display and size",
+        text.lines().count() == 1,
+    );
+    let data = v["content"]
+        .as_array()
+        .and_then(|a| a.iter().find(|b| b["type"] == "image"))
+        .and_then(|b| b["data"].as_str());
+    let (w, h, px) = png_rgb(&b64(data.unwrap_or_default()))?;
+    want(problems, "picture size matches its line", (w as u32, h as u32) == (pw, ph));
+    want(
+        problems,
+        "picture is the window scaled to fit",
+        (pw, ph) == vision::fit((frame[2] - frame[0]) as u32, (frame[3] - frame[1]) as u32, vision::default_side()),
+    );
+    // The Chart's fourth bar is painted 0x0030_30c0 (COLORREF: red C0, green 30, blue 30).
+    let Some(bar) = find_colour(w, h, &px, [0xC0, 0x30, 0x30], 24) else {
+        problems.push("the Chart's red bar is in the picture".into());
+        return Ok(());
+    };
+    println!("  red bar in the picture at {bar:?}");
+    let (r, err) = call(
+        c,
+        times,
+        "draw a circle on the picture",
+        "draw",
+        json!({"window":cap,"marks":[{"kind":"circle","on":bar,"id":"vis","text":"red bar"}]}),
+    )?;
+    want(problems, "draw on a picture", !err && r.contains("vis circle"));
+    let (listing, _) = call(c, times, "draw list", "draw", json!({"window":wp}))?;
+    let got = listed_rect(&listing, "vis");
+    // The same mapping, computed here: the picture shows the window rect.
+    let want_rect = vision::Capture {
+        id: 0,
+        src: frame,
+        w: pw,
+        h: ph,
+        display: 0,
+        hwnd: 0,
+        frame,
+        at: Instant::now(),
+    }
+    .rect(bar)?;
+    println!("  mark at {got:?}, mapping gives {want_rect:?}");
+    want(
+        problems,
+        "the mark's rect is the picture rect mapped to the screen",
+        got == Some(want_rect),
+    );
+    // And it is where the Chart really is: inside the Chart's client area (12, 350, 220 x 60).
+    let (cl, ct) = win32::client_to_screen(t.hwnd, 12, 350).ok_or("ClientToScreen failed")?;
+    want(
+        problems,
+        "the mark is on the Chart",
+        got.is_some_and(|g| g[0] >= cl && g[1] >= ct && g[2] <= cl + 220 && g[3] <= ct + 60),
+    );
+    let (back, _) = vision::Capture {
+        id: 0,
+        src: frame,
+        w: pw,
+        h: ph,
+        display: 0,
+        hwnd: 0,
+        frame,
+        at: Instant::now(),
+    }
+    .image_point(want_rect[0], want_rect[1]);
+    want(problems, "and back to the picture", (back - bar[0] as f64).abs() < 1.0);
+    let _ = c.tool("draw", json!({"window":wp,"clear":"all"}))?;
+    Ok(())
 }
 
 pub fn run(exe: &Path) -> Result<(), String> {
@@ -372,18 +584,22 @@ fn checks(
             }
             let img = v["content"].as_array().and_then(|a| a.iter().find(|b| b["type"] == "image"));
             let data = img.and_then(|b| b["data"].as_str()).unwrap_or_default();
-            let size = png_size(&b64_head(data, 32));
-            println!("  base64 {} bytes, png {:?}", data.len(), size);
+            let head = b64_head(data, 1024);
+            let size = png_size(&head).or_else(|| jpeg_size(&head));
+            println!("  base64 {} bytes, size {:?}", data.len(), size);
             want(
                 problems,
-                &format!("{label} is a PNG"),
-                img.is_some_and(|b| b["mimeType"] == "image/png") && size.is_some(),
+                &format!("{label} is a PNG or JPEG labelled as such"),
+                img.is_some_and(|b| b["mimeType"] == vision::mime_of(&head)) && size.is_some(),
             );
             want(
                 problems,
-                &format!("{label} long side at most 1024"),
-                size.is_some_and(|(a, b)| a.max(b) <= 1024),
+                &format!("{label} long side at most {}", vision::default_side()),
+                size.is_some_and(|(a, b)| a.max(b) <= vision::default_side()),
             );
+        }
+        if !blank {
+            vision_check(c, times, problems, &plain, &wp)?;
         }
         Ok(())
     })();
@@ -590,6 +806,52 @@ mod tests {
         b.px[0] = 255;
         let data = crate::png::base64(&crate::png::encode(&b));
         assert_eq!(png_size(&b64_head(&data, 32)), Some((3, 2)));
+        let mut big = crate::png::Bitmap::new(203, 117);
+        big.px[0] = 255;
+        let j = crate::png::base64(&crate::extras::jpeg::encode(&big, 85));
+        assert_eq!(jpeg_size(&b64_head(&j, 1024)), Some((203, 117)));
+        assert_eq!(vision::mime_of(&b64_head(&j, 4)), "image/jpeg");
         assert_eq!(line_ref("  e7 button \"Confirm\"\n", "Confirm").unwrap(), "e7");
+    }
+
+    /// A synthetic picture with a known patch: the same path the live check takes on the test
+    /// window's Chart (PNG out, base64, back, pixel search, mapping, listed rect).
+    #[test]
+    fn finds_a_coloured_patch_and_maps_it() {
+        let (w, h) = (300u32, 200u32);
+        let mut b = crate::png::Bitmap::new(w, h);
+        for (i, p) in b.px.chunks_mut(4).enumerate() {
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            let bgr = if (180..205).contains(&x) && (120..190).contains(&y) {
+                [0x30, 0x30, 0xC0]
+            } else {
+                [(x % 200) as u8, 0xF0, (y % 90) as u8]
+            };
+            p.copy_from_slice(&[bgr[0], bgr[1], bgr[2], 255]);
+        }
+        let data = crate::png::base64(&crate::png::encode(&b));
+        let (pw, ph, px) = png_rgb(&b64(&data)).unwrap();
+        assert_eq!((pw, ph), (300, 200));
+        let bar = find_colour(pw, ph, &px, [0xC0, 0x30, 0x30], 24).unwrap();
+        assert_eq!(bar, [180, 120, 25, 70]);
+        assert!(find_colour(pw, ph, &px, [0, 0, 255], 4).is_none());
+        // A window at a negative position, pictured at half size.
+        let frame = [-1200, -40, -600, 360];
+        let c = vision::Capture {
+            id: 0,
+            src: frame,
+            w: 300,
+            h: 200,
+            display: 1,
+            hwnd: 0,
+            frame,
+            at: Instant::now(),
+        };
+        assert_eq!(c.rect(bar).unwrap(), [-840, 200, -790, 340]);
+        assert_eq!(capture_line("c12 d1 300x200\n"), Some(("c12".into(), 1, 300, 200)));
+        assert_eq!(capture_line("w1 window image"), None);
+        let listing = "m1 box e4 at [1,2,3,4]\nvis circle rect at [-840,200,50,140]\n";
+        assert_eq!(listed_rect(listing, "vis"), Some([-840, 200, -790, 340]));
+        assert_eq!(listed_rect(listing, "m9"), None);
     }
 }

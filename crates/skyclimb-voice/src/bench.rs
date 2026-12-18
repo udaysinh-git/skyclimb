@@ -8,7 +8,26 @@
 //!
 //! Nothing is written to disk except the result file (scores and timings; transcripts only with
 //! `--save-text`) and, with `--keep-audio DIR`, the takes as WAV files.
+//!
+//! Each transcript is scored twice: as recognised, and after the "My words" correction pass
+//! (`skyclimb-vocab`) that the pop-up runs before ramble and intent. The misrecognised words of
+//! each prompt are listed (expected, heard) and counted by kind: names, app names, command
+//! words, function words, endings, other.
+//!
+//! Options of this file (they ride in the forwarded options, so `main.rs` needs no change):
+//! - `--vocab FILE`: the word list (settings file, vocab.json, or "Word = heard, heard" lines);
+//!   default: the words in the pop-up's settings file.
+//! - `--compare`: run the local configurations side by side (Parakeet as shipped, beam search
+//!   with the list as hot words, Kroko and Kroko with a Parakeet second pass when installed,
+//!   shorter and longer pauses). `--configs a,b,..` picks them: shipped, hotwords, hotwords-split,
+//!   kroko, kroko-second, second, pause-250, pause-500, stable-150, stable-400.
+//! - `--hotwords-beam N` (default 4) and `--hotwords-score X` (forwarded) for the hot-word runs.
 
+// The vocab crate's sources, compiled in until this crate depends on `skyclimb-vocab`
+// (see crates/skyclimb-vocab/INTEGRATION.md).
+pub(crate) use skyclimb_vocab as vocab;
+
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -368,9 +387,9 @@ fn strings(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn run_worker(backend: &str, forward: &[String], takes: &[Take]) -> BackendRun {
+fn run_worker(label: &str, backend: &str, forward: &[String], takes: &[Take]) -> BackendRun {
     let mut run = BackendRun {
-        name: backend.to_string(),
+        name: label.to_string(),
         results: vec![Res::default(); takes.len()],
         peak_mb: None,
         load_ms: None,
@@ -428,7 +447,12 @@ fn run_worker(backend: &str, forward: &[String], takes: &[Take]) -> BackendRun {
     });
     let stdout = child.stdout.take().expect("stdout");
     let total: f64 = takes.iter().map(|t| t.audio.len() as f64 / 16000.0 + TAIL_MS as f64 / 1000.0).sum();
-    eprint!("  {backend}: about {total:.0} s of audio in real time ");
+    let pace = if forward.iter().any(|a| a == "--fast") {
+        "as fast as it decodes"
+    } else {
+        "in real time"
+    };
+    eprint!("  {label}: about {total:.0} s of audio {pace} ");
     let mut done = 0;
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
@@ -774,7 +798,269 @@ fn score_one(prompt: &str, r: &Res) -> Scored {
     }
 }
 
-pub fn run(o: BenchOpts) -> Result<(), String> {
+// ---------------------------------------------------------------------------------------------
+// My words, local configurations, misrecognised words.
+
+/// This file's options, taken out of the forwarded list.
+struct Extra {
+    vocab_file: Option<PathBuf>,
+    configs: Vec<String>,
+    beam: String,
+}
+
+const DEFAULT_CONFIGS: &[&str] = &["shipped", "hotwords", "kroko", "kroko-second", "pause-250", "pause-500"];
+
+fn take_opt(forward: &mut Vec<String>, key: &str) -> Option<String> {
+    let i = forward.iter().position(|a| a == key)?;
+    let v = forward.get(i + 1).cloned();
+    let end = (i + 2).min(forward.len());
+    forward.drain(i..end);
+    v
+}
+
+fn take_extra(forward: &mut Vec<String>) -> Extra {
+    let vocab_file = take_opt(forward, "--vocab").map(PathBuf::from);
+    let mut configs: Vec<String> = take_opt(forward, "--configs")
+        .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    let beam = take_opt(forward, "--hotwords-beam").unwrap_or_else(|| "4".into());
+    if let Some(i) = forward.iter().position(|a| a == "--compare") {
+        forward.remove(i);
+        if configs.is_empty() {
+            configs = DEFAULT_CONFIGS.iter().map(|s| s.to_string()).collect();
+        }
+    }
+    Extra { vocab_file, configs, beam }
+}
+
+/// The word list: `--vocab FILE`, else the words in the pop-up's settings file.
+fn load_words(file: Option<&Path>) -> Result<(Vec<vocab::Word>, String), String> {
+    match file {
+        Some(f) => Ok((vocab::load_file(f)?, f.display().to_string())),
+        None => {
+            let s = skyclimb_ui::Settings::load(&skyclimb_ui::settings::default_path()).0;
+            let words = s
+                .words
+                .iter()
+                .map(|w| vocab::Word::from_parts(&w.word, &w.sounds_like, w.auto))
+                .collect();
+            Ok((words, "the pop-up's settings".into()))
+        }
+    }
+}
+
+/// A local configuration to compare: a label and the options it adds.
+struct Config {
+    label: String,
+    args: Vec<String>,
+}
+
+/// The named configurations that can run here, and the ones skipped with the reason.
+fn resolve_configs(names: &[String], hot_lines: usize, hot_file: &Path, beam: &str) -> (Vec<Config>, Vec<(String, String)>) {
+    let parakeet = crate::model::SpeechModel::Parakeet.spec().dir();
+    let kroko = crate::model::SpeechModel::Kroko.spec().dir();
+    let installed = |d: &Path| crate::stt::ModelFiles::find(d).is_ok();
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let (mut ok, mut skipped) = (Vec::new(), Vec::new());
+    for n in names {
+        let r: Result<Vec<String>, String> = match n.as_str() {
+            "shipped" => Ok(Vec::new()),
+            "hotwords" if hot_lines == 0 => Err("the word list is empty".into()),
+            "hotwords" => Ok(s(&["--beam", beam, "--hotwords", &hot_file.to_string_lossy()])),
+            "kroko" if !installed(&kroko) => Err(format!("Kroko is not installed in {}", kroko.display())),
+            "kroko" => Ok(s(&["--speech-model", "kroko"])),
+            "kroko-second" if !installed(&kroko) || !installed(&parakeet) => Err("needs Kroko and Parakeet installed".into()),
+            "kroko-second" => Ok(s(&["--speech-model", "kroko", "--second-pass", &parakeet.to_string_lossy()])),
+            // Parakeet already decodes each clause whole; a second pass re-decodes it once more.
+            "second" if !installed(&parakeet) => Err("Parakeet is not installed".into()),
+            "second" => Ok(s(&["--second-pass", &parakeet.to_string_lossy()])),
+            "pause-250" => Ok(s(&["--pause-ms", "250"])),
+            "pause-500" => Ok(s(&["--pause-ms", "500"])),
+            "stable-150" => Ok(s(&["--stable-ms", "150"])),
+            "stable-400" => Ok(s(&["--stable-ms", "400"])),
+            other => Err(format!("unknown configuration '{other}'")),
+        };
+        match r {
+            Ok(args) => ok.push(Config { label: n.clone(), args }),
+            Err(why) => skipped.push((n.clone(), why)),
+        }
+    }
+    (ok, skipped)
+}
+
+/// Words that carry no command: errors on them rarely matter.
+const FUNCTION_WORDS: &[&str] = &[
+    "a", "an", "the", "to", "of", "in", "on", "at", "for", "and", "or", "is", "it", "this", "that", "me", "my", "i", "you", "your", "can",
+    "please", "so", "um", "uh", "like", "with", "from", "by", "be", "are", "was", "do", "not", "no", "yes", "okay", "ok", "how", "what",
+    "now", "then", "as", "if", "just", "will", "am", "its", "there", "here", "some", "all",
+];
+
+/// App names as the scorer writes them (one word, lower case).
+const APP_WORDS: &[&str] = &[
+    "chrome",
+    "edge",
+    "firefox",
+    "notepad",
+    "word",
+    "excel",
+    "powerpoint",
+    "outlook",
+    "teams",
+    "spotify",
+    "whatsapp",
+    "slack",
+    "settings",
+    "calculator",
+    "explorer",
+    "vs",
+    "code",
+    "vscode",
+    "terminal",
+    "paint",
+    "photos",
+    "youtube",
+    "gmail",
+    "discord",
+    "telegram",
+    "onenote",
+    "github",
+    "bluetooth",
+    "notion",
+    "figma",
+    "zoom",
+    "pdf",
+];
+
+/// One misrecognised word: what was said, what came out (empty when dropped or when the word
+/// was extra), and its kind.
+#[derive(Clone, Debug, PartialEq)]
+struct Misheard {
+    expected: String,
+    heard: String,
+    kind: &'static str,
+}
+
+const KINDS: &[&str] = &["names", "app names", "command words", "function words", "endings", "other"];
+
+/// Same word with a different ending ("song" / "songs", "minimise" / "minimised").
+fn ending_only(a: &str, b: &str) -> bool {
+    let common = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    common >= 3 && a.len() - common <= 3 && b.len() - common <= 3 && a != b
+}
+
+fn kind_of(expected: &str, heard: Option<&str>, names: &HashSet<String>, apps: &HashSet<String>) -> &'static str {
+    if names.contains(expected) {
+        "names"
+    } else if apps.contains(expected) || APP_WORDS.contains(&expected) {
+        "app names"
+    } else if heard.is_some_and(|h| ending_only(expected, h)) {
+        "endings"
+    } else if FUNCTION_WORDS.contains(&expected) {
+        "function words"
+    } else if vocab::is_command_word(expected) {
+        "command words"
+    } else {
+        "other"
+    }
+}
+
+/// Names in a prompt: entries of the list that are not apps, and words written with a capital
+/// after the first word that are not app names.
+fn names_in(prompt: &str, words: &[vocab::Word]) -> (HashSet<String>, HashSet<String>) {
+    let mut names = HashSet::new();
+    let mut apps = HashSet::new();
+    for w in words {
+        let set = if w.kind == vocab::Kind::App { &mut apps } else { &mut names };
+        set.insert(vocab::words::letters(&w.word));
+        for part in w.word.split_whitespace() {
+            set.insert(vocab::words::letters(part));
+        }
+    }
+    for w in prompt.split_whitespace().skip(1) {
+        if w.chars().next().is_some_and(char::is_uppercase) {
+            for n in score::normalise(w) {
+                if !APP_WORDS.contains(&n.as_str()) && !apps.contains(&n) {
+                    names.insert(n);
+                }
+            }
+        }
+    }
+    (names, apps)
+}
+
+/// The misrecognised words of one take.
+fn misheard(prompt: &str, hyp: &str, words: &[vocab::Word]) -> Vec<Misheard> {
+    let (names, apps) = names_in(prompt, words);
+    let mut out: Vec<Misheard> = Vec::new();
+    for op in score::align(&score::normalise(prompt), &score::normalise(hyp)) {
+        let m = match op {
+            score::Op::Same(_) => continue,
+            score::Op::Sub(r, h) => Misheard {
+                kind: kind_of(&r, Some(&h), &names, &apps),
+                expected: r,
+                heard: h,
+            },
+            score::Op::Del(r) => Misheard {
+                kind: kind_of(&r, None, &names, &apps),
+                expected: r,
+                heard: String::new(),
+            },
+            score::Op::Ins(h) => {
+                // A word split in two ("udaysinh" -> "uday singh") leaves an extra word next to
+                // the substitution; it counts with it.
+                let kind = match out.last() {
+                    Some(prev) if !prev.expected.is_empty() && matches!(prev.kind, "names" | "app names") => prev.kind,
+                    _ if FUNCTION_WORDS.contains(&h.as_str()) => "function words",
+                    _ => "other",
+                };
+                Misheard {
+                    expected: String::new(),
+                    heard: h,
+                    kind,
+                }
+            }
+        };
+        out.push(m);
+    }
+    // The extra word may also come first ("uday" extra, "udaysinh" -> "singh").
+    for i in (0..out.len().saturating_sub(1)).rev() {
+        let next = &out[i + 1];
+        if out[i].expected.is_empty() && !next.expected.is_empty() && !next.heard.is_empty() && matches!(next.kind, "names" | "app names") {
+            out[i].kind = next.kind;
+        }
+    }
+    out
+}
+
+fn misheard_line(m: &[Misheard]) -> String {
+    m.iter()
+        .map(|x| match (x.expected.is_empty(), x.heard.is_empty()) {
+            (false, false) => format!("{} -> {}", x.expected, x.heard),
+            (false, true) => format!("{} -> (dropped)", x.expected),
+            _ => format!("(extra) {}", x.heard),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn count_kinds(all: &[Vec<Misheard>]) -> Vec<usize> {
+    KINDS
+        .iter()
+        .map(|k| all.iter().flatten().filter(|m| m.kind == *k).count())
+        .collect()
+}
+
+/// The clauses after the correction pass.
+fn corrected(r: &Res, lex: &vocab::Lexicon) -> Res {
+    let mut c = r.clone();
+    c.clauses = r.clauses.iter().map(|t| vocab::correct(t, lex).text).collect();
+    c
+}
+
+pub fn run(mut o: BenchOpts) -> Result<(), String> {
+    let extra = take_extra(&mut o.forward);
+    let (words, words_from) = load_words(extra.vocab_file.as_deref())?;
+    let lex = vocab::Lexicon::new(&words);
     let mut usable: Vec<String> = Vec::new();
     for (b, ok) in &o.backends {
         match ok {
@@ -829,8 +1115,43 @@ pub fn run(o: BenchOpts) -> Result<(), String> {
         );
     }
 
-    eprintln!("\nRunning each backend on the same {} takes, fed in real time:", takes.len());
-    let runs: Vec<BackendRun> = usable.iter().map(|b| run_worker(b, &o.forward, &takes)).collect();
+    // What runs: each backend as given, or the local configurations side by side.
+    let hot_file = std::env::temp_dir().join(format!("skyclimb-bench-hotwords-{}.txt", std::process::id()));
+    let hot_lines = vocab::hotword_lines(&words, 200);
+    let mut jobs: Vec<(String, String, Vec<String>)> = Vec::new();
+    if extra.configs.is_empty() {
+        for b in &usable {
+            jobs.push((b.clone(), b.clone(), o.forward.clone()));
+        }
+    } else {
+        if !usable.iter().any(|b| b == "local") {
+            return Err("--compare needs the local backend (--stt local)".into());
+        }
+        if !hot_lines.is_empty() {
+            std::fs::write(&hot_file, hot_lines.join("\n")).map_err(|e| format!("{}: {e}", hot_file.display()))?;
+        }
+        let (configs, skipped) = resolve_configs(&extra.configs, hot_lines.len(), &hot_file, &extra.beam);
+        for (n, why) in skipped {
+            eprintln!("Skipping configuration {n}: {why}");
+        }
+        for c in configs {
+            let mut args = c.args;
+            args.extend(o.forward.iter().cloned());
+            jobs.push((c.label, "local".into(), args));
+        }
+    }
+    eprintln!(
+        "\nMy words: {} entries from {words_from}{}.",
+        lex.len(),
+        if hot_lines.is_empty() {
+            String::new()
+        } else {
+            format!(", {} hot-word lines", hot_lines.len())
+        }
+    );
+    eprintln!("Running {} on the same {} takes:", jobs.len(), takes.len());
+    let runs: Vec<BackendRun> = jobs.iter().map(|(label, b, args)| run_worker(label, b, args, &takes)).collect();
+    let _ = std::fs::remove_file(&hot_file);
     for r in &runs {
         if let Some(f) = &r.failed {
             eprintln!("  {} failed: {f}", r.name);
@@ -841,6 +1162,37 @@ pub fn run(o: BenchOpts) -> Result<(), String> {
     let scored: Vec<Vec<Scored>> = runs
         .iter()
         .map(|r| takes.iter().zip(&r.results).map(|(t, res)| score_one(&t.prompt, res)).collect())
+        .collect();
+    // The same after the My words pass.
+    let scored_on: Vec<Vec<Scored>> = runs
+        .iter()
+        .map(|r| {
+            takes
+                .iter()
+                .zip(&r.results)
+                .map(|(t, res)| score_one(&t.prompt, &corrected(res, &lex)))
+                .collect()
+        })
+        .collect();
+    let miss_off: Vec<Vec<Vec<Misheard>>> = scored
+        .iter()
+        .map(|s| {
+            takes
+                .iter()
+                .zip(s)
+                .map(|(t, x)| misheard(&t.prompt, &x.transcript, &words))
+                .collect()
+        })
+        .collect();
+    let miss_on: Vec<Vec<Vec<Misheard>>> = scored_on
+        .iter()
+        .map(|s| {
+            takes
+                .iter()
+                .zip(s)
+                .map(|(t, x)| misheard(&t.prompt, &x.transcript, &words))
+                .collect()
+        })
         .collect();
     let name_w = runs.iter().map(|r| r.name.len()).max().unwrap_or(5).max(8);
     let text_w = 54;
@@ -864,6 +1216,24 @@ pub fn run(o: BenchOpts) -> Result<(), String> {
             }
             if let Some(e) = r.results[i].errors.first() {
                 println!("     {:<name_w$}  ! {}", "", truncate(e, 90));
+            }
+        }
+        for (k, r) in runs.iter().enumerate() {
+            let (off, on) = (&miss_off[k][i], &miss_on[k][i]);
+            if !off.is_empty() {
+                println!("     {:<name_w$}  misheard: {}", r.name, misheard_line(off));
+            }
+            if scored_on[k][i].transcript != scored[k][i].transcript {
+                println!(
+                    "     {:<name_w$}  my words: {}{}",
+                    r.name,
+                    truncate(&scored_on[k][i].marked, text_w),
+                    if on.is_empty() {
+                        "  (all right now)".to_string()
+                    } else {
+                        format!("  still: {}", misheard_line(on))
+                    }
+                );
             }
         }
     }
@@ -915,7 +1285,7 @@ pub fn run(o: BenchOpts) -> Result<(), String> {
     }
     println!();
     let row = |label: &str, f: &dyn Fn(usize) -> String| {
-        print!("{label:<34}");
+        print!("{label:<38}");
         for i in 0..runs.len() {
             print!("{:>col$}", f(i));
         }
@@ -925,6 +1295,36 @@ pub fn run(o: BenchOpts) -> Result<(), String> {
     row("word error rate", &|i| format!("{:.1}%", sums[i].wer));
     row("exact command match", &|i| format!("{}/{n}", sums[i].exact));
     row("critical-word errors", &|i| sums[i].critical.to_string());
+    // The My words pass.
+    let wer_of = |s: &[Scored]| {
+        let (e, w) = s.iter().fold((0, 0), |(e, w), x| (e + x.errors, w + x.words));
+        100.0 * e as f64 / w.max(1) as f64
+    };
+    let wer_on: Vec<f64> = scored_on.iter().map(|s| wer_of(s)).collect();
+    let kinds_off: Vec<Vec<usize>> = miss_off.iter().map(|m| count_kinds(m)).collect();
+    let kinds_on: Vec<Vec<usize>> = miss_on.iter().map(|m| count_kinds(m)).collect();
+    let fixed_broken: Vec<(usize, usize)> = scored
+        .iter()
+        .zip(&scored_on)
+        .map(|(a, b)| {
+            a.iter().zip(b).fold((0, 0), |(f, br), (x, y)| {
+                (f + x.errors.saturating_sub(y.errors), br + y.errors.saturating_sub(x.errors))
+            })
+        })
+        .collect();
+    row("WER after My words", &|i| format!("{:.1}%", wer_on[i]));
+    row("exact after My words", &|i| {
+        format!("{}/{n}", scored_on[i].iter().filter(|x| x.exact).count())
+    });
+    row("word errors fixed / made by it", &|i| {
+        format!("{} / {}", fixed_broken[i].0, fixed_broken[i].1)
+    });
+    for (k, kind) in KINDS.iter().enumerate() {
+        // As heard / after the My words pass.
+        row(&format!("{kind} wrong (heard / after)"), &|i| {
+            format!("{} / {}", kinds_off[i][k], kinds_on[i][k])
+        });
+    }
     row("first words p50 / worst (ms)", &|i| p50w(&sums[i].first));
     row("clause released p50 / worst (ms)", &|i| p50w(&sums[i].release));
     row("takes split / held by the gate", &|i| {
@@ -1002,6 +1402,48 @@ pub fn run(o: BenchOpts) -> Result<(), String> {
         );
         println!("\nAccuracy: {acc_line}.\nSpeed:    {speed_line}.");
     }
+    if !ok.is_empty() {
+        // Best: fewest names wrong after the pass, then critical errors, then WER.
+        let names_k = KINDS.iter().position(|k| *k == "names").unwrap_or(0);
+        let key = |i: usize| (kinds_on[i][names_k], sums[i].critical, (wer_on[i] * 10.0).round() as i64);
+        let best = ok.iter().copied().min_by_key(|&i| key(i)).unwrap_or(ok[0]);
+        let worst_kind = KINDS
+            .iter()
+            .enumerate()
+            .max_by_key(|(k, _)| kinds_on[best][*k])
+            .map(|(k, name)| format!("{name} ({})", kinds_on[best][k]))
+            .unwrap_or_default();
+        println!(
+            "Verdict:  best here is {} (WER {:.1}% as heard, {:.1}% after My words; names wrong {} -> {}). Most remaining errors: {worst_kind}.",
+            runs[best].name, sums[best].wer, wer_on[best], kinds_off[best][names_k], kinds_on[best][names_k]
+        );
+        let (f, b) = fixed_broken[best];
+        println!(
+            "          My words fixed {f} word errors and made {b} on {}{}.",
+            runs[best].name,
+            if lex.is_empty() {
+                " (the list is empty: add words or pass --vocab FILE)"
+            } else {
+                ""
+            }
+        );
+        if let (Some(s), Some(h)) = (
+            runs.iter().position(|r| r.name == "shipped"),
+            runs.iter().position(|r| r.name == "hotwords"),
+        ) && runs[s].failed.is_none()
+            && runs[h].failed.is_none()
+        {
+            let cpu = |i: usize| runs[i].summary["cpu_take_percent"].as_f64();
+            let cpu_part = match (cpu(s), cpu(h)) {
+                (Some(a), Some(b)) => format!(", CPU while speaking {a:.0}% -> {b:.0}%"),
+                _ => " (CPU is measured without --fast)".into(),
+            };
+            println!(
+                "          Hot words: WER {:.1}% -> {:.1}%, names wrong {} -> {} (before My words){cpu_part}.",
+                sums[s].wer, sums[h].wer, kinds_off[s][names_k], kinds_off[h][names_k],
+            );
+        }
+    }
 
     // Result file.
     let path = match &o.out {
@@ -1039,6 +1481,14 @@ pub fn run(o: BenchOpts) -> Result<(), String> {
                 "held": s.held,
                 "early_checked": s.early.0,
                 "early_mismatch": s.early.1,
+                "my_words": {
+                    "entries": lex.len(),
+                    "wer_percent": (wer_on[i] * 10.0).round() / 10.0,
+                    "exact": scored_on[i].iter().filter(|x| x.exact).count(),
+                    "errors_fixed": fixed_broken[i].0,
+                    "errors_made": fixed_broken[i].1,
+                },
+                "wrong_by_kind": KINDS.iter().enumerate().map(|(k, name)| (name.to_string(), json!({ "as_heard": kinds_off[i][k], "after_my_words": kinds_on[i][k] }))).collect::<serde_json::Map<String, Value>>(),
             }),
         );
     }
@@ -1047,10 +1497,11 @@ pub fn run(o: BenchOpts) -> Result<(), String> {
         .enumerate()
         .map(|(i, t)| {
             let mut per = serde_json::Map::new();
-            for (r, s) in runs.iter().zip(&scored) {
+            for (k, (r, s)) in runs.iter().zip(&scored).enumerate() {
                 let s = &s[i];
                 let mut v = json!({
                     "marked": if o.save_text { Some(s.marked.clone()) } else { None },
+                    "word_errors_after_my_words": scored_on[k][i].errors,
                     "word_errors": s.errors,
                     "words": s.words,
                     "exact": s.exact,
@@ -1063,6 +1514,8 @@ pub fn run(o: BenchOpts) -> Result<(), String> {
                 if o.save_text {
                     v["transcript"] = json!(s.transcript);
                     v["clauses"] = json!(r.results[i].clauses);
+                    v["after_my_words"] = json!(scored_on[k][i].transcript);
+                    v["misheard"] = json!(misheard_line(&miss_off[k][i]));
                 }
                 per.insert(r.name.clone(), v);
             }
@@ -1134,6 +1587,66 @@ mod tests {
         assert_eq!(s.critical, vec!["negation 'not' missing"]);
         assert_eq!(s.gate, "split 2, held incomplete");
         assert_eq!(s.marked, "(-do) (-not) close this window [now]");
+    }
+
+    #[test]
+    fn misheard_words_by_kind() {
+        let words = vec![vocab::Word::new("UdaySinh").with_kind(vocab::Kind::Name)];
+        let m = misheard("search up UdaySinh on GitHub", "search up uday singh on get hub", &words);
+        let kinds: Vec<&str> = m.iter().map(|x| x.kind).collect();
+        assert_eq!(kinds, vec!["names", "names", "app names", "app names"]);
+        assert_eq!(m.len(), 4);
+        assert!(misheard_line(&m).contains("github -> "), "{}", misheard_line(&m));
+        let m = misheard("open Spotify and play my liked songs", "open spotify and play my like songs", &[]);
+        assert_eq!(
+            m,
+            vec![Misheard {
+                expected: "liked".into(),
+                heard: "like".into(),
+                kind: "endings"
+            }]
+        );
+        let m = misheard("close this tab and go back", "close the tab and back", &[]);
+        let kinds: Vec<&str> = m.iter().map(|x| x.kind).collect();
+        assert_eq!(kinds, vec!["function words", "command words"]);
+        let m = misheard("message Rahul saying hi", "message rahul saying hi", &[]);
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn the_pass_fixes_names_in_clauses() {
+        let lex = vocab::Lexicon::new(&[vocab::Word::new("UdaySinh")]);
+        let r = Res {
+            clauses: vec!["search up uday singh".into(), "on github".into()],
+            ..Default::default()
+        };
+        let c = corrected(&r, &lex);
+        assert_eq!(c.clauses, vec!["search up UdaySinh", "on github"]);
+        assert!(score_one("search up UdaySinh on GitHub", &c).exact);
+    }
+
+    #[test]
+    fn own_options_come_out_of_the_forwarded_list() {
+        let mut f: Vec<String> = [
+            "--fast",
+            "--vocab",
+            "w.txt",
+            "--compare",
+            "--pause-ms",
+            "300",
+            "--hotwords-beam",
+            "8",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let e = take_extra(&mut f);
+        assert_eq!(f, vec!["--fast", "--pause-ms", "300"]);
+        assert_eq!(e.vocab_file, Some(PathBuf::from("w.txt")));
+        assert_eq!(e.configs.len(), DEFAULT_CONFIGS.len());
+        assert_eq!(e.beam, "8");
+        let mut f: Vec<String> = vec!["--configs".into(), "shipped, kroko".into()];
+        assert_eq!(take_extra(&mut f).configs, vec!["shipped", "kroko"]);
     }
 
     #[test]

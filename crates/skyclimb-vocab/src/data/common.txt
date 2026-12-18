@@ -1,0 +1,113 @@
+# Everyday English words. A recognised word on this list is taken as meant: on its own it is never
+# rewritten, and a run made only of such words needs a very close match to a user's own entry.
+# Plural, past and -ing forms of these count too (see `is_common`). One word per item, lower case.
+able about above accept access according account across act action actually add address admit
+adult affect after afternoon again against age agency agent ago agree ahead air airport alarm album
+alive allow almost alone along already alright although always amazing among amount analysis
+ancient anger angle angry animal annual another answer anyone anything anyway anywhere apart
+apartment appear apple apply approach april area argue arm army around arrive art article artist
+ask asleep assume attack attention aunt author auto autumn available average avoid awake award
+aware away awesome baby bad bag ball band bank base basic basket bath battery battle beach bean
+bear beat beautiful beauty because become bed bedroom beer before begin behind believe bell belong
+below belt bench benefit best better beyond bicycle big bike bill bird birth birthday black blade
+blank blind block blog blood blow blue board boat body boil bold bomb bone bonus book boot border
+born borrow boss bottle bowl box boy brain branch brand bread breakfast breath brick bride bridge
+bright brilliant broad broken brother brown brush budget bug build building bunch burn bus business
+busy butter button cable cake call calm came camp campaign cancer candle candy cap capital captain
+car card care career careful carry case cash cast cat catch cause ceiling cell central century
+certain chain chair challenge champion chance channel chapter character charge chart chat cheap
+cheese chef chest chicken chief child childhood children chip chocolate choice choose church circle
+city claim class classic clean clever client climb clinic cloth clothes cloud club coach coast coat
+coffee cold collect college color colour column combine come comfort comment common community
+company compare complete computer concept concern concert condition confirm connect consider contact
+contain content contest context contract cook cookie cool copy core corn correct cost cotton couch
+count counter country couple courage course court cousin cover cow crash crazy cream credit crew
+crime crisis cross crowd crown cry culture cup curious currency curve custom customer cut cute cycle
+dad daily damage dance danger dark data date daughter day dead deal dear death debate debt decade
+decide deep deer default defend degree deliver demand dentist deny department depend describe
+desert design desk detail develop device diary die diet difference different difficult digital
+dinner direct direction dirty discount discuss dish distance divide doctor document dog dollar door
+dot doubt download dozen draft drama draw dream dress drink drive driver drop drug dry duck due
+during dust duty each eager ear early earn earth ease east easy eat economy edge education effect
+effort egg either election electric element else email employee empty end enemy energy engine
+engineer enjoy enough ensure entire entry environment episode equal error escape especially essay
+even evening event ever every evidence exact exam example excellent except exchange excited exercise
+expect expensive experience expert explain express extra eye face fact factory fail fair faith
+fall false family famous fan fancy far farm fashion fast fat father fault favorite favourite fear
+feature february fee feed feel feeling female fence festival fever few field fight figure fill film
+final finally finance fine finger finish fish fit fix flag flat flight floor flow flower fly follow
+food foot football force foreign forest form former fortune forward found frame free freedom fresh
+friday fridge friend front fruit fuel fun function fund funny future gain game gap garage garden gas
+gate gather gave gear gift girl give glad glass global glove goal god gold golf gone good govern
+government grab grade grand grant grass gray great green grey ground group grow guard guess guest
+guitar gun guy gym habit hair hall hand handle hang happen happy hard hat hate have head health
+hear heard heart heat heavy height hell help hero high highway hill hire history hobby hole holiday
+holy home honest honey hope horse hospital host hot hotel hour house huge human humor hungry hunt
+hurry hurt husband ice idea ideal identity ignore ill image imagine impact important improve
+include income increase indeed index india indian industry info information inside install
+instance interest internet interview invite iron island issue item jacket january job join joke
+journey joy judge juice july jump june junior keep kid kind king kiss kitchen knee knife knock know
+knowledge label lady lake land language laptop large late later laugh law lawyer lay lazy lead
+leader learn least leather left leg legal lesson letter level library license lie life lift light
+limit link lion lip liquid listen live local location lock long loose lose loss lost loud love
+lovely low luck lucky lunch machine mad magazine magic main major male mall man manage manager many
+map march market marriage married master match material math matter maximum may maybe meal mean
+measure meat media medical medicine medium meet meeting member memory mention mess message metal
+method middle midnight might mile milk million mind mine minute mirror miss mistake mix mobile model
+modern mom moment monday money month mood moon morning most mother motion motor mountain mouth movie
+much mum music must name nation native natural nature near nearly neat neck need negative neighbor
+nephew nerve nervous net never news newspaper nice niece night noise none noon normal north nose
+nothing notice novel november nurse object obvious ocean october odd offer office officer often oil
+old once online only open opinion option orange order original others otherwise outside own owner
+pack package page pain pair palace pan paper parent park part party pass past path patient pattern
+peace pen pencil people pepper perfect perform perhaps person personal pet phone photo phrase piano
+pick picture piece pig pilot pink pipe pizza plan plane plant plastic plate player pleasant plenty
+pocket poem poet police policy polite pool poor popular port position positive possible post pot
+potato pound power practice prefer prepare present president press pretty price pride priest prince
+print prior prison private prize probably problem process produce product profile profit program
+progress project promise proof proper property protect proud prove provide public pull pupil
+purpose purse queen quick quiet quite race rain raise range rare rather reach ready real reason
+receive recent recipe record red reduce region relax release remember remote rent repair reply
+report rest result rice rich ride ring rise risk river road rock role roll roof room root rope rose
+round route row royal rule rush sad safe salad salary sale salt same sample sand saturday sauce
+scale scene schedule science score sea season seat secret section see seed seem sell senior sense
+sentence series serious serve service session seven several shake shape share sharp sheet shelf
+shell ship shirt shock shoe shoot shop short shot shoulder shower sick sight signal silent silly
+silver similar simple since sing singer single sir sister sit site situation skill skin skirt sky
+sleep slice slide slip small smart smell smile smoke snake snow soap social sock soft software soil
+soldier solid solution solve somebody someone something sometimes son song soon sort soul soup
+source south speech spell spend spirit spoon sport spot spring staff stage stair stamp stand
+standard star station stay steal steel step stick still stock stomach stone storage store storm
+story straight strange stranger stream street strength stress stretch strong student study stuff
+stupid style subject success such sudden sugar suggest suit summer sun sunday sunny super supply
+support sure surface surprise sweet swim system table tail talent talk tall tank tape target taste
+tax tea teach teacher team tear technology teeth telephone television temple tennis term terrible
+thank theatre theater theme theory thick thin think thirsty though thought thread throat through
+thursday ticket tie tiger till time tiny tip tired title today toe together toilet tomato tomorrow
+tone tongue tonight tool tooth topic total touch tough tour tourist towel tower town toy track trade
+traffic train training travel treat tree trend trial trick trip trouble truck true trust truth try
+tuesday tune tunnel twice uncle under understand union unit university unless until unusual upon
+upset urban urgent usual usually vacation valley value van various vehicle version very video view
+village visit voice volume vote wage waist walk wall wallet want war warm wash waste watch water
+wave weak wealth wear weather web website wedding wednesday week weekend weight welcome west wet
+wheel whether while white whole wide wife wild win wind wine wing winner winter wire wise wish
+without woman wonder wonderful wood wool work worker world worry worth would wrap wrist write writer
+wrong yard year yellow yesterday yet young youth zone
+# Short and frequent words the list above leaves out.
+also always another any around away back being both came come could each even ever every get got
+had has have having her here him his into just keep kept know knew last least less made make many
+might more most much must need never next only other our out over own part put quite rather said
+same saw say says see seen should show side since still such sure take than their them there these
+they thing things those though three through till took toward under until upon used very want went
+were what when where which while who whom whose why will with within without would yes yet you
+young your about after again against before between during above below off onto out over per
+across along among around behind beside beyond inside near outside since toward under upon via
+one two three four five six seven eight nine ten hundred first second third last next
+# Words a recogniser often puts in place of a name (kept, so a single one is never rewritten).
+sing sink sin seen scene son sun day today they mate meet mean neat need cool fool pool pull wool
+room ram rum run sunny drove drew
+# Vendor words in app names ("Microsoft Teams" needs no entry).
+microsoft google adobe apple amazon windows meta intel nvidia
+# Account and folder words.
+user users guest owner default public shared home desktop documents downloads pictures music videos
+src source sources lib libs test tests docs assets scripts tools misc stuff work personal

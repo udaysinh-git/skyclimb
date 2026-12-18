@@ -32,6 +32,20 @@ pub fn real_input() -> bool {
     ok && src.originId == IMO_HARDWARE && (extra >> 16) != 0x5C1B
 }
 
+/// The signed-in user's display name ("Uday Sinh"), when Windows has one.
+pub fn display_name() -> Option<String> {
+    use windows::Win32::Security::Authentication::Identity::{GetUserNameExW, NameDisplay};
+    let mut buf = [0u16; 256];
+    let mut n = buf.len() as u32;
+    // SAFETY: the buffer and its length in characters are passed together.
+    let ok = unsafe { GetUserNameExW(NameDisplay, Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut n) };
+    if ok == 0 || n == 0 || n as usize > buf.len() {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&buf[..n as usize]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
 /// The local time as a short spoken line ("It's 4:05 PM.").
 pub fn time_of_day() -> String {
     // SAFETY: no arguments; fills and returns a plain struct.

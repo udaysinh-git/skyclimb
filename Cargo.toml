@@ -8,6 +8,7 @@ members = ["crates/skyclimb", "crates/skyclimb-voice", "crates/skyclimb-overlay"
     "crates/skyclimb-hints",
     "crates/skyclimb-ui",
     "crates/skyclimb-voiceid",
+    "crates/skyclimb-vocab",
 ]
 resolver = "3"
 

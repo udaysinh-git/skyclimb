@@ -101,6 +101,8 @@ struct Inbox {
     host_changed: bool,
     settings: Option<Settings>,
     spoken: Vec<String>,
+    /// Text the user dictated (`type ...`) while this window was in front.
+    typed: Vec<String>,
     go_to: Option<Section>,
     front: bool,
 }
@@ -143,6 +145,13 @@ impl SettingsHandle {
         let p = phrase.into();
         self.post(|i| i.spoken.push(p));
     }
+    /// The user's spoken `type ...` while this window is in front: goes into the focused text
+    /// field (the wake phrase or a new word), nowhere else. The one case of skyclimb typing into
+    /// its own window, limited to plain text.
+    pub fn type_text(&self, text: impl Into<String>) {
+        let t = text.into();
+        self.post(|i| i.typed.push(t));
+    }
     pub fn go_to(&self, s: Section) {
         self.post(|i| i.go_to = Some(s));
     }
@@ -154,6 +163,11 @@ impl SettingsHandle {
         unsafe {
             let _ = PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
+    }
+    /// The window is the foreground window (dictation goes to it only then).
+    pub fn is_foreground(&self) -> bool {
+        // SAFETY: a query with no arguments.
+        unsafe { GetForegroundWindow() }.0 as isize == self.hwnd
     }
     pub fn is_open(&self) -> bool {
         // SAFETY: a query on a handle value.
@@ -208,6 +222,20 @@ pub fn real_input() -> bool {
     // SAFETY: reads this thread's last message's extra info.
     let extra = unsafe { GetMessageExtraInfo() }.0 as usize as u32;
     ok && src.originId == IMO_HARDWARE && (extra >> 16) != 0x5C1B
+}
+
+/// A key message the window may take as typing: it came through the input queue (a keyboard,
+/// or a program that remaps keys, an IME or Windows voice typing, all of which inject), never a
+/// message sent or posted straight to the window, and never skyclimb's own injected input.
+/// Characters need a key press accepted this way behind each of them (the Ui's credits).
+pub fn key_input_ok() -> bool {
+    use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMO_UNAVAILABLE, INPUT_MESSAGE_SOURCE};
+    let mut src = INPUT_MESSAGE_SOURCE::default();
+    // SAFETY: fills a plain struct about the message this thread is handling.
+    let ok = unsafe { GetCurrentInputMessageSource(&mut src) }.is_ok();
+    // SAFETY: reads this thread's last message's extra info.
+    let extra = unsafe { GetMessageExtraInfo() }.0 as usize as u32;
+    ok && src.originId != IMO_UNAVAILABLE && (extra >> 16) != 0x5C1B
 }
 
 /// Opens the window on this thread, or brings the open one to the front. The thread must pump
@@ -449,7 +477,10 @@ fn finish(hwnd: HWND, w: &mut Win, out: Out) {
 }
 
 fn feed(hwnd: HWND, ev: Input) {
-    let real = real_input();
+    feed_as(hwnd, ev, real_input());
+}
+
+fn feed_as(hwnd: HWND, ev: Input, real: bool) {
     with_win(|w| {
         let out = w.ui.input(ev, real, &w.fonts, &mut *w.host);
         finish(hwnd, w, out);
@@ -588,7 +619,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // SAFETY: default handling.
                 return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
             }
-            feed(hwnd, Input::Key { vk, mods: m });
+            // Keys from the input queue count even when injected by another program (remappers,
+            // IMEs, Windows voice typing): the hardware-only test turned away real typing.
+            feed_as(hwnd, Input::Key { vk, mods: m }, key_input_ok());
             LRESULT(0)
         }
         WM_SYSCHAR => {
@@ -602,7 +635,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_CHAR => {
             if let Some(c) = char::from_u32(wp.0 as u32) {
-                feed(hwnd, Input::Char(c));
+                // TranslateMessage posts characters, so their own source says little: each one
+                // spends a credit earned by an accepted key press (see `Ui::char`).
+                // SAFETY: reads this thread's last message's extra info.
+                let ours = (unsafe { GetMessageExtraInfo() }.0 as usize as u32 >> 16) == 0x5C1B;
+                feed_as(hwnd, Input::Char(c), !ours);
             }
             LRESULT(0)
         }
@@ -702,6 +739,11 @@ fn inbox(hwnd: HWND) {
         }
         for p in i.spoken.drain(..) {
             let o = w.ui.spoken(&p, &mut *w.host);
+            out.repaint |= o.repaint;
+            out.changed.extend(o.changed);
+        }
+        for t in i.typed.drain(..) {
+            let o = w.ui.dictate(&t);
             out.repaint |= o.repaint;
             out.changed.extend(o.changed);
         }

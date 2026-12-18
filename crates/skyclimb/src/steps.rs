@@ -623,6 +623,215 @@ pub fn resolve(v: &View, s: &Selector) -> Found {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Loose matching: guessed names, items in closed lists, menus that hold a command
+// ---------------------------------------------------------------------------
+
+/// Words that carry nothing in a name the agent guessed ("the Export as PDF option", "File menu").
+const FILLER: &[&str] = &[
+    "the", "a", "an", "to", "as", "in", "on", "of", "for", "and", "menu", "button", "item", "option", "dialog", "window", "box", "field",
+    "tab", "link",
+];
+
+const COMBOBOX: i32 = 50003;
+
+/// The meaningful words of a name, lower case.
+pub fn words(s: &str) -> Vec<String> {
+    norm(s)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && !FILLER.contains(w))
+        .map(str::to_string)
+        .collect()
+}
+
+/// At most one letter added, removed or changed.
+fn one_edit(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let (s, l) = if a.len() <= b.len() { (&a, &b) } else { (&b, &a) };
+    if l.len() - s.len() > 1 {
+        return false;
+    }
+    let (mut i, mut j, mut edits) = (0, 0, 0);
+    while i < s.len() && j < l.len() {
+        if s[i] == l[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        edits += 1;
+        if edits > 1 {
+            return false;
+        }
+        if s.len() == l.len() {
+            i += 1;
+        }
+        j += 1;
+    }
+    edits + (l.len() - j) + (s.len() - i) <= 1
+}
+
+/// Two words are alike when equal, when one starts the other and has four letters or more
+/// ("export", "exporting"), or when they are one letter apart at five letters or more.
+fn word_like(a: &str, b: &str) -> bool {
+    let short = a.chars().count().min(b.chars().count());
+    a == b || (short >= 4 && (a.starts_with(b) || b.starts_with(a))) || (short >= 5 && one_edit(a, b))
+}
+
+/// How close a guessed name is to a real one: alike words over the larger word count, 0 to 1.
+pub fn closeness(want: &str, name: &str) -> f32 {
+    let (w, n) = (words(want), words(name));
+    if w.is_empty() || n.is_empty() {
+        return 0.0;
+    }
+    let hit = w.iter().filter(|x| n.iter().any(|y| word_like(x, y))).count();
+    hit as f32 / w.len().max(n.len()) as f32
+}
+
+/// The least `closeness` a loose match needs.
+pub const LOOSE_MIN: f32 = 0.34;
+
+/// Roles the user acts on: a guessed name never lands on text or a container.
+fn actionable(ct: i32) -> bool {
+    matches!(
+        ct,
+        50000 | 50002 | 50003 | 50004 | 50005 | 50007 | 50011 | 50013 | 50019 | 50024 | 50029 | 50031
+    )
+}
+
+/// Roles that are all "something to click" to a person: a guessed menuitem may be a button.
+fn clicky(ct: i32) -> bool {
+    matches!(ct, 50000 | 50005 | 50007 | 50011 | 50019 | 50024 | 50031)
+}
+
+fn role_close(want: &str, ct: i32) -> bool {
+    role_ok(want, ct) || ((50000..=50040).any(|c| role(c) == want && clicky(c)) && clicky(ct))
+}
+
+/// The one control a guessed name most likely means when no control has that exact name: the best
+/// `closeness` at or above LOOSE_MIN among controls a user acts on, within `within`, with a role close
+/// to the one asked for, and no tie. `allow` limits where it may land (the guide starts with menus and
+/// dialogs). A tie or a weak match is no match: the caller says what is there instead.
+pub fn loose(v: &View, s: &Selector, allow: &dyn Fn(usize) -> bool) -> Option<usize> {
+    let want = s.name.as_deref()?;
+    let inside = scope(v, s.within.as_deref(), false);
+    let mut best: Option<(f32, usize)> = None;
+    let mut tie = false;
+    for (i, it) in v.items.iter().enumerate() {
+        if !allow(i) || inside.as_ref().is_some_and(|m| !m[i]) || it.password || !actionable(it.ct) {
+            continue;
+        }
+        if s.role.as_deref().is_some_and(|r| !role_close(r, it.ct)) || s.id.as_deref().is_some_and(|id| id != it.id) {
+            continue;
+        }
+        let c = closeness(want, &it.name);
+        if c < LOOSE_MIN {
+            continue;
+        }
+        match best {
+            Some((b, _)) if (c - b).abs() < 1e-4 => tie = true,
+            Some((b, _)) if c < b => {}
+            _ => {
+                best = Some((c, i));
+                tie = false;
+            }
+        }
+    }
+    if tie { None } else { best.map(|(_, i)| i) }
+}
+
+/// The closed list a missing item is in: with no control of that name, the one combo box among the
+/// allowed items (within `within` when given). "PDF" in a dialog with one "Format" combo box is that box.
+pub fn closed_list(v: &View, s: &Selector, allow: &dyn Fn(usize) -> bool) -> Option<usize> {
+    s.name.as_deref().filter(|n| !n.trim().is_empty())?;
+    if s.role
+        .as_deref()
+        .is_some_and(|r| !matches!(r, "listitem" | "menuitem" | "radio" | "button"))
+    {
+        return None;
+    }
+    let inside = scope(v, s.within.as_deref(), false);
+    let mut hits = v
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(i, it)| it.ct == COMBOBOX && it.enabled && allow(*i) && inside.as_ref().is_none_or(|m| m[*i]))
+        .map(|(i, _)| i);
+    let first = hits.next()?;
+    hits.next().is_none().then_some(first)
+}
+
+/// True when the combo box at `i` shows `item` as its value (the user picked it from the list).
+pub fn list_shows(v: &View, i: usize, item: &str) -> bool {
+    v.items[i].value.as_deref().is_some_and(|x| norm(x) == norm(item))
+}
+
+/// The menu a missing command usually lives in, by the common Windows layout.
+pub fn usual_menu(name: &str) -> Option<&'static str> {
+    const FILE: &[&str] = &[
+        "export",
+        "save",
+        "print",
+        "open",
+        "close",
+        "new",
+        "exit",
+        "import",
+        "share",
+        "properties",
+        "recent",
+    ];
+    const EDIT: &[&str] = &["copy", "paste", "cut", "undo", "redo", "find", "replace", "select", "delete"];
+    const VIEW: &[&str] = &["zoom", "fullscreen", "full", "toolbar", "status", "ruler", "layout"];
+    let w = words(name);
+    let has = |list: &[&str]| w.first().is_some_and(|x| list.iter().any(|y| word_like(x, y)));
+    if has(FILE) {
+        Some("File")
+    } else if has(EDIT) {
+        Some("Edit")
+    } else if has(VIEW) {
+        Some("View")
+    } else {
+        None
+    }
+}
+
+/// A window or menu title that names the control that opens it: "File menu" for File, "Export" for
+/// "Export…" or for a guessed "Export as PDF", "Save As" for Save.
+pub fn title_names(title: &str, control: &str) -> bool {
+    let (t, c) = (words(title), words(control));
+    !t.is_empty()
+        && !c.is_empty()
+        && (t.iter().all(|x| c.iter().any(|y| word_like(x, y))) || c.iter().all(|y| t.iter().any(|x| word_like(x, y))))
+}
+
+/// What is there to act on, for a message that says what is on screen instead of a missing control:
+/// up to `max` named controls among the allowed items, those closest to `want` first, as `role "name"`
+/// with their ref when they have a real one (below `fake`).
+pub fn on_screen(v: &View, want: Option<&str>, allow: &dyn Fn(usize) -> bool, max: usize, fake: u64) -> String {
+    let mut c: Vec<(f32, usize)> = v
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(i, it)| allow(*i) && actionable(it.ct) && !it.name.trim().is_empty() && !it.password)
+        .map(|(i, it)| (want.map_or(0.0, |w| closeness(w, &it.name)), i))
+        .collect();
+    c.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+    let parts: Vec<String> = c
+        .iter()
+        .take(max)
+        .map(|&(_, i)| {
+            let it = &v.items[i];
+            let r = if it.r < fake { format!("e{} ", it.r) } else { String::new() };
+            format!("{r}{} {}", role(it.ct), short(&it.name))
+        })
+        .collect();
+    if parts.is_empty() {
+        "nothing to act on".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
 pub fn resolve_subject(v: &View, s: &Subject) -> Found {
     match s {
         Subject::Ref(r) => v.by_ref(*r).map_or(Found::None, Found::One),
@@ -1413,6 +1622,97 @@ mod tests {
         assert_eq!(describe(&v[1]), "drag e1 to e7");
         assert!(step(&json!({"op":"click","target":{"at":"mouse"}})).is_err());
         assert!(step(&json!({"op":"click","target":{"at":"cursor","name":"x"}})).is_err());
+    }
+
+    /// window "Main" > [button "File", button "View", text "Status", window "File menu" > [button
+    /// "Export…", button "Print"], window "Export" > [combobox "Format:" = "PNG", button "Save",
+    /// button "Cancel"], button "Send now", button "Send report"]
+    fn guide_view() -> View {
+        let mut fmt = item(9, Some(7), COMBOBOX, "Format:");
+        fmt.value = Some("PNG".into());
+        View {
+            items: vec![
+                item(1, None, WINDOW, "Main"),
+                item(2, Some(0), 50000, "File"),
+                item(3, Some(0), 50000, "View"),
+                item(4, Some(0), TEXT, "Status"),
+                item(5, Some(0), WINDOW, "File menu"),
+                item(6, Some(4), 50000, "Export\u{2026}"),
+                item(7, Some(4), 50000, "Print"),
+                item(8, Some(0), WINDOW, "Export"),
+                fmt,
+                item(10, Some(7), 50000, "Save"),
+                item(11, Some(7), 50000, "Cancel"),
+                item(12, Some(0), 50000, "Send now"),
+                item(13, Some(0), 50000, "Send report"),
+            ],
+            complete: true,
+            partial: false,
+        }
+    }
+
+    #[test]
+    fn guessed_names_match_the_closest_control_or_none() {
+        let v = guide_view();
+        let all = |_: usize| true;
+        // "Export as PDF" is the Export… button: no exact name, one close match.
+        assert_eq!(resolve(&v, &sel(None, Some("Export as PDF"), None)), Found::None);
+        assert_eq!(loose(&v, &sel(None, Some("Export as PDF"), None), &all), Some(5));
+        // A guessed role of the same kind (a menu item that is a button) still matches.
+        assert_eq!(loose(&v, &sel(Some("menuitem"), Some("Export"), None), &all), Some(5));
+        // One letter off.
+        assert_eq!(
+            loose(&v, &sel(None, Some("Prnt"), None), &all),
+            None,
+            "four letters: too short to guess"
+        );
+        assert_eq!(loose(&v, &sel(None, Some("Cancell"), None), &all), Some(10));
+        // A tie is no match: "Send" could be either.
+        assert_eq!(loose(&v, &sel(None, Some("Send"), None), &all), None);
+        // Text never matches, and nothing far off does.
+        assert_eq!(loose(&v, &sel(None, Some("Status bar"), None), &all), None);
+        assert_eq!(loose(&v, &sel(None, Some("Publish"), None), &all), None);
+        // `allow` limits where it may land.
+        assert_eq!(loose(&v, &sel(None, Some("Export as PDF"), None), &|i| i != 5), None);
+        assert!(closeness("Export as PDF", "Export\u{2026}") >= LOOSE_MIN);
+        assert!(one_edit("cancel", "cancell") && !one_edit("cancel", "cancle"));
+    }
+
+    #[test]
+    fn items_of_closed_lists_and_usual_menus() {
+        let v = guide_view();
+        let all = |_: usize| true;
+        // "PDF" is not a control: it is in the one combo box.
+        assert_eq!(closed_list(&v, &sel(None, Some("PDF"), None), &all), Some(8));
+        assert_eq!(closed_list(&v, &sel(Some("listitem"), Some("PDF"), Some("Export")), &all), Some(8));
+        assert_eq!(closed_list(&v, &sel(Some("edit"), Some("PDF"), None), &all), None);
+        assert!(!list_shows(&v, 8, "pdf"));
+        let mut v2 = v.clone();
+        v2.items[8].value = Some("PDF".into());
+        assert!(list_shows(&v2, 8, "pdf"));
+        assert_eq!(usual_menu("Export as PDF"), Some("File"));
+        assert_eq!(usual_menu("Paste"), Some("Edit"));
+        assert_eq!(usual_menu("Zoom in"), Some("View"));
+        assert_eq!(usual_menu("Format"), None);
+    }
+
+    #[test]
+    fn titles_name_the_control_that_opened_them() {
+        assert!(title_names("File menu", "File"));
+        assert!(title_names("Export", "Export\u{2026}"));
+        assert!(title_names("Export", "Export as PDF"));
+        assert!(title_names("Save As", "Save"));
+        assert!(!title_names("View menu", "File"));
+        assert!(!title_names("", "File"));
+    }
+
+    #[test]
+    fn on_screen_lists_the_closest_first() {
+        let v = guide_view();
+        let in_dialog = |i: usize| v.items[i].parent == Some(7);
+        let s = on_screen(&v, Some("Save as PDF"), &in_dialog, 2, 1000);
+        assert_eq!(s, "e10 button \"Save\", e9 combobox \"Format:\"");
+        assert_eq!(on_screen(&v, None, &|_| false, 3, 1000), "nothing to act on");
     }
 
     #[test]

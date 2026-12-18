@@ -47,7 +47,6 @@ pub fn engine_args(s: &Settings) -> Vec<String> {
     // Bypass turns drag and paste typing on inside the engine (and off again when it ends).
     for (on, flag) in [
         (s.drag, "--drag"),
-        (s.images, "--images"),
         (s.paste_typing, "--paste-typing"),
         (s.notes, "--notes"),
         (s.queue_file, "--queue-file"),
@@ -57,6 +56,10 @@ pub fn engine_args(s: &Settings) -> Vec<String> {
         if on {
             a.extend([flag.to_string(), "on".to_string()]);
         }
+    }
+    // Pictures are on in the engine unless turned off.
+    if !s.images {
+        a.extend(["--images".to_string(), "off".to_string()]);
     }
     a
 }
@@ -78,10 +81,13 @@ mod tests {
         let s = Settings::default();
         assert_eq!(
             popup_args(&s).join(" "),
-            "--stt local --speech-model parakeet --claude-model sonnet --speak brief --hotkey Ctrl+Alt+Space \
+            "--stt local --speech-model parakeet --claude-model opus --speak brief --hotkey Ctrl+Alt+Space \
              --cancel-hotkey Ctrl+Alt+Backspace --type-hotkey Ctrl+Alt+T --unload-after-secs 120"
         );
-        assert_eq!(engine_args(&s).join(" "), "--approvals ask --mode act --pointer fast");
+        assert_eq!(
+            engine_args(&s).join(" "),
+            "--approvals bypass --mode act --pointer fast --drag on --paste-typing on --notes on"
+        );
     }
 
     #[test]
@@ -103,7 +109,6 @@ mod tests {
         let a = engine_args(&s).join(" ");
         for f in [
             "--drag on",
-            "--images on",
             "--paste-typing on",
             "--notes on",
             "--queue-file on",
@@ -116,6 +121,16 @@ mod tests {
         ] {
             assert!(a.contains(f), "{f} in {a}");
         }
+    }
+
+    #[test]
+    fn pictures_are_turned_off_explicitly() {
+        let s = Settings {
+            images: false,
+            ..Default::default()
+        };
+        assert!(engine_args(&s).join(" ").ends_with("--images off"));
+        assert!(!engine_args(&Settings::default()).join(" ").contains("--images"));
     }
 
     #[test]

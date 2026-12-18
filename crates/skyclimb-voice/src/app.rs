@@ -92,6 +92,8 @@ pub enum Ev {
     Dismiss,
     /// The menu's "Ask before more": approvals to strict (tightening only).
     Stricter,
+    /// The menu's "Use sonnet" / "Use opus": the Claude model, applied by a restart.
+    UseModel(&'static str),
     /// One guide event from the engine (`guide subscribe`).
     Guide(Value, Instant),
     /// The guide event stream is alive (heartbeat) or still waiting for the server.
@@ -629,8 +631,16 @@ struct Core {
     bar_waits: bool,
     /// "Restart now": the command line of the pop-up to start once this one has shut down.
     restart: Option<Vec<String>>,
-    /// First run: once ready, the bar says where the reply voice is chosen.
-    first_run_note: bool,
+    /// First run (or the move to everything on): once ready, the bar says what is on and where
+    /// to turn it down.
+    first_run_note: Option<&'static str>,
+    /// "My words", ready for the correction pass on every recognised clause.
+    words: skyclimb_vocab::Lexicon,
+    /// The last clause handled (as corrected), when, and whether it went to the model: what
+    /// "that's spelled ..." corrects.
+    last_clause: Option<(String, Instant, bool)>,
+    /// "Spell that": the next clause is read as letters, until this time.
+    spell_wait: Option<Instant>,
     /// Voice recognition ("Recognise my voice"): the verifier, whether opening it was tried, and
     /// the answer for the clause being handled.
     voiceid: Option<skyclimb_voiceid::Verifier>,
@@ -784,7 +794,10 @@ impl Core {
             heard_at: Instant::now(),
             bar_waits: false,
             restart: None,
-            first_run_note: false,
+            first_run_note: None,
+            words: skyclimb_vocab::Lexicon::default(),
+            last_clause: None,
+            spell_wait: None,
             voiceid: None,
             voiceid_tried: false,
             enrolment: None,
@@ -825,7 +838,13 @@ pub fn run(o: CoreOpts, tx: Sender<Ev>, rx: Receiver<Ev>, popup: Option<PopupHan
                 .map(|v| v.name)
                 .find(|n| n.starts_with(&format!("{}supertonic-2", crate::host::NEURAL_PREFIX)));
             let _ = s.save(&path);
-            c.first_run_note = true;
+            c.first_run_note =
+                Some("Everything is on, bypass included. Turn things down in Settings, Safety. Pick a reply voice in Settings, Voice.");
+        } else if report.from_version < skyclimb_ui::settings::VERSION || crate::startup::MIGRATED.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            // Moved once to everything on (the owner's decision); saved so it is said once.
+            let _ = s.save(&path);
+            c.first_run_note = Some("Everything is now on, bypass included. Turn things down in Settings, Safety.");
         }
         cues::set_volume(s.sound_volume);
         c.voice.set_choice(crate::speech::VoiceChoice {
@@ -836,6 +855,19 @@ pub fn run(o: CoreOpts, tx: Sender<Ev>, rx: Receiver<Ev>, popup: Option<PopupHan
         if !s.show_bar_at_start {
             c.bar_waits = true;
         }
+        // My words: names from this computer join the list once (the user can remove them).
+        let (mut s, _) = (s, ());
+        let removed = s.words_removed.clone();
+        let mut found = skyclimb_vocab::seed::user_names(std::env::var("USERNAME").ok().as_deref(), crate::sys::display_name().as_deref());
+        found.extend(skyclimb_vocab::seed::project_names(&skyclimb_vocab::seed::default_project_roots()));
+        let added = seed_words(&mut s.words, &removed, &found);
+        if added > 0 {
+            let (mut file, _) = skyclimb_ui::Settings::load(&path);
+            file.words = s.words.clone();
+            let _ = file.save(&path);
+        }
+        timing::event("words", Instant::now(), json!({ "count": s.words.len(), "seeded": added }));
+        c.words = skyclimb_vocab::Lexicon::new(&vocab_words(&s.words));
         c.ui_set = s;
     }
     if matches!(c.o.input, Input::Mic) {
@@ -1171,6 +1203,12 @@ impl Core {
         self.ui.guide = self.guide;
         self.ui.strict = self.ui_set.approvals == skyclimb_ui::settings::Approvals::Strict;
         self.ui.bypass = self.ui_set.approvals == skyclimb_ui::settings::Approvals::Bypass;
+        // The model this session runs (the menu offers the other one).
+        if self.ui.claude_model.is_empty()
+            && let BrainChoice::Claude(c) = &self.o.brain
+        {
+            self.ui.claude_model = c.model.clone();
+        }
         self.ui.stopped = self.stopped;
         self.ui.mode_pending = self.mode_pending();
         self.ui.thinking_since = if self.ui.busy && self.step.is_empty() {
@@ -1451,6 +1489,20 @@ impl Core {
             Ev::GuideTick => {}
             Ev::AppIndex(names) => {
                 timing::event("app_index", Instant::now(), json!({ "names": names.len() }));
+                if self.o.persist && self.popup.is_some() {
+                    let removed = self.ui_set.words_removed.clone();
+                    let found: Vec<skyclimb_vocab::Found> = names
+                        .iter()
+                        .filter_map(|n| skyclimb_vocab::seed::shortcut_app_name(n))
+                        .map(|name| skyclimb_vocab::Found {
+                            name,
+                            kind: skyclimb_vocab::Kind::App,
+                        })
+                        .collect();
+                    if seed_words(&mut self.ui_set.words, &removed, &found) > 0 {
+                        self.save_words();
+                    }
+                }
                 self.commands.set_index(names);
             }
             Ev::Approve { yes, id, nonce } => {
@@ -1501,6 +1553,7 @@ impl Core {
             Ev::EnrolReady(n, r) => self.on_enrol_ready(n, r),
             Ev::Dismiss => self.error = None,
             Ev::Stricter => self.stricter(),
+            Ev::UseModel(m) => self.do_ctl(Ctl::UseModel(m)),
             Ev::Quit => {}
         }
     }
@@ -1521,9 +1574,11 @@ impl Core {
         }
         self.poll_pending(now);
         self.housekeeping(now);
-        if self.first_run_note && self.primed && self.listening {
-            self.first_run_note = false;
-            self.set_status("Pick a reply voice in Settings, Voice, or say \u{201c}next voice\u{201d}");
+        if self.primed
+            && self.listening
+            && let Some(line) = self.first_run_note.take()
+        {
+            self.set_status(line);
         }
         if !self.listening {
             self.maybe_unload();
@@ -2040,6 +2095,26 @@ impl Core {
                     self.ui.bypass = s.approvals == skyclimb_ui::settings::Approvals::Bypass;
                 }
                 F::ListenMode | F::WakePhrase | F::WakeSensitivity => self.set_wake(&s),
+                F::Words => self.words = skyclimb_vocab::Lexicon::new(&vocab_words(&s.words)),
+                // The pop-up's own: applied at once.
+                F::Perceive => self.o.perceive = s.perceive,
+                F::UnloadAfter => {
+                    self.o.unload_after = (s.unload_after_secs > 0).then(|| Duration::from_secs(s.unload_after_secs as u64));
+                }
+                // Engine toggles apply to the running engine at once.
+                F::Drag | F::Images | F::PasteTyping | F::Notes | F::QueueFile | F::AuditNames => {
+                    let (name, on) = match f {
+                        F::Drag => ("drag", s.drag),
+                        F::Images => ("images", s.images),
+                        F::PasteTyping => ("paste_typing", s.paste_typing),
+                        F::Notes => ("notes", s.notes),
+                        F::QueueFile => ("queue_file", s.queue_file),
+                        _ => ("audit_names", s.audit_names),
+                    };
+                    if !matches!(self.o.control, ControlChoice::None) {
+                        self.control.send(format!("option {name} {}", if on { "on" } else { "off" }));
+                    }
+                }
                 F::RecogniseVoice => {
                     // Opened again on next need (a new profile), or dropped when turned off.
                     self.voiceid = None;
@@ -2075,17 +2150,7 @@ impl Core {
             }
             A::WhatCanISay => self.do_ctl(Ctl::Help),
             A::RestartSession => {
-                if self.task_running() || self.approval.is_some() {
-                    self.set_status("Restart waits for the running task to finish");
-                } else if self.popup.is_none() || !self.o.persist {
-                    self.set_status("Quit skyclimb and start it again to apply this");
-                } else {
-                    let old: Vec<String> = std::env::args().skip(1).collect();
-                    let args = crate::startup::restart_args(&old, &self.ui_set, std::process::id());
-                    timing::event("restart_now", Instant::now(), json!({ "args": args.len() }));
-                    self.restart = Some(args);
-                    self.quit = true;
-                }
+                self.restart_now();
             }
             // Opening Windows' sound settings or Explorer is left to the user: the pop-up starts
             // no other program on its own.
@@ -2434,6 +2499,97 @@ impl Core {
         self.voice.note(&format!("This is {shown}."));
     }
 
+    /// "Restart now": the pop-up starts again with the saved settings (under `skyclimb up` the
+    /// launcher starts it; see `startup`).
+    fn restart_now(&mut self) -> bool {
+        if self.task_running() || self.approval.is_some() {
+            self.set_status("Restart waits for the running task to finish");
+            false
+        } else if self.popup.is_none() || !self.o.persist {
+            self.set_status("Quit skyclimb and start it again to apply this");
+            false
+        } else {
+            let old: Vec<String> = std::env::args().skip(1).collect();
+            let args = crate::startup::restart_args(&old, std::process::id());
+            timing::event("restart_now", Instant::now(), json!({ "args": args.len() }));
+            self.restart = Some(args);
+            self.quit = true;
+            true
+        }
+    }
+
+    /// Keeps `ui_set.words` in the settings file and rebuilds the correction list.
+    fn save_words(&mut self) {
+        self.words = skyclimb_vocab::Lexicon::new(&vocab_words(&self.ui_set.words));
+        if self.o.persist {
+            let p = skyclimb_ui::settings::default_path();
+            let (mut file, _) = skyclimb_ui::Settings::load(&p);
+            file.words = self.ui_set.words.clone();
+            let _ = file.save(&p);
+            if let Some(h) = self.popup.as_ref().and_then(|p| p.settings_window()) {
+                h.settings_changed(file);
+            }
+        }
+    }
+
+    /// "That's spelled U D A Y S I N H": the run of the last clause that sounds most like the
+    /// spelled word is saved as how that word is heard, and a request that went to the model gets
+    /// the correction too.
+    fn spell(&mut self, word: String) {
+        self.spell_wait = None;
+        let Some((last, at, to_model)) = self
+            .last_clause
+            .clone()
+            .filter(|(_, at, _)| at.elapsed() < Duration::from_secs(120))
+        else {
+            self.set_status("Say the phrase first, then \u{201c}that's spelled ...\u{201d}");
+            return;
+        };
+        // Keep the casing of an entry with the same letters ("Udaysinh" -> "UdaySinh").
+        let word = skyclimb_vocab::spell::with_known_case(&word, &vocab_words(&self.ui_set.words));
+        // The run of the last phrase that sounds like the word: how it is misheard.
+        let heard = skyclimb_vocab::spell::apply(&last, &word, None)
+            .map(|a| a.heard.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+            .filter(|r| !r.is_empty() && *r != word.to_lowercase());
+        self.ui_set.words_removed.retain(|r| !r.eq_ignore_ascii_case(&word));
+        match self.ui_set.words.iter_mut().find(|w| w.word.eq_ignore_ascii_case(&word)) {
+            Some(w) => {
+                w.word = word.clone();
+                w.auto = false;
+                if let Some(h) = &heard
+                    && !w.sounds_like.contains(h)
+                {
+                    w.sounds_like.push(h.clone());
+                    w.sounds_like.truncate(6);
+                }
+            }
+            None => self.ui_set.words.insert(
+                0,
+                skyclimb_ui::settings::Word {
+                    word: word.clone(),
+                    sounds_like: heard.iter().cloned().collect(),
+                    auto: false,
+                },
+            ),
+        }
+        self.ui_set.words.truncate(skyclimb_ui::settings::MAX_WORDS);
+        self.save_words();
+        timing::event("word_spelled", Instant::now(), json!({ "with_heard_form": heard.is_some() }));
+        let line = match &heard {
+            Some(h) => format!("Saved {word}. Next time \u{201c}{h}\u{201d} becomes {word}."),
+            None => format!("Saved {word} to my words."),
+        };
+        self.set_status(&line);
+        self.voice.note(&format!("Saved {word}."));
+        if to_model
+            && let Some(h) = heard
+            && at.elapsed() < Duration::from_secs(60)
+        {
+            let msg = format!("Correction: in what I just said, \u{201c}{h}\u{201d} is {word}.");
+            self.send_now(msg, None, Rec::default());
+        }
+    }
+
     fn set_voice(&mut self, on: bool) {
         self.voice.set_quiet(!on);
         self.set_status(if on { "Voice replies on" } else { "Voice replies off" });
@@ -2721,6 +2877,31 @@ impl Core {
 
     fn on_heard(&mut self, h: Heard) {
         let now = Instant::now();
+        // My words: names the recogniser gets wrong are rewritten before anything reads them,
+        // on the bar as well.
+        let h = match h {
+            Heard::Partial(p) if !self.words.is_empty() => Heard::Partial(self.words.correct(&p).0),
+            Heard::Clause {
+                text,
+                cut,
+                speech_end,
+                stable_ms,
+                early,
+            } if !self.words.is_empty() => {
+                let (fixed, fixes) = self.words.correct(&text);
+                if !fixes.is_empty() {
+                    timing::event("words_corrected", now, json!({ "count": fixes.len() }));
+                }
+                Heard::Clause {
+                    text: fixed,
+                    cut,
+                    speech_end,
+                    stable_ms,
+                    early,
+                }
+            }
+            h => h,
+        };
         match h {
             Heard::SpeechStart(t) => {
                 if self.utt_start.is_none() {
@@ -3178,6 +3359,44 @@ impl Core {
                 let next = (at + 1) % (self.mics.len() + 1);
                 self.pick_mic(next);
             }
+            Ctl::MyWords => match &self.popup {
+                Some(p) => {
+                    p.open_settings(Some("words".into()));
+                    self.set_status("My words: type a name, or say \u{201c}that's spelled ...\u{201d} after a phrase");
+                }
+                None => self.set_status("The settings window needs the pop-up"),
+            },
+            Ctl::Spell(Some(word)) => self.spell(word),
+            Ctl::UseModel(m) => {
+                if !self.o.persist {
+                    self.set_status("Model changes need the pop-up");
+                    return;
+                }
+                let p = skyclimb_ui::settings::default_path();
+                let (mut file, _) = skyclimb_ui::Settings::load(&p);
+                if file.claude_model == m && self.ui_set.claude_model == m {
+                    self.set_status(&format!("Already using {m}"));
+                    self.voice.note(&format!("Already using {m}."));
+                    return;
+                }
+                file.claude_model = m.to_string();
+                self.ui_set.claude_model = m.to_string();
+                let _ = file.save(&p);
+                timing::event("use_model", now, json!({ "model": m }));
+                if let Some(h) = self.popup.as_ref().and_then(|p| p.settings_window()) {
+                    h.settings_changed(file);
+                }
+                // The model is fixed for a Claude Code session: a restart applies it.
+                self.voice.note(&format!("Switching to {m}."));
+                if !self.restart_now() {
+                    self.set_status(&format!("{m} is saved; it applies after Restart now"));
+                }
+            }
+            Ctl::Spell(None) => {
+                self.spell_wait = Some(now + Duration::from_secs(15));
+                self.set_status("Spell it, letter by letter");
+                self.voice.note("Spell it.");
+            }
             Ctl::Time => {
                 let line = crate::sys::time_of_day();
                 self.set_status(&line);
@@ -3300,7 +3519,7 @@ impl Core {
             Ctl::Help => {
                 self.ui.help = true;
                 self.voice.note(
-                    "You can say stop, resume, go to sleep, turn off the microphone, use microphone two, guide mode, act mode, repeat the question, hide the bar, or quit skyclimb.",
+                    "You can say stop, resume, go to sleep, guide mode, act mode, or quit skyclimb. I can also look at your screens: say circle that logo, point at the play button, or what is that on my second screen. Say add a word to teach me a name.",
                 );
             }
             Ctl::Voice(on) => self.set_voice(on),
@@ -3959,6 +4178,33 @@ impl Core {
         };
         let gate = if addressed { None } else { self.need_address() };
         let stop_words = intent::classify(&text) == Intent::Stop;
+        // "type ..." while our settings window is in front fills its focused text field: the one
+        // case of skyclimb typing into its own window, plain text only, never through the engine.
+        if !stop_words
+            && let Some(h) = self.popup.as_ref().and_then(|p| p.settings_window()).filter(|h| h.is_foreground())
+            && let Some(rest) = settings_dictation(&text)
+        {
+            h.type_text(rest);
+            timing::event("settings_dictation", now, json!({}));
+            rec.path = "settings_type";
+            rec.done = Some(now);
+            self.finish(rec);
+            return;
+        }
+        // "Spell that", then the letters.
+        if !stop_words
+            && self.spell_wait.take().is_some_and(|t| now < t)
+            && let Some(word) = skyclimb_vocab::spelled(&text)
+        {
+            rec.path = "spelled";
+            rec.done = Some(now);
+            self.spell(word);
+            self.finish(rec);
+            return;
+        }
+        if !stop_words && phrases::control(&text).is_none() {
+            self.last_clause = Some((text.clone(), now, false));
+        }
         if let Some(why) = gate
             && self.o.instant
             && self.commands.dictating()
@@ -4452,6 +4698,11 @@ impl Core {
         self.reveal_bar();
         self.n.released += 1;
         self.last_release = Some(Instant::now());
+        if let Some(lc) = self.last_clause.as_mut()
+            && lc.1.elapsed() < Duration::from_secs(10)
+        {
+            lc.2 = true;
+        }
         self.dispatch(text, speech_end, rec, true);
     }
 
@@ -5045,6 +5296,40 @@ fn popup_ctl(a: skyclimb_intent::Control, text: &str) -> Ctl {
     }
 }
 
+/// The settings window's word list as the correction pass takes it.
+fn vocab_words(ws: &[skyclimb_ui::settings::Word]) -> Vec<skyclimb_vocab::Word> {
+    ws.iter()
+        .map(|w| skyclimb_vocab::Word::from_parts(&w.word, &w.sounds_like, w.auto))
+        .collect()
+}
+
+/// Adds names found on this computer to the list (skipping listed, removed and everyday ones);
+/// returns how many were added.
+fn seed_words(list: &mut Vec<skyclimb_ui::settings::Word>, removed: &[String], found: &[skyclimb_vocab::Found]) -> usize {
+    let mut vw = vocab_words(list);
+    let added = skyclimb_vocab::seed_found(&mut vw, removed, found);
+    for w in &vw[vw.len() - added..] {
+        list.push(skyclimb_ui::settings::Word {
+            word: w.word.clone(),
+            sounds_like: Vec::new(),
+            auto: true,
+        });
+    }
+    added
+}
+
+/// "type UdaySinh" / "write okay sky": the text to put in a settings field.
+fn settings_dictation(text: &str) -> Option<String> {
+    let t = text.trim();
+    let lower = t.to_lowercase();
+    ["type ", "write ", "enter "].iter().find_map(|p| {
+        lower
+            .starts_with(p)
+            .then(|| t[p.len()..].trim().trim_end_matches(['.', '!']).trim().to_string())
+            .filter(|r| !r.is_empty())
+    })
+}
+
 /// `text` without `phrase` at its front ("Okay sky, open Excel" gives "open Excel"); unchanged
 /// when it does not start with the phrase.
 fn strip_phrase(text: &str, phrase: &str) -> String {
@@ -5124,6 +5409,29 @@ pub fn play_samples(audio: &[f32], tx: &Sender<Ev>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn my_words_from_the_settings_correct_what_was_heard() {
+        let ws = vec![skyclimb_ui::settings::Word {
+            word: "UdaySinh".into(),
+            sounds_like: vec![],
+            auto: false,
+        }];
+        let lex = skyclimb_vocab::Lexicon::new(&vocab_words(&ws));
+        assert_eq!(lex.correct("search up uday singh").0, "search up UdaySinh");
+        assert_eq!(lex.correct("what day is it today").0, "what day is it today");
+        // "That's spelled U D A Y S I N H" keeps the listed casing.
+        let w = skyclimb_vocab::spelled("U D A Y S I N H").unwrap();
+        assert_eq!(skyclimb_vocab::spell::with_known_case(&w, &vocab_words(&ws)), "UdaySinh");
+    }
+
+    #[test]
+    fn dictation_for_a_settings_field_keeps_the_words_as_said() {
+        assert_eq!(settings_dictation("Type UdaySinh."), Some("UdaySinh".into()));
+        assert_eq!(settings_dictation("write okay sky"), Some("okay sky".into()));
+        assert_eq!(settings_dictation("type"), None);
+        assert_eq!(settings_dictation("open settings"), None);
+    }
 
     #[test]
     fn only_a_question_said_to_the_end_takes_a_spoken_answer() {

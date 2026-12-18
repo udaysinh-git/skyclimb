@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// The format written by this build.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 macro_rules! str_enum {
     ($(#[$m:meta])* $name:ident { $($var:ident = $s:literal),+ $(,)? } default $def:ident) => {
@@ -121,6 +121,43 @@ impl<'de> Deserialize<'de> for MicChoice {
     }
 }
 
+/// One entry of "My words": how it is written, and what the recogniser tends to make of it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Word {
+    pub word: String,
+    /// Spoken or misheard forms ("uday singh", "today sing").
+    pub sounds_like: Vec<String>,
+    /// Added from this computer (user name, apps, project folders), not typed by the user.
+    pub auto: bool,
+}
+
+/// Most words kept; the list goes to the model with every session.
+pub const MAX_WORDS: usize = 300;
+
+/// A typed entry: "UdaySinh" or "UdaySinh = uday singh, today sing".
+pub fn parse_word_entry(s: &str) -> Option<Word> {
+    let (w, rest) = match s.split_once('=') {
+        Some((w, r)) => (w, r),
+        None => (s, ""),
+    };
+    let word: String = w.split_whitespace().collect::<Vec<_>>().join(" ");
+    if word.is_empty() || word.chars().count() > 40 || !word.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    let sounds_like = rest
+        .split([',', ';'])
+        .map(|v| v.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
+        .filter(|v| !v.is_empty() && v.chars().count() <= 40)
+        .take(6)
+        .collect();
+    Some(Word {
+        word,
+        sounds_like,
+        auto: false,
+    })
+}
+
 /// Everything the settings window can change. Field names are the JSON keys.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -193,6 +230,15 @@ pub struct Settings {
     pub start_in: StartIn,
     pub show_bar_at_start: bool,
 
+    // My words: names and terms the recogniser gets wrong, corrected after recognition and
+    // given to the model as context.
+    pub words: Vec<Word>,
+    /// Words added from this computer that the user removed: never added again.
+    pub words_removed: Vec<String>,
+    /// Bias the recogniser to the list (beam search with hot words). Off: greedy decoding and
+    /// the correction pass did better in the measurements.
+    pub hotwords: bool,
+
     /// Keys this build does not know, kept as they were.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -221,16 +267,17 @@ impl Default for Settings {
             sound_volume: 60,
             stt: Stt::Local,
             speech_model: SpeechModel::Parakeet,
-            claude_model: "sonnet".into(),
+            claude_model: "opus".into(),
             mode: AgentMode::Act,
             perceive: true,
             unload_after_secs: 120,
             queue_file: false,
-            approvals: Approvals::Ask,
-            drag: false,
-            images: false,
-            paste_typing: false,
-            notes: false,
+            // The owner's decision: everything on, bypass included; each is a plain toggle.
+            approvals: Approvals::Bypass,
+            drag: true,
+            images: true,
+            paste_typing: true,
+            notes: true,
             unpaired_control: false,
             audit_names: false,
             pointer: Pointer::Fast,
@@ -247,6 +294,9 @@ impl Default for Settings {
             start_with_windows: false,
             start_in: StartIn::Listening,
             show_bar_at_start: true,
+            words: Vec::new(),
+            words_removed: Vec::new(),
+            hotwords: false,
             extra: Map::new(),
         }
     }
@@ -298,29 +348,19 @@ pub enum Field {
     StartWithWindows,
     StartIn,
     ShowBarAtStart,
+    Words,
+    Hotwords,
 }
 
 impl Field {
     /// The change reaches the running session only when it restarts (Claude Code and the
-    /// engine are started with these as command-line flags).
+    /// engine are started with these as command-line flags). Drag, window pictures, paste
+    /// typing, app notes, the task file and audit names go to the running engine at once.
     pub fn needs_restart(self) -> bool {
         use Field::*;
         matches!(
             self,
-            Stt | SpeechModel
-                | ClaudeModel
-                | Mode
-                | Perceive
-                | UnloadAfter
-                | QueueFile
-                | Drag
-                | Images
-                | PasteTyping
-                | Notes
-                | UnpairedControl
-                | AuditNames
-                | Pointer
-                | PointerInCapture
+            Stt | SpeechModel | ClaudeModel | Mode | UnpairedControl | Pointer | PointerInCapture | Hotwords
         )
     }
 
@@ -371,6 +411,8 @@ impl Field {
             StartWithWindows => "start_with_windows",
             StartIn => "start_in",
             ShowBarAtStart => "show_bar_at_start",
+            Words => "words",
+            Hotwords => "hotwords",
         }
     }
 }
@@ -442,6 +484,9 @@ impl Settings {
         if from < 2 {
             migrate_v1(&mut map);
         }
+        if from < 3 {
+            migrate_v2(&mut map);
+        }
         // Start from the defaults and take each key that parses in its place.
         let Value::Object(mut base) = serde_json::to_value(Settings::default()).unwrap_or(Value::Null) else {
             return Settings::default();
@@ -468,12 +513,12 @@ impl Settings {
         s
     }
 
-    /// Clamps numbers into range. The approvals level is kept as chosen. The other engine
-    /// options that loosen safety are dropped: any program of this user can write the file,
-    /// so they count only when turned on with the code in the settings window, for the session
-    /// that "Restart now" starts.
+    /// Clamps numbers into range. Every option is kept as saved (the owner's decision: plain
+    /// toggles, no code); only voice recognition needs an enrolled voice.
     pub fn sanitize(&mut self) {
-        self.drop_loosening();
+        if self.recognise_voice && !voice_enrolled() {
+            self.recognise_voice = false;
+        }
         if !self.speech_rate.is_finite() {
             self.speech_rate = 1.0;
         }
@@ -497,7 +542,7 @@ impl Settings {
         }
         self.wake_phrase = self.wake_phrase.trim().chars().take(40).collect();
         if self.claude_model.trim().is_empty() {
-            self.claude_model = "sonnet".into();
+            self.claude_model = "opus".into();
         }
         for h in [&mut self.hotkey_talk, &mut self.hotkey_type, &mut self.hotkey_stop] {
             if h.eq_ignore_ascii_case("none") {
@@ -518,6 +563,15 @@ impl Settings {
         if self.hotkey_stop.is_empty() {
             self.hotkey_stop = d.hotkey_stop;
         }
+        let mut seen = std::collections::HashSet::new();
+        self.words.retain_mut(|w| {
+            w.word = w.word.split_whitespace().collect::<Vec<_>>().join(" ");
+            w.sounds_like.retain(|v| !v.trim().is_empty() && v.chars().count() <= 40);
+            w.sounds_like.truncate(6);
+            !w.word.is_empty() && w.word.chars().count() <= 40 && seen.insert(w.word.to_lowercase())
+        });
+        self.words.truncate(MAX_WORDS);
+        self.words_removed.truncate(MAX_WORDS);
     }
 
     /// Turns off what loosens safety (see `sanitize`).
@@ -612,12 +666,24 @@ pub const ALL_FIELDS: &[Field] = {
         StartWithWindows,
         StartIn,
         ShowBarAtStart,
+        Words,
+        Hotwords,
     ]
 };
 
 /// Version 1 is the layout sketched in the UI spec before the settings window existed:
 /// `speak` for replies, `listening` for the mode with "open-mic" and "wake-phrase", `rate`,
 /// and a `hotkeys` object.
+/// Version 3: everything on by default and Opus as the model, applied once to an older file
+/// (the user turns things down afterwards and that choice is kept).
+fn migrate_v2(map: &mut Map<String, Value>) {
+    for k in ["drag", "images", "paste_typing", "notes", "perceive"] {
+        map.insert(k.into(), Value::Bool(true));
+    }
+    map.insert("approvals".into(), Value::String("bypass".into()));
+    map.insert("claude_model".into(), Value::String("opus".into()));
+}
+
 fn migrate_v1(map: &mut Map<String, Value>) {
     let mut rename = |old: &str, new: &str| {
         if let Some(v) = map.remove(old)
@@ -672,8 +738,11 @@ mod tests {
         assert_eq!(s.auto_sleep_min, 0);
         assert!(!s.address_word_only);
         assert_eq!(s.start_in, StartIn::Listening);
-        assert_eq!(s.approvals, Approvals::Ask);
-        assert!(!s.drag && !s.images && !s.paste_typing && !s.notes && !s.unpaired_control);
+        // The owner's decision: everything on, bypass included, Opus as the model.
+        assert_eq!(s.approvals, Approvals::Bypass);
+        assert!(s.drag && s.images && s.paste_typing && s.notes && s.perceive);
+        assert!(!s.unpaired_control && !s.queue_file);
+        assert_eq!(s.claude_model, "opus");
     }
 
     #[test]
@@ -698,7 +767,7 @@ mod tests {
         assert!(!p.with_extension("json.tmp").exists());
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.contains("\"future_thing\""));
-        assert!(text.contains("\"version\": 2"));
+        assert!(text.contains("\"version\": 3"));
     }
 
     #[test]
@@ -717,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn bypass_is_kept_and_other_loosening_is_not() {
+    fn options_are_kept_as_saved_and_old_files_move_to_everything_on() {
         // The owner's decision: the approvals level is remembered across restarts, bypass too.
         let p = tmp("bypass");
         let s = Settings {
@@ -726,15 +795,23 @@ mod tests {
         };
         s.save(&p).unwrap();
         assert!(std::fs::read_to_string(&p).unwrap().contains("\"approvals\": \"bypass\""));
+        // A version 3 file is read as saved: turned off stays off, turned on stays on.
         let (s, _) = Settings::from_json(
-            r#"{"version":2,"drag":true,"images":true,"paste_typing":true,"notes":true,"unpaired_control":true,"queue_file":true}"#,
+            r#"{"version":3,"drag":false,"images":true,"paste_typing":false,"notes":true,"unpaired_control":true,"queue_file":true,"approvals":"strict","claude_model":"sonnet"}"#,
         )
         .unwrap();
-        assert!(!s.drag && !s.images && !s.paste_typing && !s.notes && !s.unpaired_control && !s.queue_file);
-        let (s, _) = Settings::from_json(r#"{"version":2,"approvals":"bypass"}"#).unwrap();
-        assert_eq!(s.approvals, Approvals::Bypass);
-        let (s, _) = Settings::from_json(r#"{"version":2,"approvals":"strict"}"#).unwrap();
+        assert!(!s.drag && s.images && !s.paste_typing && s.notes && s.unpaired_control && s.queue_file);
         assert_eq!(s.approvals, Approvals::Strict);
+        assert_eq!(s.claude_model, "sonnet");
+        // An older file moves once to everything on, bypass and Opus.
+        let (s, r) =
+            Settings::from_json(r#"{"version":2,"approvals":"strict","drag":false,"claude_model":"sonnet","sounds":false}"#).unwrap();
+        assert_eq!(r.from_version, 2);
+        assert_eq!(s.version, 3);
+        assert_eq!(s.approvals, Approvals::Bypass);
+        assert!(s.drag && s.images && s.paste_typing && s.notes);
+        assert_eq!(s.claude_model, "opus");
+        assert!(!s.sounds, "other choices are kept");
     }
 
     #[test]
@@ -783,6 +860,24 @@ mod tests {
     }
 
     #[test]
+    fn word_entries_parse_and_are_kept_tidy() {
+        let w = parse_word_entry("  UdaySinh = uday singh, Today Sing ;  ").unwrap();
+        assert_eq!(w.word, "UdaySinh");
+        assert_eq!(w.sounds_like, vec!["uday singh", "today sing"]);
+        assert!(!w.auto);
+        assert_eq!(parse_word_entry("skyclimb").unwrap().sounds_like, Vec::<String>::new());
+        assert!(parse_word_entry("  = x").is_none());
+        assert!(parse_word_entry("!!").is_none());
+        let (s, _) = Settings::from_json(
+            r#"{"version":2,"words":[{"word":" VS   Code "},{"word":"vs code"},{"word":""},{"word":"Rahul","sounds_like":["","rahool"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(s.words.len(), 2);
+        assert_eq!(s.words[0].word, "VS Code");
+        assert_eq!(s.words[1].sounds_like, vec!["rahool"]);
+    }
+
+    #[test]
     fn newer_file_keeps_its_version() {
         let (s, _) = Settings::from_json(r#"{"version":7,"new_key":"v"}"#).unwrap();
         assert_eq!(s.version, 7);
@@ -793,10 +888,18 @@ mod tests {
     fn diff_names_changed_fields() {
         let a = Settings::default();
         let mut b = a.clone();
-        b.drag = true;
+        b.drag = false;
         b.replies = Replies::Off;
         assert_eq!(a.diff(&b), vec![Field::Replies, Field::Drag]);
-        assert!(Field::Drag.needs_restart() && !Field::Replies.needs_restart());
+        let mut c = a.clone();
+        c.words.push(Word {
+            word: "UdaySinh".into(),
+            ..Default::default()
+        });
+        assert_eq!(a.diff(&c), vec![Field::Words]);
+        assert!(!Field::Words.needs_restart());
+        assert!(Field::Pointer.needs_restart() && !Field::Replies.needs_restart());
+        assert!(!Field::Drag.needs_restart() && !Field::Images.needs_restart());
         let v = serde_json::to_value(&a).unwrap();
         for f in ALL_FIELDS {
             assert!(v.get(f.key()).is_some(), "{}", f.key());

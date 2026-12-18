@@ -288,10 +288,16 @@ impl Row {
     }
 }
 
-/// Between scenarios: an approval still open from the last one is denied (so the next answer cannot
-/// land on it) and the core gets a moment.
-fn settle(tx: &Sender<Ev>, obs: &mut Obs) {
+/// Before each scenario: an approval still open from the last one is denied (so the next answer cannot
+/// land on it), a guide still running is stopped, and the test window is put back as it starts (menus
+/// and dialogs closed, status, Subject and Notes as at start; `test-probe reset`), so no scenario sees
+/// what the one before left (the guide once left the Export dialog open under "what is this").
+fn fresh(tx: &Sender<Ev>, obs: &mut Obs, sky: &Path, pid: u32, link: &mut crate::control::Pipe) {
     let _ = tx.send(Ev::ApproveAny(false));
+    let _ = crate::control::Link::send(link, "guide stop");
+    if let Err(e) = probe(sky, pid, &["reset"]) {
+        println!("test window reset failed: {e}");
+    }
     std::thread::sleep(Duration::from_millis(500));
     obs.drain();
 }
@@ -427,6 +433,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let mut rows = Vec::new();
 
         // (a) One spoken multi-step task, done in one batch.
+        fresh(&tx, &mut obs, &sky, tw.pid, &mut link);
         if want("batch") {
             let from = obs.log.len();
             let mut r = Row {
@@ -446,7 +453,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             rows.push(r);
         }
 
-        settle(&tx, &mut obs);
+        fresh(&tx, &mut obs, &sky, tw.pid, &mut link);
         // (b) Approval: "send it", the question, "yes send it".
         if want("approval") {
             let from = obs.log.len();
@@ -489,7 +496,87 @@ pub fn run(args: &[String]) -> Result<(), String> {
             rows.push(r);
         }
 
-        settle(&tx, &mut obs);
+        fresh(&tx, &mut obs, &sky, tw.pid, &mut link);
+        // (d) "what is this" with the test point on Send.
+        if want("point") {
+            let from = obs.log.len();
+            let mut r = Row {
+                name: "d point",
+                ..Row::default()
+            };
+            let (x, y) = probe(&sky, tw.pid, &["center", "Send"])?
+                .split_once(' ')
+                .and_then(|(x, y)| Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?)))
+                .ok_or("no Send button")?;
+            crate::control::Link::send(&mut link, &format!("testpoint {x} {y} {}", tw.pid))?;
+            let end = timing::ms(feeder.say(&clip(WHAT)?));
+            let te = obs.wait(from, Duration::from_secs(60), |n, v| {
+                n == "turn_end" && !v["cancelled"].as_bool().unwrap_or(false)
+            });
+            // The answer is spoken right after the turn ends.
+            if let Some(i) = te {
+                obs.wait(i, Duration::from_secs(2), |n, _| n == "say");
+            }
+            let ev = obs.since(from).to_vec();
+            let pointed = ev.iter().find(|(n, _, _)| n == "pointed").map(|(_, _, v)| s(v, "text"));
+            let reply = te.map(|i| s(&obs.log[i].2, "reply")).unwrap_or_default();
+            let spoken = ev.iter().any(|(n, _, v)| n == "say" && !s(v, "text").is_empty());
+            r.done_ms = te.map(|i| obs.log[i].1 - end);
+            r.fill(&ev, end);
+            r.ok = pointed.as_deref().is_some_and(|p| p.contains("Send")) && reply.to_lowercase().contains("send") && spoken;
+            r.notes
+                .push(format!("engine pointed at {pointed:?}; reply {reply:?}; spoken {spoken}"));
+            rows.push(r);
+        }
+
+        fresh(&tx, &mut obs, &sky, tw.pid, &mut link);
+        // (e) A long task, stopped by voice while the model works on it.
+        if want("stop") {
+            let from = obs.log.len();
+            let mut r = Row {
+                name: "e stop",
+                ..Row::default()
+            };
+            let before = state(&sky, tw.pid)["notes"].clone();
+            let end = timing::ms(feeder.say(&clip(LONG)?));
+            obs.wait(from, Duration::from_secs(20), |n, _| n == "sent");
+            std::thread::sleep(Duration::from_millis(1200));
+            let stop_end = timing::ms(feeder.say(&clip(STOP)?));
+            let st = obs.wait(from, Duration::from_secs(10), |n, _| n == "interrupt_sent" || n == "stop_local");
+            let cancelled = obs.wait(from, Duration::from_secs(20), |n, v| {
+                n == "turn_end" && v["cancelled"] == json!(true)
+            });
+            std::thread::sleep(Duration::from_secs(4));
+            let after = state(&sky, tw.pid)["notes"].clone();
+            r.done_ms = st.map(|i| obs.log[i].1 - stop_end);
+            r.fill(obs.since(from), end);
+            r.ok = st.is_some() && cancelled.is_some() && before == after;
+            r.notes.push(format!(
+                "stop handled {} ms after \"stop\" ended; turn cancelled {}; notes unchanged 4 s later {}",
+                r.done_ms.map_or("-".into(), |v| format!("{v:.0}")),
+                cancelled.is_some(),
+                before == after
+            ));
+            rows.push(r);
+        }
+        fresh(&tx, &mut obs, &sky, tw.pid, &mut link);
+        // (g) Resume by voice with the two digits shown on the bar (fixed to 47 in this run).
+        if want("resume") || want("stop") {
+            let from = obs.log.len();
+            let mut r = Row {
+                name: "g resume",
+                ..Row::default()
+            };
+            let end = timing::ms(feeder.say(&clip(RESUME)?));
+            let u = obs.wait(from, Duration::from_secs(8), |n, v| n == "utterance" && s(v, "path") == "resume");
+            let status = crate::control::Link::send(&mut link, "status").unwrap_or_default();
+            r.done_ms = u.map(|i| obs.log[i].1 - end);
+            r.fill(obs.since(from), end);
+            r.ok = u.is_some() && !status.contains("stopped g");
+            r.notes.push(format!("engine status after: {status:?}"));
+            rows.push(r);
+        }
+        fresh(&tx, &mut obs, &sky, tw.pid, &mut link);
         // (c) Guide: the model starts it; the simulated user follows, asks why, goes back, asks for a
         // repeat and has the last step done for them.
         if want("guide") {
@@ -507,7 +594,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let mut finished = false;
             while t.elapsed() < Duration::from_secs(150) && !finished {
                 let Some(i) = obs.wait(cursor, Duration::from_secs(40), |n, v| {
-                    n == "guide_event" && matches!(s(v, "event").as_str(), "step" | "finished" | "stopped")
+                    n == "guide_event" && matches!(s(v, "event").as_str(), "step" | "finished" | "stopped" | "failed")
                 }) else {
                     r.notes.push("no further guide event within 40 s".into());
                     break;
@@ -520,8 +607,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         finished = true;
                         continue;
                     }
-                    "stopped" => {
-                        r.notes.push(format!("guide stopped: {}", s(&v, "text")));
+                    "stopped" | "failed" => {
+                        r.notes.push(format!("guide {}: {}", s(&v, "event"), s(&v, "text")));
                         break;
                     }
                     _ => {}
@@ -595,6 +682,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 }
             }
             let done = until_state(&sky, tw.pid, Duration::from_secs(10), |st| st["status"] == json!("Exported PDF"));
+            // What the engine told the model on the way: real names of guessed controls, lists or menus
+            // to open first, missing controls, the watchdog.
+            let told: Vec<String> = obs
+                .since(from)
+                .iter()
+                .filter(|(n, _, v)| {
+                    n == "guide_event" && matches!(s(v, "event").as_str(), "renamed" | "via" | "missing" | "stuck" | "wrong" | "jumped")
+                })
+                .map(|(_, _, v)| format!("{}: {}", s(v, "event"), s(v, "text")))
+                .collect();
+            r.notes.extend(told);
             let spoke_ends = obs.since(from).iter().filter(|(n, _, _)| n == "spoke_end").count();
             r.done_ms = done.map(|d| d - end);
             r.fill(obs.since(from), end);
@@ -613,88 +711,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let st = crate::control::Link::send(&mut link, "status").unwrap_or_default();
             println!("after the guide: engine {st:?}");
         }
-
-        settle(&tx, &mut obs);
-        // (d) "what is this" with the test point on Send.
-        if want("point") {
-            let from = obs.log.len();
-            let mut r = Row {
-                name: "d point",
-                ..Row::default()
-            };
-            let (x, y) = probe(&sky, tw.pid, &["center", "Send"])?
-                .split_once(' ')
-                .and_then(|(x, y)| Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?)))
-                .ok_or("no Send button")?;
-            crate::control::Link::send(&mut link, &format!("testpoint {x} {y} {}", tw.pid))?;
-            let end = timing::ms(feeder.say(&clip(WHAT)?));
-            let te = obs.wait(from, Duration::from_secs(60), |n, v| {
-                n == "turn_end" && !v["cancelled"].as_bool().unwrap_or(false)
-            });
-            // The answer is spoken right after the turn ends.
-            if let Some(i) = te {
-                obs.wait(i, Duration::from_secs(2), |n, _| n == "say");
-            }
-            let ev = obs.since(from).to_vec();
-            let pointed = ev.iter().find(|(n, _, _)| n == "pointed").map(|(_, _, v)| s(v, "text"));
-            let reply = te.map(|i| s(&obs.log[i].2, "reply")).unwrap_or_default();
-            let spoken = ev.iter().any(|(n, _, v)| n == "say" && !s(v, "text").is_empty());
-            r.done_ms = te.map(|i| obs.log[i].1 - end);
-            r.fill(&ev, end);
-            r.ok = pointed.as_deref().is_some_and(|p| p.contains("Send")) && reply.to_lowercase().contains("send") && spoken;
-            r.notes
-                .push(format!("engine pointed at {pointed:?}; reply {reply:?}; spoken {spoken}"));
-            rows.push(r);
-        }
-
-        settle(&tx, &mut obs);
-        // (e) A long task, stopped by voice while the model works on it.
-        if want("stop") {
-            let from = obs.log.len();
-            let mut r = Row {
-                name: "e stop",
-                ..Row::default()
-            };
-            let before = state(&sky, tw.pid)["notes"].clone();
-            let end = timing::ms(feeder.say(&clip(LONG)?));
-            obs.wait(from, Duration::from_secs(20), |n, _| n == "sent");
-            std::thread::sleep(Duration::from_millis(1200));
-            let stop_end = timing::ms(feeder.say(&clip(STOP)?));
-            let st = obs.wait(from, Duration::from_secs(10), |n, _| n == "interrupt_sent" || n == "stop_local");
-            let cancelled = obs.wait(from, Duration::from_secs(20), |n, v| {
-                n == "turn_end" && v["cancelled"] == json!(true)
-            });
-            std::thread::sleep(Duration::from_secs(4));
-            let after = state(&sky, tw.pid)["notes"].clone();
-            r.done_ms = st.map(|i| obs.log[i].1 - stop_end);
-            r.fill(obs.since(from), end);
-            r.ok = st.is_some() && cancelled.is_some() && before == after;
-            r.notes.push(format!(
-                "stop handled {} ms after \"stop\" ended; turn cancelled {}; notes unchanged 4 s later {}",
-                r.done_ms.map_or("-".into(), |v| format!("{v:.0}")),
-                cancelled.is_some(),
-                before == after
-            ));
-            rows.push(r);
-        }
-        settle(&tx, &mut obs);
-        // (g) Resume by voice with the two digits shown on the bar (fixed to 47 in this run).
-        if want("resume") || want("stop") {
-            let from = obs.log.len();
-            let mut r = Row {
-                name: "g resume",
-                ..Row::default()
-            };
-            let end = timing::ms(feeder.say(&clip(RESUME)?));
-            let u = obs.wait(from, Duration::from_secs(8), |n, v| n == "utterance" && s(v, "path") == "resume");
-            let status = crate::control::Link::send(&mut link, "status").unwrap_or_default();
-            r.done_ms = u.map(|i| obs.log[i].1 - end);
-            r.fill(obs.since(from), end);
-            r.ok = u.is_some() && !status.contains("stopped g");
-            r.notes.push(format!("engine status after: {status:?}"));
-            rows.push(r);
-        }
-        settle(&tx, &mut obs);
+        fresh(&tx, &mut obs, &sky, tw.pid, &mut link);
         // The instant scenarios act on the window in front: bring our test window forward for them
         // (only our own window), and give the previous one back afterwards.
         let prev_fg = crate::sys::foreground();
@@ -738,7 +755,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(800));
             rows.push(r);
         }
-        settle(&tx, &mut obs);
+        fresh(&tx, &mut obs, &sky, tw.pid, &mut link);
         // (i) "show numbers for buttons", then "click one": the engine's voice operation clicks the
         // control tagged 1 through the normal act path.
         if want("numbers") {
@@ -775,7 +792,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(400));
             rows.push(r);
         }
-        settle(&tx, &mut obs);
+        fresh(&tx, &mut obs, &sky, tw.pid, &mut link);
         // (j) Dictation into the notes field, "scratch that" removes exactly the last phrase.
         if want("dictation") {
             let from = obs.log.len();
@@ -853,7 +870,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 let _ = ops::focus(prev_fg);
             }
         }
-        settle(&tx, &mut obs);
+        fresh(&tx, &mut obs, &sky, tw.pid, &mut link);
         // (f) An instant command goes straight to the engine's pipe with no model turn, through the
         // normal act path on the foreground window. When the test window is in front it scrolls
         // there; when another window is, the engine's test-run guard refuses without acting.

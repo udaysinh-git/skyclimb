@@ -49,6 +49,8 @@ mod scene;
 mod sys;
 mod text;
 pub mod tokens;
+#[cfg(test)]
+mod vision_shots;
 
 pub use dwtext::{font_family, set_font_family};
 pub use tokens::Tokens;
@@ -216,6 +218,8 @@ pub enum Corner {
     TopRight,
     BottomLeft,
     BottomRight,
+    /// Centred on the rect: a numbered marker on a point (the rect may be empty).
+    Center,
 }
 
 impl FromStr for Corner {
@@ -226,7 +230,10 @@ impl FromStr for Corner {
             "top_right" => Ok(Corner::TopRight),
             "bottom_left" => Ok(Corner::BottomLeft),
             "bottom_right" => Ok(Corner::BottomRight),
-            _ => Err(format!("unknown corner: {s} (top_left, top_right, bottom_left, bottom_right)")),
+            "center" | "centre" => Ok(Corner::Center),
+            _ => Err(format!(
+                "unknown corner: {s} (top_left, top_right, bottom_left, bottom_right, center)"
+            )),
         }
     }
 }
@@ -1032,6 +1039,18 @@ impl Overlay {
                 n,
                 rect,
                 corner: Corner::TopLeft,
+            },
+            opts,
+        )
+    }
+
+    /// Numbered marker centred on the point (x, y).
+    pub fn marker(&self, n: u32, x: i32, y: i32, opts: AnnotOptions) -> Result<AnnotId> {
+        self.annotate(
+            Shape::Badge {
+                n,
+                rect: Rect::from_xywh(x, y, 0, 0),
+                corner: Corner::Center,
             },
             opts,
         )

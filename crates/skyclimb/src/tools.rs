@@ -1,4 +1,5 @@
-//! `desk` (windows and apps, through skyclimb-winops) and `draw` (marks, through marks.rs) on the engine.
+//! `desk` (windows and apps, through skyclimb-winops) and `draw` (marks, through marks.rs, on a window
+//! or on a picture `cN`) on the engine.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -481,6 +482,12 @@ impl Engine {
             }
             return Ok(out);
         }
+        // On a picture (cN): coordinates are the picture's pixels.
+        if crate::extras::vision::capture_ref(window).is_some() {
+            out.push_str(&self.draw_on_picture(window, marks_json)?);
+            let _ = writeln!(out, "{} ms", t0.elapsed().as_millis());
+            return Ok(out);
+        }
         let specs: Vec<marks::Spec> = marks_json
             .iter()
             .enumerate()
@@ -576,6 +583,19 @@ impl Engine {
         out.push_str(&self.marks.add(ov, h, resolved, refs)?);
         let _ = writeln!(out, "{} ms", t0.elapsed().as_millis());
         Ok(out)
+    }
+
+    /// `draw` on capture `cap`: marks placed by picture pixels, mapped to the screen. On a window
+    /// picture they follow the window; on a display picture they stay where they are.
+    fn draw_on_picture(&mut self, cap: &str, marks_json: &[Value]) -> Result<String, String> {
+        let c = crate::extras::vision::lookup(cap)?;
+        if c.hwnd != 0 && !win32::is_window(c.hwnd) {
+            return Err(format!("the window in c{} is gone", c.id));
+        }
+        let specs = crate::extras::vision::place_marks(&c, marks_json)?;
+        let ov = self.pointer.annotations();
+        self.marks
+            .add(ov, c.hwnd, specs.into_iter().map(|s| (s, None)).collect(), HashMap::new())
     }
 }
 

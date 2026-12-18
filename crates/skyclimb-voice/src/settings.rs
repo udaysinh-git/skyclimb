@@ -76,12 +76,28 @@ fn read(name: &str) -> Option<Value> {
     serde_json::from_str(&s).ok()
 }
 
+/// Writes `v`'s keys into the file, keeping every other key in it: `settings.json` is shared
+/// with the settings window, whose fields (approvals, words, voice...) must survive a change
+/// made here.
 fn write(name: &str, v: &Value) {
     let d = dir();
     let _ = std::fs::create_dir_all(&d);
+    let merged = merge(read(name), v);
     let tmp = d.join(format!("{name}.tmp"));
-    if std::fs::write(&tmp, serde_json::to_string_pretty(v).unwrap_or_default()).is_ok() {
+    if std::fs::write(&tmp, serde_json::to_string_pretty(&merged).unwrap_or_default()).is_ok() {
         let _ = std::fs::rename(&tmp, d.join(name));
+    }
+}
+
+fn merge(old: Option<Value>, new: &Value) -> Value {
+    match (old, new) {
+        (Some(Value::Object(mut o)), Value::Object(n)) => {
+            for (k, v) in n {
+                o.insert(k.clone(), v.clone());
+            }
+            Value::Object(o)
+        }
+        _ => new.clone(),
     }
 }
 
@@ -199,5 +215,14 @@ mod tests {
         assert_eq!(settings_from(&json!({ "font": "system" })).font, None);
         assert_eq!(settings_from(&json!({ "font": "  " })).font, None);
         assert_eq!(settings_from(&json!({})).font_smoothing, None);
+    }
+
+    #[test]
+    fn saving_keeps_the_settings_windows_keys() {
+        let old = json!({ "approvals": "bypass", "words": [{ "word": "UdaySinh" }], "sounds": true });
+        let m = merge(Some(old), &json!({ "sounds": false, "mic": "default" }));
+        assert_eq!(m["approvals"], "bypass");
+        assert_eq!(m["words"][0]["word"], "UdaySinh");
+        assert_eq!(m["sounds"], false);
     }
 }

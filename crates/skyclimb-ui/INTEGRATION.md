@@ -88,14 +88,17 @@ tool-window filter does not hide it. The engine must refuse every target that be
 
 The window already:
 
-- answers only to hardware input (`window::real_input`, the same test as the pop-up). Posted,
-  sent and `SendInput` messages, and input carrying skyclimb's 0x5C1B signature, are dropped.
-  Press and release must be real and on the same control; typed characters need a real key
-  press behind each one;
+- takes clicks only from hardware (`window::real_input`, the same test as the pop-up). Posted,
+  sent and `SendInput` clicks, and input carrying skyclimb's 0x5C1B signature, are dropped.
+  Press and release must be real and on the same control;
+- takes keys that came through the input queue and are not skyclimb's own
+  (`window::key_input_ok`): keyboards, key remappers, IMEs and Windows voice typing inject keys,
+  so a hardware-only test turned real typing away. Each typed character needs an accepted key
+  press behind it;
+- takes the user's spoken `type ...` from the pop-up (`handle.type_text`) into its focused text
+  field while it is the foreground window;
 - exposes no UI Automation patterns (no child windows, no providers);
-- is excluded from capture (`WDA_EXCLUDEFROMCAPTURE`), so the confirm code never appears in a
-  snapshot image.
+- is excluded from capture (`WDA_EXCLUDEFROMCAPTURE`).
 
-Loosening changes (approvals toward bypass, drag, window pictures, paste typing, notes,
-unpaired control) open an inline confirm row with three random digits from the system
-generator. The user types them or says them. A code lasts two minutes or three tries.
+Every option is a plain toggle (the owner's decision): no confirm codes. The file is read as
+saved; a version 2 file moves once to everything on, bypass and Opus.

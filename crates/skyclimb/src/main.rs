@@ -59,7 +59,7 @@ usage:
                  [--approvals ask|bypass|strict] [--mode act|guide] [--preview on|off]
                  [--stop-key CHORD] [--quiet-ms N] [--control-pipe NAME] [--test-control]
                  [--in-process] [--standby on|off] [--paste-typing on] [--notes on]
-                 [--queue-file on] [--audit-names on] [--images on] [--unpaired-control on] [--drag on]
+                 [--queue-file on] [--audit-names on] [--images off] [--unpaired-control on] [--drag on]
                                   MCP server over stdio (--log: timings only, to runs/)
                                   UI Automation runs in a worker process that is killed and replaced
                                   when a call hangs (--standby on keeps a warm spare, default off);
@@ -72,11 +72,11 @@ usage:
                                   clipboard (other programs can read it meanwhile); --notes on:
                                   snapshots end with the app's saved notes; --queue-file on: spoken
                                   tasks are kept in queue.json; --audit-names on: the approval log
-                                  records element names; --images on: snapshot image works (never
-                                  for a window with a password field); --unpaired-control on: an
+                                  records element names; --images off: no snapshot image (on by
+                                  default; never of a window with a password field); --unpaired-control on: an
                                   engine with no pairing secret takes every pipe message (otherwise
                                   only stop and status); --drag on: the drag step works (both ends
-                                  are checked like clicks). All seven are off by default.
+                                  are checked like clicks). The other six are off by default.
                                   --test-control exists only in builds with the test-control feature
   skyclimb mcp-check [--only calc,charmap,testwin,features,hang,extras,guide,safety] [--baseline <old skyclimb.exe>] [--notepad]
                     [--pointer off,instant,fast] [--gap-ms N] [--in-process]
@@ -172,7 +172,8 @@ fn serve_opts(a: &Args) -> Result<serve::ServeOpts, String> {
     notes::AUTO.store(on_off(a, "--notes")?, Relaxed);
     queue::PERSIST.store(on_off(a, "--queue-file")?, Relaxed);
     approve::AUDIT_NAMES.store(on_off(a, "--audit-names")?, Relaxed);
-    extras::IMAGES.store(on_off(a, "--images")?, Relaxed);
+    // Pictures are on unless the user starts the engine with `--images off`.
+    extras::IMAGES.store(a.value("--images").is_none() || on_off(a, "--images")?, Relaxed);
     keys::DRAG.store(on_off(a, "--drag")?, Relaxed);
     // Bypass covers drag and paste typing; leaving it puts the flags' own values back.
     keys::bypass_extras(approvals == approve::Mode::Bypass);
@@ -369,6 +370,7 @@ fn run() -> Result<(), String> {
     match cmd.as_str() {
         "up" => launcher::up(&a.0),
         "doctor" => launcher::doctor(&a.0),
+        "restart-check" => launcher::restart_check(),
         "dpi-check" => check::dpi_run(),
         "guide-demo" => check::guide_demo(),
         "test-probe" => check::test_probe(&a.0),

@@ -359,6 +359,7 @@ pub fn build_avoiding(shape: &Shape, look: &Look, mons: &[MonitorInfo], text: &m
                 Corner::TopRight => (r, t, 1.0, -1.0),
                 Corner::BottomLeft => (l, b, -1.0, 1.0),
                 Corner::BottomRight => (r, b, 1.0, 1.0),
+                Corner::Center => ((l + r) * 0.5, (t + b) * 0.5, 0.0, 0.0),
             };
             let s = scale_at(mons, (cx, cy));
             f.scale = s;
@@ -1200,6 +1201,23 @@ mod tests {
         let b = sc.facts.text_box.unwrap();
         assert!(b.l < r.right && b.r > r.right && b.t < r.top && b.b > r.top, "{b:?}");
         assert_eq!(b.h(), 33);
+    }
+
+    #[test]
+    fn a_marker_is_centred_on_its_point() {
+        let mons = two();
+        let sc = build(
+            &Shape::Badge {
+                n: 3,
+                rect: Rect::from_xywh(700, 500, 0, 0),
+                corner: Corner::Center,
+            },
+            &look(),
+            &mons,
+            &mut FakeText,
+        );
+        let b = sc.facts.text_box.unwrap();
+        assert!(((b.l + b.r) / 2 - 700).abs() <= 1 && ((b.t + b.b) / 2 - 500).abs() <= 1, "{b:?}");
     }
 
     #[test]

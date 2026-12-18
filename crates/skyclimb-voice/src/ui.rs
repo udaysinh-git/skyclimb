@@ -135,6 +135,8 @@ pub struct UiState {
     /// The text box has the keyboard.
     pub typing: bool,
     pub typed: String,
+    /// The Claude model in use ("opus", "sonnet"); empty hides the model lines of the menu.
+    pub claude_model: String,
 }
 
 impl UiState {
@@ -182,6 +184,9 @@ pub enum MenuCmd {
     Settings,
     Help,
     Stricter,
+    /// Switch the Claude model (next session).
+    UseSonnet,
+    UseOpus,
     Quit,
 }
 
@@ -222,10 +227,10 @@ impl Hit {
 }
 
 /// UI-thread state that shapes the frame.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct View {
     pub hover: Option<Hit>,
-    /// The pointer is over the window (controls showing).
+    /// The pointer dwelt on the bar: the extra controls (microphone list, mode, type) show.
     pub inside: bool,
     pub panel: Panel,
     pub align: HAlign,
@@ -234,10 +239,132 @@ pub struct View {
     /// The approval buttons have been on screen for the arming delay.
     pub armed: bool,
     pub resume_armed: bool,
-    /// Size animation: 0 just started, 1 done. With `from` the pill size it grows from.
+    /// Not read by [`layout`]: `geom` and `expand` carry the motion now. Kept so views built by
+    /// hand elsewhere still compile.
     pub grow: f32,
-    pub from: Option<(f32, f32)>,
     pub dragging: bool,
+    /// The control the mouse button went down on: painted pressed.
+    pub pressed: Option<Hit>,
+    /// The geometry to draw (held while the pointer is near, or easing). None: the one the
+    /// state asks for, from [`geom`].
+    pub geom: Option<Geom>,
+    /// How far out the extra controls are, 0 to 1, already eased. None: all or nothing, by the
+    /// geometry.
+    pub expand: Option<f32>,
+}
+
+/// The pill's geometry in logical pixels: the width of the text region, the width kept for the
+/// Stop, Resume, OK or Send buttons, and whether the extra controls are out. Everything a button
+/// rectangle depends on is in here, so holding it holds every button still.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Geom {
+    pub text_w: f32,
+    pub slot_w: f32,
+    pub extras: bool,
+}
+
+/// How long the pointer rests on the pill before the extra controls come out.
+pub const DWELL: Duration = Duration::from_millis(120);
+/// How long the pointer is away from the padded area before they go back.
+pub const LEAVE: Duration = Duration::from_millis(600);
+/// The padded area around the pill, logical pixels: while the pointer is in it nothing on the
+/// bar moves or changes size.
+pub const NEAR: f32 = 24.0;
+/// Every size change eases over this long (cubic ease out).
+pub const EASE: Duration = Duration::from_millis(140);
+
+/// Hover intent: the extra controls open after a short rest on the pill, never on a pass over
+/// it, and close only after the pointer has been away from the padded area for a while.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Intent {
+    #[default]
+    Out,
+    /// On the pill since then, not yet open.
+    Dwell(Instant),
+    Open,
+    /// Open, and outside the padded area since then.
+    Leaving(Instant),
+}
+
+impl Intent {
+    /// The next state. `on`: the pointer is on the pill; `near`: it is inside the padded area;
+    /// `leave`: how long away closes it; `can_open`: hover expansion is on.
+    pub fn step(self, now: Instant, on: bool, near: bool, leave: Duration, can_open: bool) -> Intent {
+        let near = near || on;
+        match self {
+            Intent::Out if on && can_open => Intent::Dwell(now),
+            Intent::Out => Intent::Out,
+            Intent::Dwell(_) if !on || !can_open => Intent::Out,
+            Intent::Dwell(t) if now.saturating_duration_since(t) >= DWELL => Intent::Open,
+            Intent::Dwell(t) => Intent::Dwell(t),
+            Intent::Open | Intent::Leaving(_) if near => Intent::Open,
+            Intent::Open => Intent::Leaving(now),
+            Intent::Leaving(t) if now.saturating_duration_since(t) >= leave => Intent::Out,
+            Intent::Leaving(t) => Intent::Leaving(t),
+        }
+    }
+
+    /// The extra controls are out.
+    pub fn open(self) -> bool {
+        matches!(self, Intent::Open | Intent::Leaving(_))
+    }
+}
+
+/// Holds and eases the geometry. While `frozen` (the pointer near the pill, a button held) the
+/// geometry the state asks for is ignored, except that the extra controls may come out; when it
+/// thaws, the bar eases to what the state asks for.
+#[derive(Clone, Debug, Default)]
+pub struct Settle {
+    target: Option<Geom>,
+    /// What was drawn when the last change began: geometry, extras fraction, start.
+    from: Option<(Geom, f32, Instant)>,
+}
+
+impl Settle {
+    /// The geometry and eased extras fraction to draw now, and whether an animation runs.
+    pub fn step(&mut self, want: Geom, frozen: bool, now: Instant) -> (Geom, f32, bool) {
+        let next = match self.target {
+            Some(c) if frozen => Geom {
+                extras: c.extras || want.extras,
+                ..c
+            },
+            _ => want,
+        };
+        if self.target.is_some_and(|c| c != next) {
+            let (g, e, _) = self.drawn(now);
+            self.from = Some((g, e, now));
+        }
+        self.target = Some(next);
+        let d = self.drawn(now);
+        if !d.2 {
+            self.from = None;
+        }
+        d
+    }
+
+    /// Drop the held geometry: the next step jumps straight to what the state asks for.
+    pub fn reset(&mut self) {
+        *self = Settle::default();
+    }
+
+    fn drawn(&self, now: Instant) -> (Geom, f32, bool) {
+        let t = self.target.unwrap_or_default();
+        let te = if t.extras { 1.0 } else { 0.0 };
+        match self.from {
+            Some((g, e, s)) => {
+                let p = (now.saturating_duration_since(s).as_secs_f32() / EASE.as_secs_f32()).clamp(0.0, 1.0);
+                let q = 1.0 - (1.0 - p).powi(3);
+                let lerp = |a: f32, b: f32| a + (b - a) * q;
+                let g = Geom {
+                    text_w: lerp(g.text_w, t.text_w),
+                    slot_w: lerp(g.slot_w, t.slot_w),
+                    extras: t.extras,
+                };
+                (g, lerp(e, te), p < 1.0)
+            }
+            None => (t, te, false),
+        }
+    }
 }
 
 /// Colours (section 4.3 of the UI spec).
@@ -313,7 +440,7 @@ pub enum Icon {
     Radio(bool),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Shadow(Rect, f32, f32, f32, f32),
     Fill(Rect, f32, Rgba),
@@ -337,11 +464,14 @@ pub enum Op {
 }
 
 /// One rendered window: its size, the pill inside it, the controls and the drawing.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Frame {
     pub w: f32,
     pub h: f32,
+    /// The pill as drawn (core plus the extra controls as far as they are out).
     pub pill: Rect,
+    /// The fixed part of the pill (mic, text, slot, menu button); the anchor is on it.
+    pub core: Rect,
     #[cfg_attr(not(test), allow(dead_code))]
     pub card: Option<Rect>,
     pub hits: Vec<(Rect, Hit)>,
@@ -359,7 +489,15 @@ impl Frame {
         self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
     }
 
-    #[cfg(test)]
+    /// The pill and any open panel or card: where the pointer counts as on the bar.
+    pub fn zone(&self) -> Rect {
+        self.hits
+            .iter()
+            .filter(|(_, h)| *h == Hit::Panel)
+            .fold(self.pill, |z, (r, _)| z.union(r))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn rect_of(&self, h: Hit) -> Option<Rect> {
         self.hits.iter().find(|(_, x)| *x == h).map(|(r, _)| *r)
     }
@@ -550,33 +688,49 @@ pub fn line(st: &UiState, now: Instant) -> Line {
     l
 }
 
-/// A short line about the control under the pointer, with its hotkey.
-fn hover_hint(h: Hit, st: &UiState) -> Option<String> {
-    let key = |k: &str| if k.is_empty() { String::new() } else { format!("  {k}") };
+/// A short line about the control under the pointer: with its hotkey, and without it for when
+/// that does not fit the text region.
+fn hover_hint(h: Hit, st: &UiState) -> Option<(String, String)> {
+    let with = |s: &str, k: &str| {
+        let long = if k.is_empty() { s.to_string() } else { format!("{s}  {k}") };
+        (long, s.to_string())
+    };
     Some(match h {
         Hit::Mic => match st.listen {
-            Listen::Listening => format!("Go to sleep{}", key(&st.hint)),
-            Listen::Asleep => format!("Start listening{}", key(&st.hint)),
-            Listen::MicOff => format!("Turn the mic on{}", key(&st.hint)),
+            Listen::Listening => with("Go to sleep", &st.hint),
+            Listen::Asleep => with("Start listening", &st.hint),
+            Listen::MicOff => with("Turn the mic on", &st.hint),
         },
-        Hit::MicArrow => "Choose a microphone".into(),
-        Hit::Type => format!("Type a request{}", key(&st.type_key)),
-        Hit::Mode => {
-            if st.guide {
-                "Guide mode: click for act mode".into()
-            } else {
-                "Act mode: click for guide mode".into()
-            }
-        }
-        Hit::More => "More".into(),
-        Hit::Stop => format!("Stop{}", key(&st.stop_key)),
-        Hit::Resume => "Let it act again".into(),
+        Hit::MicArrow => with("Choose a microphone", ""),
+        Hit::Type => with("Type a request", &st.type_key),
+        Hit::Mode if st.guide => with("Guide mode. Click for act", ""),
+        Hit::Mode => with("Act mode. Click for guide", ""),
+        Hit::More => with("More", ""),
+        Hit::Stop => with("Stop", &st.stop_key),
+        Hit::Resume => with("Let it act again", ""),
         _ => return None,
     })
 }
 
 const SHADOW_BLUR: f32 = 16.0;
 const SHADOW_DY: f32 = 4.0;
+/// Pill height, logical pixels: the same collapsed and expanded, so nothing moves up or down.
+const PILL_H: f32 = 40.0;
+/// The hit target of every control on the pill, logical pixels: icon controls are this square,
+/// text buttons this tall.
+pub const TARGET: f32 = 32.0;
+/// Between the pill edge and its controls.
+const EDGE: f32 = 4.0;
+const GAP: f32 = 8.0;
+/// Between neighbouring controls.
+const SEP: f32 = 4.0;
+/// The text region: its least width at rest, its width while anything runs or is said, and
+/// while typing. Text that does not fit is cut with an ellipsis inside it.
+const TEXT_REST: f32 = 160.0;
+const TEXT_BUSY: f32 = 320.0;
+const TEXT_TYPING: f32 = 360.0;
+/// The level meter at the start of the text region.
+const BARS: f32 = 18.0;
 
 struct B<'a> {
     k: f32,
@@ -604,46 +758,70 @@ impl B<'_> {
             clip,
         });
     }
-    /// A text button: returns its width.
+    /// A text button: `r` is the hit target, the face is drawn 2 logical pixels in from its top
+    /// and bottom.
     #[allow(clippy::too_many_arguments)]
     fn button(&mut self, r: Rect, label: &str, icon: Option<Icon>, primary: bool, hit: Hit, view: &View, text: &mut dyn Text, alpha: f32) {
         let th = *self.th;
         let hover = view.hover == Some(hit);
+        let pressed = view.pressed == Some(hit);
         let fill = if primary {
-            th.text.alpha(if hover { 0.88 } else { 1.0 })
+            th.text.alpha(if pressed {
+                0.7
+            } else if hover {
+                0.86
+            } else {
+                1.0
+            })
+        } else if pressed {
+            th.text2.alpha(0.5)
         } else if hover {
             th.line
         } else {
             th.surface2
         };
         let ink = if primary { th.surface } else { th.text };
-        self.ops.push(Op::Fill(r, self.s(6.0), fill.alpha(alpha)));
+        let inset = self.s(2.0);
+        let face = Rect::new(r.x, r.y + inset, r.w, r.h - 2.0 * inset);
+        self.ops.push(Op::Fill(face, self.s(6.0), fill.alpha(alpha)));
         let px = 13.0 * self.k;
         let tw = text.measure(label, px, true);
         let iw = if icon.is_some() { self.s(16.0) } else { 0.0 };
         let gap = if icon.is_some() && !label.is_empty() { self.s(6.0) } else { 0.0 };
-        let mut x = r.cx() - (iw + gap + tw) / 2.0;
+        let mut x = face.cx() - (iw + gap + tw) / 2.0;
         if let Some(i) = icon {
-            let ir = Rect::new(x, r.cy() - iw / 2.0, iw, iw);
+            let ir = Rect::new(x, face.cy() - iw / 2.0, iw, iw);
             self.ops.push(Op::Icon(i, ir, ink.alpha(alpha), self.k));
             x += iw + gap;
         }
-        self.text(x, r.cy(), label, 13.0, true, ink.alpha(alpha), (r.x, r.right()));
+        self.text(x, face.cy(), label, 13.0, true, ink.alpha(alpha), (r.x, r.right()));
         self.hits.push((r, hit));
     }
-    fn icon_button(&mut self, r: Rect, icon: Icon, hit: Hit, view: &View, alpha: f32) {
+    /// A round icon control filling its target. `lit`: its panel is open. `size`: the icon,
+    /// logical pixels.
+    #[allow(clippy::too_many_arguments)]
+    fn icon_button(&mut self, r: Rect, icon: Icon, size: f32, hit: Hit, view: &View, lit: bool, ink: Rgba, alpha: f32, live: bool) {
         let th = *self.th;
-        if view.hover == Some(hit) {
-            self.ops.push(Op::Fill(r, r.h / 2.0, th.surface2.alpha(alpha)));
+        let fill = if view.pressed == Some(hit) {
+            Some(th.text2.alpha(0.45))
+        } else if view.hover == Some(hit) || lit {
+            Some(th.surface2)
+        } else {
+            None
+        };
+        if let Some(c) = fill {
+            self.ops.push(Op::Fill(r, r.h.min(r.w) / 2.0, c.alpha(alpha)));
         }
-        let s = self.s(16.0);
+        let s = self.s(size);
         self.ops.push(Op::Icon(
             icon,
             Rect::new(r.cx() - s / 2.0, r.cy() - s / 2.0, s, s),
-            th.text.alpha(alpha),
+            ink.alpha(alpha),
             self.k,
         ));
-        self.hits.push((r, hit));
+        if live {
+            self.hits.push((r, hit));
+        }
     }
 }
 
@@ -664,7 +842,90 @@ fn mic_icon(l: Listen) -> Icon {
     }
 }
 
+/// Something runs, waits or is being said: the extra controls stay in.
+fn busy_like(st: &UiState) -> bool {
+    st.busy || st.card.is_some() || st.stopped.is_some() || st.error.is_some() || !st.partial.is_empty()
+}
+
+fn mode_label(st: &UiState) -> &'static str {
+    if st.guide { "Guide" } else { "Act" }
+}
+
+/// The level meter shows: the microphone is open and listening.
+fn bars_on(st: &UiState) -> bool {
+    st.listen == Listen::Listening && !st.typing && st.capturing
+}
+
+/// The buttons in the slot left of the menu button, left to right.
+fn slot_hits(st: &UiState, now: Instant) -> Vec<Hit> {
+    if st.typing { vec![Hit::Send] } else { line(st, now).buttons }
+}
+
+/// Small steady marks at the right of the text: bypass (always while it is on), then the queue.
+fn marks(st: &UiState) -> String {
+    let mut m: Vec<String> = Vec::new();
+    if st.bypass {
+        m.push("bypass".into());
+    }
+    if st.queued > 0 && !st.typing {
+        m.push(format!("{} queued", st.queued));
+    }
+    m.join(" \u{b7} ")
+}
+
+/// A control's width, logical pixels (at least the target size).
+fn ctl_w(h: Hit, st: &UiState, k: f32, t: &mut dyn Text) -> f32 {
+    match h {
+        Hit::Stop | Hit::Resume | Hit::Dismiss => {
+            let (l, i, _) = button_label(h);
+            let w = t.measure(l, 13.0 * k, true) / k + if i.is_some() { 22.0 } else { 0.0 } + 24.0;
+            w.max(if h == Hit::Dismiss { 48.0 } else { 72.0 }).ceil()
+        }
+        Hit::Mode => (t.measure(mode_label(st), 12.0 * k, true) / k + 20.0).max(TARGET).ceil(),
+        _ => TARGET,
+    }
+}
+
+/// The geometry this state asks for. `open`: the extra controls are wanted (the pointer dwelt on
+/// the bar, or a panel is open); they come out only while nothing runs.
+pub fn geom(st: &UiState, open: bool, k: f32, text: &mut dyn Text, now: Instant) -> Geom {
+    let hits = slot_hits(st, now);
+    let slot_w = if hits.is_empty() {
+        0.0
+    } else {
+        hits.iter().map(|h| ctl_w(*h, st, k, text)).sum::<f32>() + 6.0 * (hits.len() - 1) as f32
+    };
+    let quiet = !busy_like(st) && !st.typing && st.notice.is_empty() && !st.confirm_quit && !st.mode_pending;
+    let text_w = if st.typing {
+        TEXT_TYPING
+    } else if quiet {
+        let mut n = text.measure(&line(st, now).text, 13.0 * k, false) / k;
+        if bars_on(st) {
+            n += BARS + GAP;
+        }
+        let m = marks(st);
+        if !m.is_empty() {
+            n += text.measure(&m, 12.0 * k, false) / k + GAP;
+        }
+        n.ceil().clamp(TEXT_REST, TEXT_BUSY)
+    } else {
+        TEXT_BUSY
+    };
+    Geom {
+        text_w,
+        slot_w,
+        extras: open && !st.typing && !busy_like(st),
+    }
+}
+
 /// Lays out the window for this state at scale `k` (1.0 = 96 dpi).
+///
+/// The pill is a fixed core, left to right: the mic button, the text region, the slot for Stop,
+/// Resume, OK or Send, and the menu button. Its size comes from the [`Geom`] only, so with the
+/// geometry held no button rectangle moves, whatever the text or state does. The extra controls
+/// (microphone list, mode, type) sit outside the core and grow away from it: to the right, or to
+/// the left for a bar placed at the right. The anchor is on the core, so the core stays where it
+/// is on screen when they come out.
 pub fn layout(st: &UiState, view: &View, k: f32, th: &Theme, text: &mut dyn Text, now: Instant) -> Frame {
     let mut b = B {
         k,
@@ -674,94 +935,44 @@ pub fn layout(st: &UiState, view: &View, k: f32, th: &Theme, text: &mut dyn Text
     };
     let pad = b.s(SHADOW_BLUR + 6.0);
     let ln = line(st, now);
-    let busy_like = st.busy || st.card.is_some() || st.stopped.is_some() || st.error.is_some() || !st.partial.is_empty();
-    let expanded = view.inside || view.panel != Panel::None || st.typing || busy_like || view.dragging;
-    let ph = if expanded { b.s(40.0) } else { b.s(32.0) };
-    let mic_d = if expanded { b.s(28.0) } else { b.s(24.0) };
-    let edge = (ph - mic_d) / 2.0;
-    let gap = b.s(8.0);
+    let g = view
+        .geom
+        .unwrap_or_else(|| geom(st, view.inside || view.panel != Panel::None, k, text, now));
+    let expand = view.expand.unwrap_or(if g.extras { 1.0 } else { 0.0 }).clamp(0.0, 1.0);
+    let ph = b.s(PILL_H);
+    let tg = b.s(TARGET);
+    let edge = b.s(EDGE);
+    let gap = b.s(GAP);
+    let sep = b.s(SEP);
     let body_px = 13.0 * k;
 
-    // Widths of the parts, left to right.
-    let arrow_w = if expanded { b.s(16.0) } else { 0.0 };
-    let bars_w = if st.listen == Listen::Listening && !st.typing && st.capturing {
-        b.s(18.0)
-    } else {
-        0.0
-    };
-    let max_w = if st.typing { b.s(480.0) } else { b.s(560.0) };
-    let right_controls: Vec<Hit> = if st.typing {
-        vec![Hit::Send]
-    } else {
-        let mut v = ln.buttons.clone();
-        if expanded && !busy_like {
-            v.extend([Hit::Mode, Hit::Type, Hit::More]);
-        } else if expanded {
-            v.push(Hit::More);
-        }
-        v
-    };
-    let mode_label = if st.guide { "Guide" } else { "Act" };
-    let ctl_w = |h: Hit, t: &mut dyn Text| -> f32 {
-        match h {
-            Hit::Stop | Hit::Resume | Hit::Dismiss => {
-                let (l, i, _) = button_label(h);
-                let w = t.measure(l, body_px, true) + if i.is_some() { 22.0 * k } else { 0.0 } + 24.0 * k;
-                w.max(if h == Hit::Dismiss { 48.0 * k } else { 72.0 * k }).round()
-            }
-            Hit::Mode => (t.measure(mode_label, 12.0 * k, true) + 20.0 * k).round(),
-            _ => (28.0 * k).round(),
-        }
-    };
-    let ctl_widths: Vec<f32> = right_controls.iter().map(|h| ctl_w(*h, text)).collect();
-    let ctls_total: f32 = ctl_widths.iter().sum::<f32>() + b.s(6.0) * ctl_widths.len().saturating_sub(1) as f32;
-    // Small steady marks at the right of the text: bypass (always while it is on), then the queue.
-    let queued = {
-        let mut m: Vec<String> = Vec::new();
-        if st.bypass {
-            m.push("bypass".into());
-        }
-        if st.queued > 0 && !st.typing {
-            m.push(format!("{} queued", st.queued));
-        }
-        m.join(" · ")
-    };
-    let queued_w = if queued.is_empty() {
-        0.0
-    } else {
-        text.measure(&queued, 12.0 * k, false) + gap
-    };
+    // The slot: its buttons right aligned against the menu button. A button that needs more room
+    // than the held slot takes it from the text region, never from the pill's size.
+    let slot = slot_hits(st, now);
+    let slot_ws: Vec<f32> = slot.iter().map(|h| b.s(ctl_w(*h, st, k, text))).collect();
+    let need = slot_ws.iter().sum::<f32>() + b.s(6.0) * slot_ws.len().saturating_sub(1) as f32;
+    let text_w = b.s(g.text_w);
+    let slot_w = b.s(g.slot_w);
+    let slot_eff = slot_w.max(need);
+    let text_eff = (text_w - (slot_eff - slot_w)).max(b.s(20.0));
+    let core_w = edge + tg + gap + text_eff + gap + slot_eff + edge + tg + edge;
 
-    // The text: hover hint, typed text, or the state line.
-    let hover_text = if expanded && !st.typing && st.partial.is_empty() && st.card.is_none() && st.error.is_none() {
-        view.hover.and_then(|h| hover_hint(h, st))
-    } else {
-        None
-    };
-    let (shown, tail, muted) = if st.typing {
-        if st.typed.is_empty() {
-            ("Type a request. Enter sends, Esc closes".to_string(), false, true)
-        } else {
-            (format!("{}|", st.typed), true, false)
-        }
-    } else if let Some(h) = &hover_text {
-        (h.clone(), false, true)
-    } else {
-        (ln.text.clone(), ln.tail, ln.muted)
-    };
-    let lead = edge + mic_d + arrow_w + if bars_w > 0.0 { gap + bars_w } else { 0.0 } + gap;
-    let trail = if right_controls.is_empty() {
-        b.s(14.0)
-    } else {
-        b.s(12.0) + ctls_total + edge
-    };
-    let natural = text.measure(&shown, body_px, false);
-    let min_text = if expanded { b.s(150.0) } else { 0.0 };
-    let want = lead + natural.max(min_text) + queued_w + trail;
-    let pw = want.clamp(if expanded { b.s(300.0) } else { b.s(96.0) }, max_w).round();
-    let text_max = (pw - lead - trail - queued_w).max(b.s(20.0));
+    // The extra controls.
+    let mode_w = b.s(ctl_w(Hit::Mode, st, k, text));
+    let ext_w = tg + sep + mode_w + sep + tg + edge;
+    let grow_right = view.align != HAlign::Right;
 
-    // Panels.
+    // Placed first with the core's top left at (0, 0), then moved into the window.
+    let core0 = Rect::new(0.0, 0.0, core_w, ph);
+    let ext0 = if grow_right {
+        Rect::new(core_w, 0.0, ext_w, ph)
+    } else {
+        Rect::new(-ext_w, 0.0, ext_w, ph)
+    };
+    let out = expand > 0.0;
+    let full0 = if out { core0.union(&ext0) } else { core0 };
+
+    // Panels: centred on the core, or flush with its anchored side.
     let card_w = b.s(420.0);
     let panel_w = match (st.card.is_some(), view.panel, st.help) {
         (true, _, _) => Some(card_w),
@@ -770,26 +981,35 @@ pub fn layout(st: &UiState, view: &View, k: f32, th: &Theme, text: &mut dyn Text
         (_, Panel::Help, _) | (_, Panel::None, true) => Some(b.s(400.0)),
         _ => None,
     };
-    let inner_w = pw.max(panel_w.unwrap_or(0.0));
-    let w = inner_w + 2.0 * pad;
+    let panel_x0 = panel_w.map(|pw_| {
+        match view.align {
+            HAlign::Left => core0.x,
+            HAlign::Center => core0.cx() - pw_ / 2.0,
+            HAlign::Right => core0.right() - pw_,
+        }
+        .round()
+    });
+    let (mut min_x, mut max_x) = (full0.x, full0.right());
+    if let (Some(x), Some(pw_)) = (panel_x0, panel_w) {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x + pw_);
+    }
+    let dx = pad - min_x;
+    let w = max_x - min_x + 2.0 * pad;
 
     // Panel contents are laid out first at y = 0, then moved into place.
     let mut panel_ops: Vec<Op> = Vec::new();
     let mut panel_hits: Vec<(Rect, Hit)> = Vec::new();
     let mut panel_h = 0.0;
     let mut card_drawn = false;
-    if let Some(pw_) = panel_w {
+    if let (Some(pw_), Some(x0)) = (panel_w, panel_x0) {
         let mut pb = B {
             k,
             th,
             ops: Vec::new(),
             hits: Vec::new(),
         };
-        let px0 = match view.align {
-            HAlign::Left => pad,
-            HAlign::Center => pad + (inner_w - pw_) / 2.0,
-            HAlign::Right => pad + inner_w - pw_,
-        };
+        let px0 = x0 + dx;
         panel_h = if let Some(c) = &st.card {
             card_drawn = true;
             card(&mut pb, c, st, view, px0, pw_, text, now)
@@ -810,34 +1030,29 @@ pub fn layout(st: &UiState, view: &View, k: f32, th: &Theme, text: &mut dyn Text
     } else {
         (pad + if panel_h > 0.0 { panel_h + pgap } else { 0.0 }, pad)
     };
-    let pill_x = match view.align {
-        HAlign::Left => pad,
-        HAlign::Center => pad + (inner_w - pw) / 2.0,
-        HAlign::Right => pad + inner_w - pw,
+    let core = core0.moved(dx, pill_y);
+    let ext = ext0.moved(dx, pill_y);
+    let ext_drawn = (ext_w * expand).round();
+    let pill = if !out {
+        core
+    } else if grow_right {
+        Rect::new(core.x, core.y, core_w + ext_drawn, ph)
+    } else {
+        Rect::new(core.x - ext_drawn, core.y, core_w + ext_drawn, ph)
     };
-    let pill = Rect::new(pill_x, pill_y, pw, ph);
     let anchor = (
         match view.align {
-            HAlign::Left => pill.x,
-            HAlign::Center => pill.cx(),
-            HAlign::Right => pill.right(),
+            HAlign::Left => core.x,
+            HAlign::Center => core.cx(),
+            HAlign::Right => core.right(),
         },
-        if view.top { pill.y } else { pill.bottom() },
+        if view.top { core.y } else { core.bottom() },
     );
 
     // Panel shadow, surface and contents.
     let mut panel_rect = None;
-    if panel_h > 0.0 {
-        let pr = Rect::new(
-            match view.align {
-                HAlign::Left => pad,
-                HAlign::Center => pad + (inner_w - panel_w.unwrap_or(0.0)) / 2.0,
-                HAlign::Right => pad + inner_w - panel_w.unwrap_or(0.0),
-            },
-            panel_y,
-            panel_w.unwrap_or(0.0),
-            panel_h,
-        );
+    if let (true, Some(pw_), Some(x0)) = (panel_h > 0.0, panel_w, panel_x0) {
+        let pr = Rect::new(x0 + dx, panel_y, pw_, panel_h);
         panel_rect = Some(pr);
         let rad = b.s(10.0);
         b.ops.push(Op::Shadow(pr, rad, b.s(SHADOW_BLUR), b.s(SHADOW_DY), th.shadow));
@@ -853,30 +1068,10 @@ pub fn layout(st: &UiState, view: &View, k: f32, th: &Theme, text: &mut dyn Text
         }
     }
 
-    // The pill, possibly mid-way through a size change.
-    let drawn = match view.from {
-        Some((fw, fh)) if view.grow < 1.0 => {
-            let t = 1.0 - (1.0 - view.grow.clamp(0.0, 1.0)).powi(3);
-            let dw = fw + (pw - fw) * t;
-            let dh = fh + (ph - fh) * t;
-            let x = match view.align {
-                HAlign::Left => pill.x,
-                HAlign::Center => pill.cx() - dw / 2.0,
-                HAlign::Right => pill.right() - dw,
-            };
-            let y = if view.top { pill.y } else { pill.bottom() - dh };
-            Rect::new(x, y, dw, dh)
-        }
-        _ => pill,
-    };
-    let fade = if view.from.is_some() && view.grow < 1.0 {
-        view.grow.clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
+    // The pill.
     b.ops
-        .push(Op::Shadow(drawn, drawn.h / 2.0, b.s(SHADOW_BLUR), b.s(SHADOW_DY), th.shadow));
-    b.ops.push(Op::Fill(drawn, drawn.h / 2.0, th.surface));
+        .push(Op::Shadow(pill, pill.h / 2.0, b.s(SHADOW_BLUR), b.s(SHADOW_DY), th.shadow));
+    b.ops.push(Op::Fill(pill, pill.h / 2.0, th.surface));
     let edge_col = if ln.alert {
         th.live.alpha(0.8)
     } else if st.card.is_some() {
@@ -887,12 +1082,12 @@ pub fn layout(st: &UiState, view: &View, k: f32, th: &Theme, text: &mut dyn Text
         th.line
     };
     b.ops
-        .push(Op::Stroke(drawn, drawn.h / 2.0, k.max(1.0), edge_col, ln.dashed.then(|| b.s(5.0))));
+        .push(Op::Stroke(pill, pill.h / 2.0, k.max(1.0), edge_col, ln.dashed.then(|| b.s(5.0))));
     b.hits.push((pill, Hit::Body));
-    let clip = (drawn.x + edge, drawn.right() - edge);
 
-    // Mic button.
-    let mic = Rect::new(pill.x + edge, pill.y + edge, mic_d, mic_d);
+    // Mic button: the whole target is live, the face is 2 logical pixels in.
+    let mic = Rect::new(core.x + edge, core.y + edge, tg, tg);
+    let face = mic.inset(b.s(2.0));
     let (mic_fill, mic_ink) = match (st.listen, ln.alert) {
         (_, true) => (th.live.alpha(0.16), th.live),
         (Listen::Listening, _) if st.capturing => (th.live, Rgba::hex(0xFFFFFF)),
@@ -901,49 +1096,46 @@ pub fn layout(st: &UiState, view: &View, k: f32, th: &Theme, text: &mut dyn Text
         (Listen::MicOff, _) => (th.surface2, th.text2),
     };
     let mic_hover = view.hover == Some(Hit::Mic);
+    let mic_pressed = view.pressed == Some(Hit::Mic);
     b.ops.push(Op::Fill(
-        mic,
-        mic_d / 2.0,
-        if mic_hover && mic_fill.3 == 0.0 { th.surface2 } else { mic_fill },
+        face,
+        face.h / 2.0,
+        if (mic_hover || mic_pressed) && mic_fill.3 == 0.0 {
+            th.surface2
+        } else {
+            mic_fill
+        },
     ));
     if st.listen == Listen::Asleep {
-        b.ops.push(Op::Stroke(mic, mic_d / 2.0, (1.5 * k).max(1.0), th.asleep, None));
+        b.ops.push(Op::Stroke(face, face.h / 2.0, (1.5 * k).max(1.0), th.asleep, None));
     }
-    if mic_hover && mic_fill.3 > 0.0 {
+    if mic_pressed {
+        b.ops.push(Op::Fill(face, face.h / 2.0, Rgba(0.0, 0.0, 0.0, 0.28)));
+    } else if mic_hover && mic_fill.3 > 0.0 {
         b.ops
-            .push(Op::Fill(mic, mic_d / 2.0, Rgba(1.0, 1.0, 1.0, if th.dark { 0.10 } else { 0.0 })));
+            .push(Op::Fill(face, face.h / 2.0, Rgba(1.0, 1.0, 1.0, if th.dark { 0.12 } else { 0.0 })));
         b.ops
-            .push(Op::Fill(mic, mic_d / 2.0, Rgba(0.0, 0.0, 0.0, if th.dark { 0.0 } else { 0.08 })));
+            .push(Op::Fill(face, face.h / 2.0, Rgba(0.0, 0.0, 0.0, if th.dark { 0.0 } else { 0.10 })));
     }
     let is = b.s(16.0);
     let icon = if ln.alert { Icon::Alert } else { mic_icon(st.listen) };
     b.ops.push(Op::Icon(
         icon,
-        Rect::new(mic.cx() - is / 2.0, mic.cy() - is / 2.0, is, is),
+        Rect::new(face.cx() - is / 2.0, face.cy() - is / 2.0, is, is),
         mic_ink,
         k,
     ));
     b.hits.push((mic, Hit::Mic));
-    let mut x = mic.right();
-    if arrow_w > 0.0 {
-        let ar = Rect::new(x, pill.y + edge, arrow_w, mic_d);
-        if view.hover == Some(Hit::MicArrow) || view.panel == Panel::Mics {
-            b.ops.push(Op::Fill(ar.inset(b.s(1.0)), b.s(6.0), th.surface2.alpha(fade)));
-        }
-        let cs = b.s(10.0);
-        let chev = if view.top { Icon::Chevron } else { Icon::ChevronUp };
-        b.ops.push(Op::Icon(
-            chev,
-            Rect::new(ar.cx() - cs / 2.0, ar.cy() - cs / 2.0, cs, cs),
-            th.text2.alpha(fade),
-            k,
-        ));
-        b.hits.push((ar, Hit::MicArrow));
-        x = ar.right();
-    }
-    if bars_w > 0.0 {
-        x += gap;
-        let br = Rect::new(x, pill.cy() - b.s(8.0), bars_w, b.s(16.0));
+
+    // The text region: level meter, text, marks.
+    let tx0 = mic.right() + gap;
+    let tend = tx0 + text_eff;
+    let mut x = tx0;
+    // When a held region is narrow (a Stop button came in while the pointer was near), the
+    // words come first: the meter and the marks give way.
+    let roomy = text_eff >= b.s(140.0);
+    if bars_on(st) && roomy {
+        let br = Rect::new(x, core.cy() - b.s(8.0), b.s(BARS), b.s(16.0));
         let col = if st.hearing { th.live } else { th.text2 };
         b.ops.push(Op::Bars {
             r: br,
@@ -951,102 +1143,282 @@ pub fn layout(st: &UiState, view: &View, k: f32, th: &Theme, text: &mut dyn Text
             col,
             dim: th.text2.alpha(0.55),
         });
-        x = br.right();
+        x = br.right() + gap;
     }
-    x += gap;
-
-    // Text.
-    let fitted = if tail {
-        fit_tail(text, &shown, body_px, false, text_max)
+    // The bypass mark always stays.
+    let mk = if roomy {
+        marks(st)
+    } else if st.bypass {
+        "bypass".to_string()
     } else {
-        fit_end(text, &shown, body_px, false, text_max)
+        String::new()
     };
-    let col = if ln.alert && hover_text.is_none() && !st.typing {
+    let mut tlim = tend;
+    if !mk.is_empty() {
+        let mw = text.measure(&mk, 12.0 * k, false);
+        let mx = (tend - mw).max(x);
+        b.text(mx, core.cy(), &mk, 12.0, false, th.text2, (mx, tend));
+        tlim = mx - gap;
+    }
+    let room = (tlim - x).max(0.0);
+    let hint = if !st.typing && st.partial.is_empty() && st.card.is_none() && st.error.is_none() {
+        view.hover.and_then(|h| hover_hint(h, st))
+    } else {
+        None
+    };
+    let hinted = hint.is_some();
+    let (shown, tail, muted) = if st.typing {
+        if st.typed.is_empty() {
+            ("Type a request. Enter sends, Esc closes".to_string(), false, true)
+        } else {
+            (format!("{}|", st.typed), true, false)
+        }
+    } else if let Some((long, short)) = hint {
+        let s = if text.measure(&long, body_px, false) <= room { long } else { short };
+        (s, false, true)
+    } else {
+        (ln.text.clone(), ln.tail, ln.muted)
+    };
+    let fitted = if tail {
+        fit_tail(text, &shown, body_px, false, room)
+    } else {
+        fit_end(text, &shown, body_px, false, room)
+    };
+    let col = if ln.alert && !hinted && !st.typing {
         th.text
     } else if muted {
         th.text2
     } else {
         th.text
     };
-    b.text(
-        x,
-        pill.cy(),
-        &fitted,
-        13.0,
-        false,
-        col,
-        (clip.0, clip.1.min(x + text_max + b.s(2.0))),
-    );
-    if st.typing {
-        let tr = Rect::new(x, pill.y, text_max, ph);
-        b.hits.push((tr, Hit::Body));
-    }
-    let mut x = x + text_max;
-    if !queued.is_empty() {
-        x += gap;
-        b.text(x, pill.cy(), &queued, 12.0, false, th.text2, clip);
-        x += queued_w - gap;
-    }
-    // Right controls, right aligned.
-    let mut cx = pill.right() - edge - ctls_total;
-    let _ = x;
-    for (h, cw) in right_controls.iter().zip(ctl_widths) {
-        let alpha = if matches!(h, Hit::Mode | Hit::Type | Hit::More) {
-            fade
-        } else {
-            1.0
-        };
+    b.text(x, core.cy(), &fitted, 13.0, false, col, (x, tlim.max(x)));
+
+    // The slot, then the menu button at the core's end.
+    let more = Rect::new(core.right() - edge - tg, core.y + edge, tg, tg);
+    let mut cx = more.x - edge - need;
+    for (h, cw) in slot.iter().zip(slot_ws) {
+        let r = Rect::new(cx, core.y + edge, cw, tg);
         match h {
             Hit::Stop | Hit::Resume | Hit::Dismiss => {
-                let r = Rect::new(cx, pill.cy() - b.s(14.0), cw, b.s(28.0));
                 let (label, icon, primary) = button_label(*h);
                 let armed = *h != Hit::Resume || view.resume_armed;
-                b.button(r, label, icon, primary, *h, view, text, if armed { alpha } else { alpha * 0.45 });
+                b.button(r, label, icon, primary, *h, view, text, if armed { 1.0 } else { 0.45 });
             }
-            Hit::Mode => {
-                let r = Rect::new(cx, pill.cy() - b.s(12.0), cw, b.s(24.0));
-                let hover = view.hover == Some(Hit::Mode);
-                b.ops
-                    .push(Op::Fill(r, r.h / 2.0, if hover { th.line } else { th.surface2 }.alpha(alpha)));
-                let tw = text.measure(mode_label, 12.0 * k, true);
-                b.text(
-                    r.cx() - tw / 2.0,
-                    r.cy(),
-                    mode_label,
-                    12.0,
-                    true,
-                    th.text.alpha(alpha),
-                    (r.x, r.right()),
-                );
-                b.hits.push((r, Hit::Mode));
-            }
-            Hit::Type => {
-                let r = Rect::new(cx, pill.cy() - b.s(14.0), cw, b.s(28.0));
-                b.icon_button(r, Icon::Keyboard, Hit::Type, view, alpha);
-            }
-            Hit::More => {
-                let r = Rect::new(cx, pill.cy() - b.s(14.0), cw, b.s(28.0));
-                b.icon_button(r, Icon::Dots, Hit::More, view, alpha);
-            }
-            Hit::Send => {
-                let r = Rect::new(cx, pill.cy() - b.s(14.0), cw, b.s(28.0));
-                b.icon_button(r, Icon::Send, Hit::Send, view, alpha);
-            }
+            Hit::Send => b.icon_button(r, Icon::Send, 16.0, Hit::Send, view, false, th.text, 1.0, true),
             _ => {}
         }
         cx += cw + b.s(6.0);
+    }
+    b.icon_button(
+        more,
+        Icon::Dots,
+        16.0,
+        Hit::More,
+        view,
+        view.panel == Panel::Menu,
+        th.text,
+        1.0,
+        true,
+    );
+
+    // The extra controls, drawn once the pill has grown over them, live once fully out.
+    if out {
+        let live = expand >= 1.0;
+        let mut ex = if grow_right { ext.x } else { ext.x + edge };
+        let y = core.y + edge;
+        let arrow = Rect::new(ex, y, tg, tg);
+        ex = arrow.right() + sep;
+        let mode = Rect::new(ex, y, mode_w, tg);
+        ex = mode.right() + sep;
+        let typ = Rect::new(ex, y, tg, tg);
+        let inside = |r: &Rect| r.x >= pill.x - 0.5 && r.right() <= pill.right() + 0.5;
+        if inside(&arrow) {
+            let chev = if view.top { Icon::Chevron } else { Icon::ChevronUp };
+            let lit = view.panel == Panel::Mics;
+            b.icon_button(arrow, chev, 10.0, Hit::MicArrow, view, lit, th.text2, expand, live);
+        }
+        if inside(&mode) {
+            let face = Rect::new(mode.x, mode.cy() - b.s(12.0), mode.w, b.s(24.0));
+            let fill = if view.pressed == Some(Hit::Mode) {
+                th.text2.alpha(0.45)
+            } else if view.hover == Some(Hit::Mode) {
+                th.line
+            } else {
+                th.surface2
+            };
+            b.ops.push(Op::Fill(face, face.h / 2.0, fill.alpha(expand)));
+            let label = mode_label(st);
+            let tw = text.measure(label, 12.0 * k, true);
+            b.text(
+                face.cx() - tw / 2.0,
+                face.cy(),
+                label,
+                12.0,
+                true,
+                th.text.alpha(expand),
+                (face.x, face.right()),
+            );
+            if live {
+                b.hits.push((mode, Hit::Mode));
+            }
+        }
+        if inside(&typ) {
+            b.icon_button(typ, Icon::Keyboard, 16.0, Hit::Type, view, false, th.text, expand, live);
+        }
     }
     Frame {
         w: w.round(),
         h: h.round(),
         pill,
+        core,
         card: if card_drawn { panel_rect } else { None },
         hits: b.hits,
         ops: b.ops,
         anchor,
         card_drawn,
-        resume_drawn: ln.buttons.contains(&Hit::Resume),
+        resume_drawn: slot.contains(&Hit::Resume),
     }
+}
+
+/// One frame of [`hover_sequence`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct Shot {
+    pub name: &'static str,
+    pub frame: Frame,
+    /// The window's top left on screen.
+    pub origin: (f32, f32),
+    /// The pointer on screen.
+    pub pointer: (f32, f32),
+    /// The geometry was held for this frame (pointer near, controls out, or a button down).
+    pub held: bool,
+}
+
+/// Where the scripted pointer is.
+#[derive(Clone, Copy)]
+enum Ptr {
+    Far,
+    /// Under the pill's centre, this many logical pixels below its edge.
+    Below(f32),
+    On(Hit),
+}
+
+type Change = fn(&mut UiState);
+
+/// The bar through one hover, run with the same intent, hold and layout code as the window; only
+/// the clock and the pointer are scripted. The pointer comes close, a notice arrives, it rests on
+/// the mic, the controls come out, words and states change under it, the mic is held down, the
+/// pointer leaves and the bar settles.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn hover_sequence(k: f32, th: &Theme, align: HAlign, text: &mut dyn Text) -> Vec<Shot> {
+    let t0 = Instant::now();
+    let screen = (1200.0f32, 900.0f32);
+    let mut st = UiState {
+        visible: true,
+        listen: Listen::Listening,
+        capturing: true,
+        level: 2,
+        hint: "Ctrl+Alt+Space".into(),
+        type_key: "Ctrl+Alt+T".into(),
+        stop_key: "Ctrl+Alt+Backspace".into(),
+        voice_on: true,
+        cues_on: true,
+        ..Default::default()
+    };
+    let steps: Vec<(&'static str, u64, Ptr, bool, Change)> = vec![
+        ("01-resting", 0, Ptr::Far, false, |_| {}),
+        ("02-approach", 400, Ptr::Below(12.0), false, |_| {}),
+        ("03-approach-notice", 450, Ptr::Below(12.0), false, |s| {
+            s.notice = "Using Headset Microphone (Jabra Evolve2 65)".into()
+        }),
+        ("04-on-mic", 600, Ptr::On(Hit::Mic), false, |s| s.notice.clear()),
+        ("05-dwell-60ms", 660, Ptr::On(Hit::Mic), false, |_| {}),
+        ("06-dwell-140ms", 740, Ptr::On(Hit::Mic), false, |_| {}),
+        ("07-expanding", 810, Ptr::On(Hit::Mic), false, |_| {}),
+        ("08-expanded", 900, Ptr::On(Hit::More), false, |_| {}),
+        ("09-transcript", 1000, Ptr::On(Hit::More), false, |s| {
+            s.hearing = true;
+            s.level = 4;
+            s.partial = "open the march report".into();
+        }),
+        ("10-transcript-longer", 1100, Ptr::On(Hit::More), false, |s| {
+            s.partial = "open the march report in excel and export it as a pdf to the shared folder".into()
+        }),
+        ("11-busy", 1200, Ptr::On(Hit::Mic), false, |s| {
+            s.hearing = false;
+            s.level = 1;
+            s.partial.clear();
+            s.busy = true;
+            s.step = "Clicking \"Export\" in Excel".into();
+            s.queued = 1;
+        }),
+        ("12-mic-held", 1300, Ptr::On(Hit::Mic), true, |s| {
+            s.step = "Typing into \"File name\" in Excel".into()
+        }),
+        ("13-stopped", 1400, Ptr::On(Hit::Mic), false, |s| {
+            s.busy = false;
+            s.step.clear();
+            s.queued = 0;
+            s.stopped = Some(3);
+        }),
+        ("14-asleep", 1500, Ptr::On(Hit::Mic), false, |s| {
+            s.stopped = None;
+            s.listen = Listen::Asleep;
+            s.capturing = false;
+        }),
+        ("15-leaving", 1600, Ptr::Below(60.0), false, |_| {}),
+        ("16-away-300ms", 1900, Ptr::Far, false, |_| {}),
+        ("17-away-700ms", 2300, Ptr::Far, false, |_| {}),
+        ("18-collapsing", 2370, Ptr::Far, false, |_| {}),
+        ("19-collapsed", 2500, Ptr::Far, false, |_| {}),
+    ];
+    let mut intent = Intent::Out;
+    let mut settle = Settle::default();
+    let mut last: Option<(Frame, (f32, f32))> = None;
+    let mut out = Vec::new();
+    for (name, ms, ptr, down, change) in steps {
+        let now = t0 + Duration::from_millis(ms);
+        change(&mut st);
+        let far = (screen.0, screen.1 + 400.0 * k);
+        let pointer = match (ptr, &last) {
+            (Ptr::On(h), Some((f, o))) => f.rect_of(h).map_or(far, |r| (o.0 + r.cx(), o.1 + r.cy())),
+            (Ptr::Below(d), Some((f, o))) => (o.0 + f.core.cx(), o.1 + f.pill.bottom() + d * k),
+            _ => far,
+        };
+        let (on, near) = match &last {
+            Some((f, o)) => {
+                let p = f.pill.moved(o.0, o.1);
+                (p.contains(pointer.0, pointer.1), p.outset(NEAR * k).contains(pointer.0, pointer.1))
+            }
+            None => (false, false),
+        };
+        intent = intent.step(now, on, near, LEAVE, true);
+        let held = near || intent != Intent::Out || down;
+        let want = geom(&st, intent.open(), k, text, now);
+        let (g, e, _) = settle.step(want, held, now);
+        let mut view = View {
+            inside: intent.open(),
+            align,
+            geom: Some(g),
+            expand: Some(e),
+            ..Default::default()
+        };
+        let f = layout(&st, &view, k, th, text, now);
+        let origin = ((screen.0 - f.anchor.0).round(), (screen.1 - f.anchor.1).round());
+        view.hover = f.hit(pointer.0 - origin.0, pointer.1 - origin.1).filter(|h| *h != Hit::Body);
+        if down {
+            view.pressed = view.hover;
+        }
+        let f = layout(&st, &view, k, th, text, now);
+        last = Some((f.clone(), origin));
+        out.push(Shot {
+            name,
+            frame: f,
+            origin,
+            pointer,
+            held,
+        });
+    }
+    out
 }
 
 fn shift(op: Op, dy: f32) -> Op {
@@ -1125,7 +1497,7 @@ fn card(b: &mut B, c: &Card, st: &UiState, view: &View, x0: f32, w: f32, text: &
     }
     y += bar.h + b.s(14.0);
     // Buttons on the right, the voice line on the left.
-    let bh = b.s(28.0);
+    let bh = b.s(TARGET);
     let px = 13.0 * k;
     let yes_label = format!("Yes, {}", c.verb);
     let yes_w = (text.measure(&yes_label, px, true) + 28.0 * k).max(72.0 * k).round();
@@ -1215,6 +1587,15 @@ fn menu_items(st: &UiState) -> Vec<Item> {
         // Tightens only; loosening is in Settings, behind its code.
         v.push(it("Ask before more", "", MenuCmd::Stricter));
     }
+    if !st.claude_model.is_empty() {
+        let model = st.claude_model.to_ascii_lowercase();
+        let (label, cmd) = if model.contains("sonnet") {
+            ("Use opus", MenuCmd::UseOpus)
+        } else {
+            ("Use sonnet", MenuCmd::UseSonnet)
+        };
+        v.push(it(label, &format!("Model: {}", st.claude_model), cmd));
+    }
     v.push(sep());
     v.push(it("Hide for 1 hour", "", MenuCmd::Hide));
     v.push(it("Settings", "", MenuCmd::Settings));
@@ -1229,7 +1610,7 @@ fn menu(b: &mut B, st: &UiState, view: &View, x0: f32, w: f32, text: &mut dyn Te
     let k = b.k;
     let p = b.s(6.0);
     let mut y = p;
-    let rh = b.s(30.0);
+    let rh = b.s(TARGET);
     for item in menu_items(st) {
         let Some(cmd) = item.cmd else {
             let sy = y + b.s(4.0);
@@ -1343,6 +1724,9 @@ pub const HELP: &[(&str, &str)] = &[
     ("turn off the microphone", "stops all audio"),
     ("use microphone 2", "switches the input"),
     ("guide mode / act mode", "show me, or do it"),
+    ("circle that logo", "marks anything on screen, pictures too"),
+    ("what is that on screen 2", "looks at a whole screen"),
+    ("add a word", "teaches it a name it mishears"),
     ("voice replies off", "quiet replies"),
     ("hide the bar", "hides this bar"),
     ("quit skyclimb", "asks, then quits"),
@@ -1507,25 +1891,262 @@ pub mod tests {
         layout(st, v, k, &Theme::dark(), &mut FakeText, Instant::now())
     }
 
+    /// A rectangle relative to the frame's anchor: where it is on screen, less a constant.
+    fn on_screen(f: &Frame, r: Rect) -> Rect {
+        r.moved(-f.anchor.0, -f.anchor.1)
+    }
+
     #[test]
-    fn resting_is_small_and_hover_shows_controls() {
+    fn mute_and_menu_are_on_the_resting_pill_at_the_same_place_as_expanded() {
         let st = idle();
-        let rest = frame(&st, &View::default(), 1.0);
-        assert!(rest.pill.h == 32.0 && rest.pill.w < 200.0, "{:?}", rest.pill);
-        assert!(rest.rect_of(Hit::More).is_none());
-        let v = View {
+        for align in [HAlign::Center, HAlign::Left, HAlign::Right] {
+            for k in [1.0, 1.5] {
+                let rest = frame(
+                    &st,
+                    &View {
+                        align,
+                        ..Default::default()
+                    },
+                    k,
+                );
+                let hov = frame(
+                    &st,
+                    &View {
+                        align,
+                        inside: true,
+                        ..Default::default()
+                    },
+                    k,
+                );
+                assert_eq!(rest.pill.h, 40.0 * k);
+                assert_eq!(hov.pill.h, rest.pill.h);
+                assert!(rest.rect_of(Hit::Mode).is_none() && hov.rect_of(Hit::Mode).is_some());
+                for h in [Hit::Mic, Hit::More] {
+                    let (a, b) = (rest.rect_of(h).unwrap(), hov.rect_of(h).unwrap());
+                    assert_eq!(on_screen(&rest, a), on_screen(&hov, b), "{h:?} moved at {align:?} {k}");
+                    assert_eq!(rest.hit(a.cx(), a.cy()), Some(h));
+                }
+                for h in [Hit::MicArrow, Hit::Mode, Hit::Type] {
+                    let r = hov.rect_of(h).unwrap();
+                    assert_eq!(hov.hit(r.cx(), r.cy()), Some(h));
+                }
+                // The anchor is on the core, at its bottom edge.
+                assert_eq!(rest.anchor.1, rest.core.bottom());
+            }
+        }
+    }
+
+    #[test]
+    fn targets_are_32_px_at_100_and_scale_with_dpi() {
+        let now = Instant::now();
+        let mut busy = idle();
+        busy.busy = true;
+        busy.step = "Working".into();
+        let mut stopped = idle();
+        stopped.stopped = Some(2);
+        let mut typing = idle();
+        typing.typing = true;
+        let mut asking = idle();
+        asking.card = Some(test_card(now));
+        let open = View {
             inside: true,
             ..Default::default()
         };
-        let hov = frame(&st, &v, 1.0);
-        assert_eq!(hov.pill.h, 40.0);
-        for h in [Hit::Mic, Hit::MicArrow, Hit::Mode, Hit::Type, Hit::More] {
-            let r = hov.rect_of(h).unwrap_or_else(|| panic!("{h:?} missing"));
-            assert!(r.w >= 14.0 && r.h >= 24.0, "{h:?} {r:?}");
-            assert_eq!(hov.hit(r.cx(), r.cy()), Some(h));
+        let menu = View {
+            panel: Panel::Menu,
+            ..Default::default()
+        };
+        for k in [1.0f32, 1.25, 1.5, 2.0] {
+            let min = (32.0 * k).round();
+            for (st, v) in [
+                (&idle(), &open),
+                (&busy, &open),
+                (&stopped, &open),
+                (&typing, &open),
+                (&asking, &open),
+                (&idle(), &menu),
+            ] {
+                let f = layout(st, v, k, &Theme::dark(), &mut FakeText, now);
+                let mut n = 0;
+                for (r, h) in &f.hits {
+                    if matches!(h, Hit::Body | Hit::Panel) {
+                        continue;
+                    }
+                    n += 1;
+                    assert!(r.h >= min, "{h:?} is {} high at {k}", r.h);
+                    if !matches!(h, Hit::Menu(_) | Hit::MicRow(_)) {
+                        assert!(r.w >= min, "{h:?} is {} wide at {k}", r.w);
+                    }
+                    // What is under the middle of a target is that target.
+                    assert_eq!(f.hit(r.cx(), r.cy()), Some(*h));
+                }
+                assert!(n >= 2);
+            }
         }
-        // The anchor is the pill's bottom centre.
-        assert_eq!(hov.anchor, (hov.pill.cx(), hov.pill.bottom()));
+    }
+
+    #[test]
+    fn hover_sequence_holds_every_button_still() {
+        for align in [HAlign::Center, HAlign::Left, HAlign::Right] {
+            for k in [1.0f32, 1.5] {
+                let seq = hover_sequence(k, &Theme::dark(), align, &mut FakeText);
+                let at = |n: &str| seq.iter().find(|s| s.name.starts_with(n)).unwrap();
+                let scr = |s: &Shot, h: Hit| s.frame.rect_of(h).map(|r| r.moved(s.origin.0, s.origin.1));
+                // Every frame from the approach until the pointer has been away 600 ms is held.
+                let held: Vec<&Shot> = seq.iter().filter(|s| s.held).collect();
+                assert_eq!(held.first().unwrap().name, "02-approach");
+                assert_eq!(held.last().unwrap().name, "16-away-300ms");
+                for h in [Hit::Mic, Hit::More, Hit::Stop, Hit::Resume, Hit::MicArrow, Hit::Mode, Hit::Type] {
+                    let rects: Vec<(&str, Rect)> = seq
+                        .iter()
+                        .take_while(|s| s.name < "17")
+                        .filter_map(|s| scr(s, h).map(|r| (s.name, r)))
+                        .collect();
+                    for w in rects.windows(2) {
+                        assert_eq!(w[0].1, w[1].1, "{h:?} moved from {} to {} at {align:?} {k}", w[0].0, w[1].0);
+                    }
+                }
+                // Mute: one rectangle collapsed (resting, dwelling) and expanded.
+                let mic = scr(at("01"), Hit::Mic).unwrap();
+                for n in ["04", "05", "08", "10", "12", "14"] {
+                    assert_eq!(scr(at(n), Hit::Mic), Some(mic), "{n}");
+                }
+                // Stop and Resume share the slot's right edge, flush with the menu button.
+                let (stop, resume) = (scr(at("11"), Hit::Stop).unwrap(), scr(at("13"), Hit::Resume).unwrap());
+                assert_eq!(stop.right(), resume.right());
+                // Nothing changes the pill's size while held, except the controls coming out.
+                let pill = |n: &str| at(n).frame.pill.moved(at(n).origin.0, at(n).origin.1);
+                for n in ["02", "03", "04", "05", "06"] {
+                    assert_eq!(pill(n), pill("01"), "{n}");
+                }
+                for n in ["09", "10", "11", "12", "13", "14", "15", "16"] {
+                    assert_eq!(pill(n), pill("08"), "{n}");
+                }
+                // No expansion on the way in or during the first 120 ms on the pill.
+                for n in ["02", "03", "04", "05"] {
+                    assert!(at(n).frame.rect_of(Hit::Mode).is_none(), "{n} expanded early");
+                }
+                assert!(at("08").frame.rect_of(Hit::Mode).is_some());
+                // Mid-way out the controls are drawn but not yet live, and the pill is between.
+                let mid = &at("07").frame;
+                assert!(mid.pill.w > at("04").frame.pill.w && mid.pill.w < at("08").frame.pill.w);
+                assert!(mid.rect_of(Hit::Mode).is_none());
+                // Held 300 ms after leaving; collapsed and settled after 600 ms away.
+                assert!(at("16").frame.rect_of(Hit::Mode).is_some());
+                assert!(at("19").frame.rect_of(Hit::Mode).is_none());
+                // A press and release at one point lands on the same control across the repaint
+                // between them (frame 12 holds the mic down while the step text changes).
+                let p = at("12").pointer;
+                for n in ["12", "13"] {
+                    let s = at(n);
+                    assert_eq!(s.frame.hit(p.0 - s.origin.0, p.1 - s.origin.1), Some(Hit::Mic), "{n}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hover_intent_needs_a_dwell_and_a_padded_leave() {
+        let t = Instant::now();
+        let ms = |n: u64| t + Duration::from_millis(n);
+        // A quick pass over the pill never opens it.
+        let mut i = Intent::Out;
+        for (n, on) in [(0, true), (40, true), (80, true), (110, false), (200, false)] {
+            i = i.step(ms(n), on, on, LEAVE, true);
+            assert!(!i.open(), "{n}");
+        }
+        assert_eq!(i, Intent::Out);
+        // A rest of 120 ms opens it.
+        let mut i = Intent::Out;
+        for n in [0, 30, 60, 90] {
+            i = i.step(ms(n), true, true, LEAVE, true);
+            assert!(!i.open());
+        }
+        i = i.step(ms(121), true, true, LEAVE, true);
+        assert_eq!(i, Intent::Open);
+        // Off the pill but inside the padded area: stays open however long.
+        for n in [200, 1000, 5000] {
+            i = i.step(ms(n), false, true, LEAVE, true);
+            assert_eq!(i, Intent::Open);
+        }
+        // Outside the padded area: open for 600 ms, then closed.
+        i = i.step(ms(6000), false, false, LEAVE, true);
+        assert!(i.open());
+        i = i.step(ms(6590), false, false, LEAVE, true);
+        assert!(i.open());
+        // Coming back inside the padded area keeps it open and restarts the wait.
+        i = i.step(ms(6595), false, true, LEAVE, true);
+        assert_eq!(i, Intent::Open);
+        i = i.step(ms(7000), false, false, LEAVE, true);
+        i = i.step(ms(7599), false, false, LEAVE, true);
+        assert!(i.open());
+        i = i.step(ms(7600), false, false, LEAVE, true);
+        assert_eq!(i, Intent::Out);
+        // Hover expansion off: never opens.
+        let mut i = Intent::Out;
+        for n in [0, 100, 200, 400] {
+            i = i.step(ms(n), true, true, LEAVE, false);
+        }
+        assert!(!i.open());
+    }
+
+    #[test]
+    fn held_geometry_ignores_the_state_and_eases_after() {
+        let t = Instant::now();
+        let ms = |n: u64| t + Duration::from_millis(n);
+        let small = Geom {
+            text_w: 160.0,
+            slot_w: 0.0,
+            extras: false,
+        };
+        let wide = Geom {
+            text_w: 320.0,
+            slot_w: 80.0,
+            extras: false,
+        };
+        let mut s = Settle::default();
+        assert_eq!(s.step(small, false, ms(0)), (small, 0.0, false));
+        // Held: the wider geometry is ignored, the extras may come out.
+        assert_eq!(s.step(wide, true, ms(10)).0, small);
+        let open = Geom { extras: true, ..wide };
+        let (g, e, anim) = s.step(open, true, ms(20));
+        assert_eq!((g.text_w, g.slot_w), (160.0, 0.0));
+        assert!(anim && e == 0.0);
+        let (_, e, _) = s.step(open, true, ms(90));
+        assert!(e > 0.5 && e < 1.0, "{e}");
+        assert_eq!(s.step(open, true, ms(200)), (Geom { extras: true, ..small }, 1.0, false));
+        // Thawed: eases to the new geometry over 140 ms, then rests (no animation left).
+        let (g, _, anim) = s.step(wide, false, ms(300));
+        assert!(anim && g.text_w == 160.0);
+        let (g, _, _) = s.step(wide, false, ms(370));
+        assert!(g.text_w > 160.0 && g.text_w < 320.0);
+        assert_eq!(s.step(wide, false, ms(440)), (wide, 0.0, false));
+        assert_eq!(s.step(wide, false, ms(2000)), (wide, 0.0, false));
+    }
+
+    #[test]
+    fn text_changes_inside_a_held_geometry_never_move_a_button() {
+        let mut st = idle();
+        let g = geom(&st, false, 1.0, &mut FakeText, Instant::now());
+        let v = View {
+            geom: Some(g),
+            ..Default::default()
+        };
+        let base = frame(&st, &v, 1.0);
+        for p in ["a", "open the march report", &"word ".repeat(80)] {
+            st.partial = p.to_string();
+            let f = frame(&st, &v, 1.0);
+            assert_eq!((f.w, f.h, f.pill), (base.w, base.h, base.pill));
+            for h in [Hit::Mic, Hit::More] {
+                assert_eq!(f.rect_of(h), base.rect_of(h));
+            }
+            // The text stays inside its region.
+            for op in &f.ops {
+                if let Op::Text { clip, .. } = op {
+                    assert!(clip.1 <= f.rect_of(Hit::More).unwrap().x);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1552,7 +2173,7 @@ pub mod tests {
                 }
             }
             assert!(f.rect_of(Hit::Stop).is_some());
-            assert!(f.pill.w <= 560.0 * k + 1.0);
+            assert!(f.pill.w <= 560.0 * k + 1.0, "{} at {k}", f.pill.w);
         }
     }
 

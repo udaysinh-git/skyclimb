@@ -359,6 +359,12 @@ pub enum Ctl {
     Dictation(bool),
     /// "What time is it": said from the clock.
     Time,
+    /// "Add a word": the settings window at My words.
+    MyWords,
+    /// "Use sonnet" / "use opus": the Claude model for the next session (applied by a restart).
+    UseModel(&'static str),
+    /// "That's spelled ..." (the word) or "spell that" (the letters come next).
+    Spell(Option<String>),
     /// Bypass mode on ("stop asking me") or off ("ask me again", back to Only the dangerous ones).
     Bypass(bool),
 }
@@ -389,7 +395,27 @@ pub fn control(text: &str) -> Option<Ctl> {
     let rest: Vec<&str> = w[start..].iter().map(String::as_str).filter(|x| *x != "please").collect();
     let j = rest.join(" ");
     let j = j.as_str();
+    // "That's spelled U D A Y S I N H" / "spell that": correct the last phrase.
+    for p in [
+        "that's spelled ",
+        "that is spelled ",
+        "it's spelled ",
+        "it is spelled ",
+        "spelled ",
+        "spell that ",
+        "spell it ",
+        "spelling ",
+    ] {
+        if let Some(letters) = j.strip_prefix(p) {
+            return skyclimb_vocab::spelled(letters).map(|w| Ctl::Spell(Some(w)));
+        }
+    }
     let c = match j {
+        "spell that" | "spell it" | "let me spell it" | "let me spell that" => Ctl::Spell(None),
+        "use opus" | "switch to opus" | "use the opus model" | "use claude opus" => Ctl::UseModel("opus"),
+        "use sonnet" | "switch to sonnet" | "use the sonnet model" | "use claude sonnet" => Ctl::UseModel("sonnet"),
+        "use haiku" | "switch to haiku" | "use the haiku model" => Ctl::UseModel("haiku"),
+        "add a word" | "add a new word" | "add word" | "my words" | "open my words" | "show my words" | "add a name" => Ctl::MyWords,
         "go to sleep"
         | "stop listening"
         | "sleep"
@@ -731,6 +757,15 @@ mod tests {
         assert_eq!(control("Can you hear me?"), Some(Ctl::Say("Yes, I'm listening. What should I do?")));
         assert_eq!(control("Thank you."), Some(Ctl::Say("You're welcome.")));
         assert_eq!(control("What time is it?"), Some(Ctl::Time));
+        assert_eq!(control("Add a word."), Some(Ctl::MyWords));
+        assert_eq!(control("Use Sonnet."), Some(Ctl::UseModel("sonnet")));
+        assert_eq!(control("switch to opus"), Some(Ctl::UseModel("opus")));
+        assert_eq!(control("Spell that."), Some(Ctl::Spell(None)));
+        assert_eq!(
+            control("That's spelled U D A Y S I N H."),
+            Some(Ctl::Spell(Some("Udaysinh".into())))
+        );
+        assert_eq!(control("that's spelled the usual way"), None);
         // Longer requests that start the same way still go on.
         assert_eq!(control("hello, open my email"), None);
         // Longer "use ..." requests are not voice names.

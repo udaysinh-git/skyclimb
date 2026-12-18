@@ -49,6 +49,21 @@ const FAST_FOR: Duration = Duration::from_secs(15);
 const TICK_EVENTS: Duration = Duration::from_millis(600);
 /// A target that does not appear within this long is reported missing (and still waited for).
 const MISSING_AFTER: Duration = Duration::from_millis(1500);
+/// A guessed name is matched loosely in menus and dialogs at once, and in the whole window after this
+/// long without an exact match (the real control may still be on its way).
+const LOOSE_AFTER: Duration = Duration::from_millis(400);
+/// A step whose control cannot be found, with no list or menu to open first, ends the guide after this
+/// long with a `failed` event that says what is on screen instead.
+const FAIL_AFTER: Duration = Duration::from_secs(12);
+/// Watchdog: the window changed this many times while a step stayed undone; the agent is told once
+/// what is on screen now.
+const STUCK_CHANGES: u32 = 4;
+/// Named controls listed in a missing, failed or stuck event.
+const SHOW_NAMES: usize = 6;
+/// A provisional read (only the menus and dialogs that opened, or the step's own controls) is
+/// confirmed by a full read right after; this caps how often the fast path runs in a row.
+const FAST_IN_A_ROW: u32 = 3;
+const COMBO: i32 = 50003;
 /// A step whose menu closed goes back to the step that opens it after this long, unless it completed.
 const PENDING_BACK: Duration = Duration::from_millis(300);
 /// Idle: the active ring pulses again, then the guide offers help.
@@ -137,6 +152,8 @@ struct Guide {
     paused: bool,
     stopped: Option<String>,
     finished: bool,
+    /// Ended with a `failed` event (no `stopped` event after it).
+    failed: bool,
     /// The agent is doing steps: changes now are not the user's.
     busy: bool,
     cmds: VecDeque<Cmd>,
@@ -190,6 +207,7 @@ impl Guide {
             self.steps.len(),
             if self.paused { " paused" } else { "" },
             match (&self.stopped, self.finished) {
+                (Some(why), _) if self.failed => format!(" failed ({why})"),
                 (Some(why), _) => format!(" stopped ({why})"),
                 (None, true) => " finished".into(),
                 _ => String::new(),
@@ -414,11 +432,32 @@ struct Snap {
     root: Vec<usize>,
     /// Surfaces (menus, dialogs) by the runtime id of their root element, with titles.
     surfaces: Vec<(Vec<i32>, String)>,
+    /// The Win32 surfaces (menus, dialogs) the read was made with, and their titles.
+    surf: Vec<(Hwnd, String)>,
     frame: [i32; 4],
     at: Instant,
+    /// "" for a full read; "surfaces" or "controls" for a provisional one (see `Reader::read_fast`).
+    fast: &'static str,
 }
 
 impl Snap {
+    /// Is this line inside a menu or dialog (not the main window)?
+    fn in_surface(&self, line: usize) -> bool {
+        self.root.get(line).is_some_and(|&r| r != 0)
+    }
+
+    /// Lines to name when saying what is on screen: the newest menu or dialog when one is open, else
+    /// the whole window.
+    fn front_lines(&self) -> Box<dyn Fn(usize) -> bool + '_> {
+        match self.surfaces.last() {
+            Some((_, t)) => {
+                let t = t.clone();
+                Box::new(move |i| self.in_surface(i) && self.surface_of(i) == t)
+            }
+            None => Box::new(|_| true),
+        }
+    }
+
     fn node(&self, line: usize) -> &Node {
         &self.nodes[self.lines[line].node]
     }
@@ -504,6 +543,75 @@ impl Reader {
         Some(make_snap(&self.keymap, self.h, acq.nodes, acq.partial, titled))
     }
 
+    /// The menus and dialogs of the window now, from Win32 alone (no UI Automation call).
+    fn surfaces_now(&self) -> Vec<(Hwnd, String)> {
+        titled(&act::surfaces(self.h, self.pid, Some(&self.before)))
+    }
+
+    /// A narrow read for the moment right after the user acted, so the next mark comes without a full
+    /// read of the window: when only menus or dialogs opened or closed since `prev`, the closed ones are
+    /// dropped and only the new ones are read (one cached subtree call each); otherwise the controls in
+    /// `keys` (the active step's and the next one's) are re-read on their own and put into `prev`.
+    /// None when neither applies or a call fails: the caller reads everything. A full read follows
+    /// either way, so anything else that changed is seen a moment later.
+    fn read_fast(&self, prev: &Snap, now: &[(Hwnd, String)], keys: &[Key]) -> Option<(Snap, Duration)> {
+        let opened: Vec<Hwnd> = now
+            .iter()
+            .filter(|(w, _)| !prev.surf.iter().any(|(x, _)| x == w))
+            .map(|(w, _)| *w)
+            .collect();
+        let closed: Vec<String> = prev
+            .surf
+            .iter()
+            .filter(|(w, _)| !now.iter().any(|(x, _)| x == w))
+            .map(|(_, t)| t.clone())
+            .collect();
+        if opened.len() > 2 || (opened.is_empty() && closed.is_empty() && keys.is_empty()) {
+            return None;
+        }
+        let t = Instant::now();
+        let mut guard = loop {
+            match self.link.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::Poisoned(_)) => return None,
+                Err(_) if t.elapsed() < Duration::from_millis(30) => thread::sleep(Duration::from_millis(3)),
+                Err(_) => return None,
+            }
+        };
+        let w: &mut Link = &mut guard;
+        let t_uia = Instant::now();
+        let (nodes, partial, kind) = if opened.is_empty() && closed.is_empty() {
+            let mut fresh = Vec::new();
+            for k in keys {
+                match act::refresh(w, self.h, k) {
+                    crate::sys::uia::Fresh::Node(n) => fresh.push(n),
+                    _ => return None,
+                }
+            }
+            (refreshed(&prev.nodes, fresh), prev.view.partial, "controls")
+        } else {
+            let mut added = Vec::new();
+            let mut partial = prev.view.partial;
+            for &x in &opened {
+                match w.read_part(self.h, crate::sys::uia::Part::Hwnd(x), act::LIMITS, act::JOB_TIMEOUT) {
+                    Ok(Ok(Some(a))) => {
+                        partial |= a.partial;
+                        added.push(a.nodes);
+                    }
+                    // A menu that closed again meanwhile is simply not there.
+                    _ if !win32::is_window(x) => {}
+                    _ => return None,
+                }
+            }
+            (spliced(&prev.nodes, &closed, added), partial, "surfaces")
+        };
+        drop(guard);
+        let uia = t_uia.elapsed();
+        let mut s = make_snap(&self.keymap, self.h, nodes, partial, now.to_vec());
+        s.fast = kind;
+        Some((s, uia))
+    }
+
     /// Scrolls a list item into view (it moves the view only, never selects). Not after a stop, and
     /// never a password field; the stop flag is read again inside the UIA job, right before the call.
     /// R6-8: the user's quiet time is checked again right before the call (the worker may have
@@ -546,6 +654,61 @@ impl Reader {
 /// Surfaces with their titles, read before the UIA read.
 fn titled(surf: &[Hwnd]) -> Vec<(Hwnd, String)> {
     surf.iter().map(|&w| (w, win32::stored_title(w))).collect()
+}
+
+/// `prev` with the subtrees of the closed surfaces (by title, one level below the root) taken out and
+/// the trees of the new ones appended one level below the root, as a full read appends them.
+fn spliced(prev: &[Node], closed: &[String], added: Vec<Vec<Node>>) -> Vec<Node> {
+    let root_depth = prev.first().map_or(0, |n| n.depth);
+    let mut out = Vec::with_capacity(prev.len());
+    let mut skip_below: Option<u16> = None;
+    for n in prev {
+        if let Some(d) = skip_below {
+            if n.depth > d {
+                continue;
+            }
+            skip_below = None;
+        }
+        let surface = n.depth == root_depth + 1 && matches!(n.control_type, 50032 | 50033) && !n.name.trim().is_empty();
+        if surface && closed.contains(&n.name) {
+            skip_below = Some(n.depth);
+            continue;
+        }
+        out.push(n.clone());
+    }
+    for tree in added {
+        let base = tree.first().map_or(0, |n| n.depth);
+        // Already in the tree (UI Automation puts owned windows under their owner): not twice.
+        let dup = tree.first().is_some_and(|r| {
+            !r.runtime_id.is_empty() && out.iter().any(|n| n.runtime_id == r.runtime_id && n.control_type == r.control_type)
+        });
+        if dup {
+            continue;
+        }
+        out.extend(tree.into_iter().map(|mut n| {
+            n.depth = n.depth.saturating_sub(base) + root_depth + 1;
+            n
+        }));
+    }
+    out
+}
+
+/// `prev` with the state of the re-read controls put in (matched by RuntimeId and role; depth kept).
+fn refreshed(prev: &[Node], fresh: Vec<Node>) -> Vec<Node> {
+    let mut out = prev.to_vec();
+    for f in fresh {
+        if f.runtime_id.is_empty() {
+            continue;
+        }
+        if let Some(n) = out
+            .iter_mut()
+            .find(|n| n.runtime_id == f.runtime_id && n.control_type == f.control_type)
+        {
+            let depth = n.depth;
+            *n = Node { depth, ..f };
+        }
+    }
+    out
 }
 
 fn make_snap(keymap: &HashMap<Key, u64>, h: Hwnd, nodes: Vec<Node>, partial: bool, surf: Vec<(Hwnd, String)>) -> Snap {
@@ -598,12 +761,14 @@ fn make_snap(keymap: &HashMap<Key, u64>, h: Hwnd, nodes: Vec<Node>, partial: boo
             view,
             root,
             surfaces,
+            surf,
             frame: if h == 0 {
                 [0; 4]
             } else {
                 win32::frame_bounds(h).or_else(|| win32::window_rect(h)).unwrap_or_default()
             },
             at: Instant::now(),
+            fast: "",
         }
     }
 }
@@ -617,15 +782,70 @@ enum Res {
     Window,
 }
 
+/// Where a step's control is: its exact name anywhere, else a guessed name matched loosely inside a
+/// menu or dialog (a guessed command in a menu that just opened).
 fn locate(t: Option<&Tgt>, s: &Snap) -> Res {
+    locate_in(t, s, false)
+}
+
+/// `locate`; `wide`: the loose match may also land in the main window (the active step, after a
+/// moment without an exact match).
+fn locate_in(t: Option<&Tgt>, s: &Snap, wide: bool) -> Res {
     match t {
         None | Some(Tgt::Window) => Res::Window,
         Some(Tgt::Key(k, _)) => s.by_key(k).map_or(Res::None, Res::One),
         Some(Tgt::Sel(sel)) => match resolve(&s.view, sel) {
             Found::One(i) if !s.view.partial => Res::One(i),
             Found::Many(m) => Res::Many(m),
-            _ => Res::None,
+            Found::One(_) => Res::None,
+            Found::None if s.view.partial => Res::None,
+            Found::None => steps::loose(&s.view, sel, &|i| wide || s.in_surface(i)).map_or(Res::None, Res::One),
         },
+    }
+}
+
+/// The title of a menu or dialog that opened since `base` and that one of `names` names ("File menu"
+/// for File).
+fn opened_named<'a>(base: &Snap, s: &'a Snap, names: &[String]) -> Option<&'a str> {
+    s.surfaces
+        .iter()
+        .find(|(w, t)| !t.trim().is_empty() && !base.surfaces.iter().any(|(x, _)| x == w) && names.iter().any(|n| steps::title_names(t, n)))
+        .map(|(_, t)| t.as_str())
+}
+
+/// The name the step asked for when the control found has another one (a guessed name).
+fn renamed(t: Option<&Tgt>, s: &Snap, i: usize) -> Option<String> {
+    let Some(Tgt::Sel(sel)) = t else { return None };
+    let want = sel.name.as_deref()?;
+    (steps::norm(want) != steps::norm(&s.node(i).name)).then(|| want.to_string())
+}
+
+/// A step whose item is in a closed list (select or click "PDF" in a dialog with a "Format" combo box):
+/// the list and whether it shows the item now.
+fn list_of(g: &GStep, s: &Snap) -> Option<(usize, bool)> {
+    let Kind::Act {
+        action: Action::Select | Action::Click,
+        ..
+    } = g.step.kind
+    else {
+        return None;
+    };
+    let Some(Tgt::Sel(sel)) = g.tgt.as_ref() else { return None };
+    let name = sel.name.as_deref()?;
+    // In the menus and dialogs open now; in the main window only when the step names a container
+    // (a lone combo box of the main window is not where a dialog's item is).
+    let any = !s.surfaces.is_empty();
+    if !any && sel.within.is_none() {
+        return None;
+    }
+    let c = steps::closed_list(&s.view, sel, &|i| !any || s.in_surface(i))?;
+    Some((c, steps::list_shows(&s.view, c, name)))
+}
+
+fn want_name(g: &GStep) -> Option<&str> {
+    match g.tgt.as_ref() {
+        Some(Tgt::Sel(sel)) => sel.name.as_deref(),
+        _ => None,
     }
 }
 
@@ -646,12 +866,22 @@ fn post(g: &GStep, s: &Snap) -> Option<bool> {
             if let Some(c) = expect {
                 return ev(c);
             }
-            let Res::One(i) = locate(g.tgt.as_ref(), s) else { return None };
+            let i = match locate(g.tgt.as_ref(), s) {
+                Res::One(i) => i,
+                // An item of a closed list: done when the list shows it.
+                Res::None => return list_of(g, s).map(|(_, shows)| shows),
+                _ => return None,
+            };
             let n = s.node(i);
+            let same = |v: &str| n.value.as_deref().is_some_and(|x| steps::norm(x) == steps::norm(v));
             match action {
-                Action::Set => value.as_deref().map(|v| n.value.as_deref() == Some(v)),
+                Action::Set => value
+                    .as_deref()
+                    .map(|v| n.value.as_deref() == Some(v) || (n.control_type == COMBO && same(v))),
                 Action::Check => Some(n.toggle == Some(1)),
                 Action::Uncheck => Some(n.toggle == Some(0)),
+                // "select PDF in Format": the combo box shows the item (it is never "selected" itself).
+                Action::Select if !n.has_selection_item && value.is_some() => Some(value.as_deref().is_some_and(same)),
                 Action::Select => Some(n.selected),
                 Action::Expand => n.has_expand.then_some(n.expand == Some(1)),
                 Action::Collapse => n.has_expand.then_some(n.expand == Some(0)),
@@ -1064,6 +1294,16 @@ struct Track {
     helped: bool,
     /// Surfaces that opened by mistake and are still open: title.
     astray: Vec<String>,
+    /// The agent was told the real name of a guessed control, or the list or menu to open first.
+    renamed_said: bool,
+    via_said: bool,
+    /// Reads that changed something while this step stayed undone (the watchdog), and the signature
+    /// of the last full read they are counted against.
+    changes: u32,
+    last_sig: Option<u64>,
+    stuck_said: bool,
+    /// Since when the step's control has been missing with nothing to open first.
+    missing_since: Option<Instant>,
 }
 
 fn lock(g: &Arc<Mutex<Guide>>) -> std::sync::MutexGuard<'_, Guide> {
@@ -1091,6 +1331,11 @@ impl Ctx {
         // Window events wake the loop at once; the ticks are the fallback for programs that send none.
         let watch = crate::sys::winevent::watch(self.rd.pid);
         let mut events_seen = crate::sys::winevent::count();
+        // After a provisional read, the full read that confirms it comes at once.
+        let mut confirm = false;
+        let mut fast_run = 0u32;
+        // Window event to the next step's marks, per step change (ms), for the trace.
+        let mut lat: Vec<u64> = Vec::new();
         loop {
             // With events, the ticks only catch programs that change without telling; polling fast would
             // keep a read in flight when the user acts and delay the one that sees it.
@@ -1102,7 +1347,9 @@ impl Ctx {
                 TICK_SLOW
             };
             let t_wait = Instant::now();
-            if !first {
+            // When a window event ended the wait: the user (or the app) just did something.
+            let mut woke: Option<Instant> = None;
+            if !first && !confirm {
                 let t = Instant::now();
                 // A control from the caller (pause, resume, next, back, stop, a step done for the
                 // user) wakes the loop too, so it never waits out a slow poll.
@@ -1116,6 +1363,9 @@ impl Ctx {
                     && !poked(was_paused)
                 {
                     thread::sleep(Duration::from_millis(3));
+                }
+                if crate::sys::winevent::count() != events_seen {
+                    woke = Some(Instant::now());
                 }
                 // A click sends a burst (focus, then the menu or dialog it opens): let it settle for a
                 // moment so one read sees all of it.
@@ -1153,7 +1403,7 @@ impl Ctx {
                 self.paint.clear();
                 let mut g = lock(&self.g);
                 g.stopped.get_or_insert(why.clone());
-                if mode == Mode::Guide && !g.finished {
+                if mode == Mode::Guide && !g.finished && !g.failed {
                     let cur = g.cur;
                     g.emit("stopped", Some(cur), why, &self.notes);
                 }
@@ -1202,10 +1452,31 @@ impl Ctx {
                 continue;
             }
             let t_read = Instant::now();
-            let Some(snap) = self.rd.read() else {
+            // Right after the user acted: the narrow read first (only what opened, or the step's own
+            // controls), then the full read that confirms it on the next turn of the loop.
+            let mut fast_uia: Option<Duration> = None;
+            let fast = match (&prev, woke) {
+                (Some(p), Some(_)) if mode == Mode::Guide && !confirm && fast_run < FAST_IN_A_ROW => {
+                    let now = self.rd.surfaces_now();
+                    let keys = self.step_keys(p);
+                    self.rd.read_fast(p, &now, &keys)
+                }
+                _ => None,
+            };
+            let snap = match fast {
+                Some((s, uia)) => {
+                    fast_uia = Some(uia);
+                    Some(s)
+                }
+                None => self.rd.read(),
+            };
+            let Some(snap) = snap else {
+                confirm = false;
                 trace(format_args!("read failed after {} ms", t_read.elapsed().as_millis()));
                 continue;
             };
+            confirm = !snap.fast.is_empty();
+            fast_run = if confirm { fast_run + 1 } else { 0 };
             let read_ms = t_read.elapsed().as_millis();
             if prev.as_ref().is_none_or(|p| changed(p, &snap)) {
                 last_change = Instant::now();
@@ -1225,16 +1496,29 @@ impl Ctx {
                         last_change = Instant::now();
                     }
                     let cur1 = lock(&self.g).cur;
-                    if cur1 != cur0 || read_ms > 60 {
+                    // Window event to marks for a step change: what the user waits for.
+                    let to_marks = woke.filter(|_| cur1 != cur0).map(|w| w.elapsed().as_millis() as u64);
+                    if let Some(ms) = to_marks {
+                        lat.push(ms);
+                    }
+                    if cur1 != cur0 || read_ms > 60 || !snap.fast.is_empty() {
                         trace(format_args!(
-                            "step {cur0}->{cur1}: waited {} ms (events {}), read {read_ms} ms ({} lines), step+paint {} ms",
+                            "step {cur0}->{cur1}: waited {} ms (events {}), read {} {read_ms} ms{} ({} lines), step+paint {} ms{}",
                             t_read.duration_since(t_wait).as_millis(),
                             events_seen,
+                            if snap.fast.is_empty() { "full" } else { snap.fast },
+                            fast_uia.map(|u| format!(" (uia {} ms)", u.as_millis())).unwrap_or_default(),
                             snap.lines.len(),
-                            t_step.elapsed().as_millis()
+                            t_step.elapsed().as_millis(),
+                            to_marks.map(|ms| format!(", event to marks {ms} ms")).unwrap_or_default()
                         ));
                     }
                     if lock(&self.g).finished {
+                        let (p50, p95) = p50_p95(&lat);
+                        trace(format_args!(
+                            "event to marks over {} step changes: p50 {p50} ms p95 {p95} ms",
+                            lat.len()
+                        ));
                         thread::sleep(Duration::from_millis(CHECK_MS as u64));
                         self.paint.clear();
                         return;
@@ -1462,9 +1746,46 @@ impl Ctx {
                     continue;
                 }
             }
+            // Watchdog: the window keeps changing and the step stays undone; tell the agent once what
+            // is on screen now, so it can send a corrected guide instead of waiting.
+            if s.fast.is_empty() {
+                let now = sig(s);
+                if tr.last_sig.is_some_and(|x| x != now) {
+                    tr.changes += 1;
+                }
+                tr.last_sig = Some(now);
+            }
+            if tr.changes >= STUCK_CHANGES && !tr.stuck_said {
+                tr.stuck_said = true;
+                let gs = self.gstep(cur);
+                let there = steps::on_screen(&s.view, want_name(&gs), &*s.front_lines(), SHOW_NAMES, FAKE_REF);
+                self.emit(
+                    "stuck",
+                    Some(cur),
+                    format!(
+                        "no progress on {} after {} changes in the window; on screen now: {there}",
+                        quote(&callout_text(&gs)),
+                        tr.changes
+                    ),
+                );
+            }
             self.show(cur, s, tr, base_new);
             return acted;
         }
+    }
+
+    /// The active step's control and the next one's, as found in `p`: what a narrow read re-reads.
+    fn step_keys(&self, p: &Snap) -> Vec<Key> {
+        let (cur, n) = {
+            let g = lock(&self.g);
+            (g.cur, g.steps.len())
+        };
+        (cur..n.min(cur + 2))
+            .filter_map(|j| match locate(self.gstep(j).tgt.as_ref(), p) {
+                Res::One(i) if !p.lines[i].key.0.is_empty() => Some(p.lines[i].key.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn gstep(&self, i: usize) -> GStep {
@@ -1509,6 +1830,18 @@ impl Ctx {
             Some(true) => return Some(format!("done by the user: {}", human(&gs))),
             Some(false) if !is_click(&gs) => return None,
             _ => {}
+        }
+        // A menu or dialog opened whose title names the control: File opens "File menu", Export… opens
+        // "Export". This holds whatever the later steps name, so a guessed name in the next step cannot
+        // make the right click look like a wrong turn.
+        if is_click(&gs) {
+            let mut names = vec![gs.label.clone()];
+            if let Res::One(a) = locate(gs.tgt.as_ref(), base) {
+                names.push(base.node(a).name.clone());
+            }
+            if let Some(t) = opened_named(base, s, &names) {
+                return Some(format!("done by the user: {} ({} opened)", human(&gs), quote(t)));
+            }
         }
         // A click leaves nothing on its own control: look for what it causes. A state change on the control
         // itself (focus comes first, on the press) counts once the next step's control is there to show.
@@ -1618,21 +1951,32 @@ impl Ctx {
         let n = lock(&self.g).steps.len();
         // This step, the three after it, and the one just done (its own effects are not wrong).
         let later: Vec<GStep> = (cur.saturating_sub(1)..n.min(cur + 4)).map(|j| self.gstep(j)).collect();
+        // The control the active step is shown through (its closed list or its menu) is not wrong either.
+        let via = (cur < n)
+            .then(|| self.via(&self.gstep(cur), p, true))
+            .flatten()
+            .map(|v| p.lines[v.0].key.clone());
         let is_target = |snap: &Snap, line: usize| {
-            later.iter().any(|g| match locate(g.tgt.as_ref(), snap) {
-                Res::One(k) => k == line,
-                Res::Many(m) => m.contains(&line),
-                _ => false,
-            })
+            via.as_ref().is_some_and(|k| *k == snap.lines[line].key && !k.0.is_empty())
+                || later.iter().any(|g| match locate(g.tgt.as_ref(), snap) {
+                    Res::One(k) => k == line,
+                    Res::Many(m) => m.contains(&line),
+                    _ => false,
+                })
         };
         let mut said = false;
+        // Titles that a step's control (or the menu the active step's command usually lives in) names.
+        let mut names: Vec<String> = later.iter().map(|g| g.label.clone()).collect();
+        if let Some(m) = steps::usual_menu(&self.gstep(cur.min(n.saturating_sub(1))).label) {
+            names.push(m.to_string());
+        }
         // Windows and menus that opened (untitled ones are drop-down lists and tooltips).
         for (w, t) in &s.surfaces {
             if t.trim().is_empty() || p.surfaces.iter().any(|(x, _)| x == w) {
                 continue;
             }
             let holds_target = s.lines.iter().enumerate().any(|(i, _)| s.surface_of(i) == *t && is_target(s, i));
-            if holds_target {
+            if holds_target || names.iter().any(|x| steps::title_names(t, x)) {
                 continue;
             }
             tr.astray.push(t.clone());
@@ -1721,8 +2065,26 @@ impl Ctx {
         let text = callout_text(&gs);
         let mut w = Want::default();
         let mut state_ev: Option<(&'static str, String)> = None;
+        // Events after the step's own: a guessed name's real one, the list or menu to open first, a failure.
+        let mut extra: Vec<(&'static str, String)> = Vec::new();
         let mut anchor: Option<Rect> = None;
-        match locate(gs.tgt.as_ref(), s) {
+        let shown_for = tr.base.as_ref().map_or(Duration::ZERO, |b| b.at.elapsed());
+        let mut res = locate(gs.tgt.as_ref(), s);
+        if res == Res::None && shown_for >= LOOSE_AFTER {
+            res = locate_in(gs.tgt.as_ref(), s, true);
+        }
+        if let Res::One(i) = res
+            && !tr.renamed_said
+            && let Some(want) = renamed(gs.tgt.as_ref(), s, i)
+        {
+            tr.renamed_said = true;
+            extra.push(("renamed", format!("{} is {} here; the guide uses it", quote(&want), el_name(s, i))));
+        }
+        if res != Res::None {
+            tr.missing_since = None;
+        }
+        let is_window = res == Res::Window;
+        match res {
             Res::One(i) => {
                 let node = s.node(i).clone();
                 tr.missing_said = false;
@@ -1807,16 +2169,61 @@ impl Ctx {
                 }
             }
             Res::None => {
-                // Not there (yet): no mark on it; say what is missing after a moment.
-                let since = tr.base.as_ref().map_or(Duration::ZERO, |b| b.at.elapsed());
-                if since >= MISSING_AFTER && !tr.missing_said {
-                    tr.missing_said = true;
-                    state_ev = Some(("missing", format!("{} is not in the window; still looking", quote(&gs.label))));
-                }
-                if let Some(f) = rect(s.frame) {
-                    let top = Rect::from_xywh(f.left, f.top, f.width(), 32.min(f.height()));
-                    if since >= MISSING_AFTER {
-                        w.callouts.push((top, format!("Can't find {} yet", gs.label), tag.clone()));
+                if let Some((c, how, said)) = self.via(&gs, s, shown_for >= LOOSE_AFTER) {
+                    // Not there until a list or menu opens: that control is the step for now (the
+                    // step becomes two: open the parent, then the item).
+                    let node = s.node(c);
+                    if visible(node)
+                        && let Some(r) = rect(node.rect)
+                    {
+                        w.rings.push((r, TargetState::Active, None));
+                        w.callouts.push((r, how, tag.clone()));
+                        anchor = Some(r);
+                    }
+                    tr.missing_since = None;
+                    if !tr.via_said {
+                        tr.via_said = true;
+                        extra.push(("via", said));
+                    }
+                } else {
+                    // Not there (yet): no mark on it; say what is missing, and what is there, after a
+                    // moment; give up after a longer one.
+                    let gone_for = tr.missing_since.get_or_insert_with(Instant::now).elapsed();
+                    let there = || steps::on_screen(&s.view, want_name(&gs), &*s.front_lines(), SHOW_NAMES, FAKE_REF);
+                    if shown_for >= MISSING_AFTER && !tr.missing_said {
+                        tr.missing_said = true;
+                        state_ev = Some((
+                            "missing",
+                            format!(
+                                "{} is not in the window; still looking. On screen now: {}",
+                                quote(&gs.label),
+                                there()
+                            ),
+                        ));
+                    }
+                    if let Some(f) = rect(s.frame) {
+                        let top = Rect::from_xywh(f.left, f.top, f.width(), 32.min(f.height()));
+                        if shown_for >= MISSING_AFTER {
+                            w.callouts.push((top, format!("Can't find {} yet", gs.label), tag.clone()));
+                        }
+                    }
+                    if gone_for >= FAIL_AFTER && shown_for >= FAIL_AFTER {
+                        let mut g = lock(&self.g);
+                        if !g.failed {
+                            g.failed = true;
+                            g.stopped = Some(format!("{} not found", quote(&gs.label)));
+                            drop(g);
+                            extra.push((
+                                "failed",
+                                format!(
+                                    "step {} of {n}: {} is not on screen after {} s; on screen now: {}. Start a new guide that names these controls",
+                                    cur + 1,
+                                    quote(&gs.label),
+                                    FAIL_AFTER.as_secs(),
+                                    there()
+                                ),
+                            ));
+                        }
                     }
                 }
             }
@@ -1857,7 +2264,7 @@ impl Ctx {
         // The step event, once its target is resolved (late-bound: a control that appears after the last
         // step waits up to MISSING_AFTER).
         let since = tr.base.as_ref().map_or(Duration::ZERO, |b| b.at.elapsed());
-        let resolved = anchor.is_some() || !w.rings.is_empty() || w.wedge.is_some() || matches!(locate(gs.tgt.as_ref(), s), Res::Window);
+        let resolved = anchor.is_some() || !w.rings.is_empty() || w.wedge.is_some() || is_window;
         if !tr.step_said && (resolved || since >= MISSING_AFTER) {
             tr.step_said = true;
             // The marks are on screen, then the event.
@@ -1878,6 +2285,59 @@ impl Ctx {
         if let Some((k, t)) = state_ev {
             self.emit(k, Some(cur), t);
         }
+        for (k, t) in extra {
+            self.emit(k, Some(cur), t);
+        }
+    }
+
+    /// For a step whose control is not there: the control to use first, with the callout and the
+    /// event text. The closed list its item is in, or the menu its command usually lives in when that
+    /// menu is closed.
+    fn via(&self, gs: &GStep, s: &Snap, late: bool) -> Option<(usize, String, String)> {
+        let name = want_name(gs)?;
+        if let Some((c, _)) = list_of(gs, s) {
+            let list = s.node(c).name.trim().trim_end_matches(':').to_string();
+            return Some((
+                c,
+                format!("Open {} and choose {}", quote(&list), quote(name)),
+                format!(
+                    "{} is an item of the closed list {}; the list is marked to open first",
+                    quote(name),
+                    el_name(s, c)
+                ),
+            ));
+        }
+        // The menu only after a moment: a dialog that is still opening holds the control.
+        if !late
+            || !matches!(
+                gs.step.kind,
+                Kind::Act {
+                    action: Action::Click | Action::Select,
+                    ..
+                }
+            )
+        {
+            return None;
+        }
+        let m = steps::usual_menu(name)?;
+        if s.surfaces.iter().any(|(_, t)| steps::title_names(t, m)) {
+            return None; // that menu is open and the command is not in it
+        }
+        let opener = steps::Selector {
+            name: Some(m.to_string()),
+            ..Default::default()
+        };
+        let Found::One(i) = resolve(&s.view, &opener) else { return None };
+        (s.node(i).enabled && !s.in_surface(i)).then(|| {
+            (
+                i,
+                format!("Open {m}, then choose {}", quote(name)),
+                format!(
+                    "{} is not on screen; it is usually in the {m} menu, marked to open first",
+                    quote(name)
+                ),
+            )
+        })
     }
 }
 
@@ -1985,6 +2445,29 @@ fn chevron(cont: [i32; 4], el: [i32; 4]) -> (i32, i32, &'static str) {
     }
 }
 
+/// What the window holds (menus and dialogs, controls and their state), ignoring order and position:
+/// the watchdog counts changes of this between full reads.
+fn sig(s: &Snap) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut b: Vec<&str> = s.lines.iter().map(|l| l.body.as_str()).collect();
+    b.sort_unstable();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.surfaces.len().hash(&mut h);
+    b.hash(&mut h);
+    h.finish()
+}
+
+/// p50 and p95 of a list of ms values.
+fn p50_p95(v: &[u64]) -> (u64, u64) {
+    if v.is_empty() {
+        return (0, 0);
+    }
+    let mut s = v.to_vec();
+    s.sort_unstable();
+    let at = |p: f64| s[((s.len() - 1) as f64 * p).round() as usize];
+    (at(0.5), at(0.95))
+}
+
 /// Did anything the guide looks at change between two reads?
 fn changed(a: &Snap, b: &Snap) -> bool {
     a.surfaces != b.surfaces
@@ -2042,6 +2525,7 @@ impl Engine {
             paused: false,
             stopped: None,
             finished: false,
+            failed: false,
             busy: false,
             cmds: VecDeque::new(),
             events: Vec::new(),
@@ -2057,7 +2541,26 @@ impl Engine {
             t0.elapsed().as_millis()
         );
         for (i, s) in g.steps.iter().enumerate() {
-            let at = match locate(s.tgt.as_ref(), &first) {
+            // A guessed name that matches a control on screen loosely: say its real name now.
+            let res = match locate(s.tgt.as_ref(), &first) {
+                Res::None => match locate_in(s.tgt.as_ref(), &first, true) {
+                    Res::One(k) => {
+                        let r = first.view.items[k].r;
+                        let reference = if r < FAKE_REF { format!("e{r} ") } else { String::new() };
+                        let _ = writeln!(
+                            out,
+                            "{} {} (on screen as {reference}{})",
+                            i + 1,
+                            steps::describe(&s.step),
+                            el_name(&first, k)
+                        );
+                        continue;
+                    }
+                    other => other,
+                },
+                other => other,
+            };
+            let at = match res {
                 Res::One(k) if !first.node(k).enabled => format!("disabled: {}", disabled_reason(&first, k)),
                 Res::One(k) if !visible(first.node(k)) => "out of view".into(),
                 Res::One(k) => {
@@ -2069,7 +2572,10 @@ impl Engine {
                     }
                 }
                 Res::Many(m) => format!("ambiguous: {} matches", m.len()),
-                Res::None => "not on screen yet".into(),
+                Res::None => match want_name(s).and_then(steps::usual_menu) {
+                    Some(m) if i == 0 => format!("not on screen yet; usually in the {m} menu, which the guide marks first"),
+                    _ => "not on screen yet".into(),
+                },
                 Res::Window => "the window".into(),
             };
             let _ = writeln!(
@@ -2260,6 +2766,142 @@ mod tests {
         assert_eq!(count_done(t, 2), (2, true));
         let t = "STOPPED 1/2 at step 2: x\n1 \u{2713} click \"File\"\n2 \u{2717} click \"Export\"\n";
         assert_eq!(count_done(t, 2), (1, false));
+    }
+
+    fn kid(ct: i32, name: &str, x: i32, depth: u16) -> Node {
+        let mut n = node(ct, name, [x, 10, x + 50, 30]);
+        n.depth = depth;
+        n
+    }
+
+    /// Main > [button File, button View, combobox City] and, when `menu`, window "File menu" >
+    /// [button "Export…", button "Print"]; when `dialog`, window "Export" > [combobox "Format:" = fmt,
+    /// button Save, button Cancel].
+    fn export_snap(menu: bool, dialog: Option<&str>) -> Snap {
+        let mut v = vec![kid(50000, "File", 10, 1), kid(50000, "View", 70, 1), kid(COMBO, "City:", 130, 1)];
+        if menu {
+            v.extend([
+                kid(50032, "File menu", 200, 1),
+                kid(50000, "Export\u{2026}", 210, 2),
+                kid(50000, "Print", 260, 2),
+            ]);
+        }
+        if let Some(fmt) = dialog {
+            let mut f = kid(COMBO, "Format:", 410, 2);
+            f.has_value = true;
+            f.value = Some(fmt.into());
+            v.extend([
+                kid(50032, "Export", 400, 1),
+                f,
+                kid(50000, "Save", 470, 2),
+                kid(50000, "Cancel", 530, 2),
+            ]);
+        }
+        snap(v)
+    }
+
+    #[test]
+    fn a_combo_box_step_reads_its_value() {
+        let pick = gstep(json!({"op":"select","name":"Format","value":"PDF"}));
+        assert_eq!(post(&pick, &export_snap(false, Some("PNG"))), Some(false));
+        assert_eq!(post(&pick, &export_snap(false, Some("PDF"))), Some(true));
+        let set = gstep(json!({"op":"set","role":"combobox","name":"Format","value":"pdf"}));
+        assert_eq!(post(&set, &export_snap(false, Some("PDF"))), Some(true));
+    }
+
+    #[test]
+    fn an_item_of_a_closed_list_is_done_when_the_list_shows_it() {
+        let pick = gstep(json!({"op":"select","name":"PDF"}));
+        let s = export_snap(false, Some("PNG"));
+        assert_eq!(locate(pick.tgt.as_ref(), &s), Res::None);
+        let (c, shows) = list_of(&pick, &s).expect("the Format list holds it");
+        assert_eq!(s.node(c).name, "Format:");
+        assert!(!shows);
+        assert_eq!(post(&pick, &s), Some(false));
+        assert_eq!(post(&pick, &export_snap(false, Some("PDF"))), Some(true));
+        // With no dialog open the main window's lone combo box is not taken for it.
+        assert_eq!(list_of(&pick, &export_snap(false, None)), None);
+        assert_eq!(post(&pick, &export_snap(false, None)), None);
+    }
+
+    #[test]
+    fn a_guessed_command_is_found_in_the_menu_that_opened() {
+        let guess = gstep(json!({"op":"click","name":"Export as PDF"}));
+        // Not in the main window before the menu opens, even loosely.
+        assert_eq!(locate(guess.tgt.as_ref(), &export_snap(false, None)), Res::None);
+        let s = export_snap(true, None);
+        let Res::One(i) = locate(guess.tgt.as_ref(), &s) else {
+            panic!("not found in the menu")
+        };
+        assert_eq!(s.node(i).name, "Export\u{2026}");
+        assert_eq!(renamed(guess.tgt.as_ref(), &s, i).as_deref(), Some("Export as PDF"));
+        let exact = gstep(json!({"op":"click","name":"Export\u{2026}"}));
+        let Res::One(j) = locate(exact.tgt.as_ref(), &s) else { panic!() };
+        assert_eq!(renamed(exact.tgt.as_ref(), &s, j), None);
+    }
+
+    #[test]
+    fn a_click_is_done_when_the_menu_or_dialog_it_names_opens() {
+        let (none, menu, dialog) = (export_snap(false, None), export_snap(true, None), export_snap(false, Some("PNG")));
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(opened_named(&none, &menu, &names(&["File"])), Some("File menu"));
+        assert_eq!(opened_named(&none, &menu, &names(&["View"])), None);
+        // Export… (or a guessed "Export as PDF") opens the Export dialog.
+        assert_eq!(opened_named(&menu, &dialog, &names(&["Export as PDF"])), Some("Export"));
+        // Already open when the step began: not this step's doing.
+        assert_eq!(opened_named(&menu, &menu, &names(&["File"])), None);
+    }
+
+    #[test]
+    fn the_narrow_read_splices_menus_and_dialogs() {
+        let menu = export_snap(true, None);
+        // The File menu closed and the Export dialog opened: drop one, add the other.
+        let dlg = vec![
+            kid(50032, "Export", 400, 0),
+            kid(COMBO, "Format:", 410, 1),
+            kid(50000, "Save", 470, 1),
+        ];
+        let nodes = spliced(&menu.nodes, &["File menu".to_string()], vec![dlg.clone()]);
+        let names: Vec<(&str, u16)> = nodes.iter().map(|n| (n.name.as_str(), n.depth)).collect();
+        assert_eq!(
+            names,
+            vec![
+                ("Main", 0),
+                ("File", 1),
+                ("View", 1),
+                ("City:", 1),
+                ("Export", 1),
+                ("Format:", 2),
+                ("Save", 2)
+            ]
+        );
+        let s = make_snap(&HashMap::new(), 0, nodes, false, Vec::new());
+        assert_eq!(s.titles(), vec!["Export".to_string()]);
+        // A tree already in the read is not added twice.
+        let again = spliced(&s.nodes, &[], vec![dlg]);
+        assert_eq!(again.len(), s.nodes.len());
+        // A re-read control's state goes in where it was.
+        let mut f = kid(COMBO, "Format:", 410, 0);
+        f.value = Some("PDF".into());
+        let r = refreshed(&s.nodes, vec![f]);
+        let k = r.iter().position(|n| n.name == "Format:").unwrap();
+        assert_eq!((r[k].value.as_deref(), r[k].depth), (Some("PDF"), 2));
+    }
+
+    #[test]
+    fn the_watchdog_counts_real_changes_only() {
+        let a = export_snap(false, None);
+        let b = export_snap(false, None);
+        assert_eq!(sig(&a), sig(&b));
+        assert_ne!(sig(&a), sig(&export_snap(true, None)));
+        // The same controls in another order (a narrow read appends dialogs last) are no change.
+        let d1 = export_snap(false, Some("PNG"));
+        let mut nodes = d1.nodes.clone();
+        let dialog: Vec<Node> = nodes.drain(4..).collect();
+        nodes.splice(1..1, dialog);
+        assert_eq!(sig(&d1), sig(&make_snap(&HashMap::new(), 0, nodes, false, Vec::new())));
+        assert_eq!(p50_p95(&[10, 20, 30, 40, 200]), (30, 200));
+        assert_eq!(p50_p95(&[]), (0, 0));
     }
 
     #[test]
