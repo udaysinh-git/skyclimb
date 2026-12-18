@@ -363,6 +363,8 @@ pub enum Ctl {
     ClearScreen,
     /// "Show that again": the last answer's marks and caption come back.
     ShowAgain,
+    /// "Stop that one" (the newest task) or "stop task 2": one task of several, the others go on.
+    StopTask(Option<u8>),
     /// "Add a word": the settings window at My words.
     MyWords,
     /// "Use sonnet" / "use opus": the Claude model for the next session (applied by a restart).
@@ -414,7 +416,24 @@ pub fn control(text: &str) -> Option<Ctl> {
             return skyclimb_vocab::spelled(letters).map(|w| Ctl::Spell(Some(w)));
         }
     }
+    // "Stop task two": one task of several. Bare "stop" stops everything (handled before this).
+    if let Some(n) = j.strip_prefix("stop task ").or_else(|| j.strip_prefix("cancel task ")) {
+        let n = match n {
+            "1" | "one" => 1,
+            "2" | "two" | "to" | "too" => 2,
+            "3" | "three" => 3,
+            "4" | "four" | "for" => 4,
+            "5" | "five" => 5,
+            "6" | "six" => 6,
+            "7" | "seven" => 7,
+            "8" | "eight" => 8,
+            "9" | "nine" => 9,
+            _ => return None,
+        };
+        return Some(Ctl::StopTask(Some(n)));
+    }
     let c = match j {
+        "stop that one" | "cancel that one" | "stop that task" | "cancel that task" | "stop the last one" => Ctl::StopTask(None),
         "spell that" | "spell it" | "let me spell it" | "let me spell that" => Ctl::Spell(None),
         "use opus" | "switch to opus" | "use the opus model" | "use claude opus" => Ctl::UseModel("opus"),
         "use sonnet" | "switch to sonnet" | "use the sonnet model" | "use claude sonnet" => Ctl::UseModel("sonnet"),
@@ -754,6 +773,10 @@ mod tests {
         assert_eq!(control("Clear the screen."), Some(Ctl::ClearScreen));
         assert_eq!(control("hide the marks"), Some(Ctl::ClearScreen));
         assert_eq!(control("show that again"), Some(Ctl::ShowAgain));
+        assert_eq!(control("Stop that one."), Some(Ctl::StopTask(None)));
+        assert_eq!(control("stop task two"), Some(Ctl::StopTask(Some(2))));
+        assert_eq!(control("cancel task 3"), Some(Ctl::StopTask(Some(3))));
+        assert_eq!(control("stop task banana"), None);
         assert_eq!(control("sounds on"), Some(Ctl::Sounds(true)));
         assert_eq!(control("use microphone 2"), Some(Ctl::MicNumber(2)));
         assert_eq!(control("switch to mic two"), Some(Ctl::MicNumber(2)));

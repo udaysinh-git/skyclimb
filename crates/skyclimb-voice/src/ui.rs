@@ -29,6 +29,8 @@ pub enum ErrKind {
     MicUnavailable,
     MicLost,
     ClaudeExited,
+    /// The model session runs but its engine does not answer: nothing on screen can be done.
+    EngineUnreachable,
 }
 
 #[derive(Clone, Debug, PartialEq)]

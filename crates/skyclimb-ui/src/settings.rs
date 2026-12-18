@@ -199,6 +199,10 @@ pub struct Settings {
     /// Seconds without listening before the speech model is freed; 0 is never.
     pub unload_after_secs: u32,
     pub queue_file: bool,
+    /// Tasks that may run at once, each in its own Claude Code session (1 runs one at a time).
+    pub parallel_tasks: u32,
+    /// The model for a task started while another runs (same for the main model).
+    pub quick_model: String,
 
     // Safety (engine flags).
     pub approvals: Approvals,
@@ -273,6 +277,9 @@ impl Default for Settings {
             perceive: true,
             unload_after_secs: 120,
             queue_file: false,
+            // Off until it has been tried live: one task at a time, the proven path.
+            parallel_tasks: 1,
+            quick_model: "sonnet".into(),
             // The owner's decision: everything on, bypass included; each is a plain toggle.
             approvals: Approvals::Bypass,
             drag: true,
@@ -328,6 +335,8 @@ pub enum Field {
     Perceive,
     UnloadAfter,
     QueueFile,
+    ParallelTasks,
+    QuickModel,
     Approvals,
     Drag,
     Images,
@@ -391,6 +400,8 @@ impl Field {
             Perceive => "perceive",
             UnloadAfter => "unload_after_secs",
             QueueFile => "queue_file",
+            ParallelTasks => "parallel_tasks",
+            QuickModel => "quick_model",
             Approvals => "approvals",
             Drag => "drag",
             Images => "images",
@@ -549,6 +560,11 @@ impl Settings {
         if self.claude_model.trim().is_empty() {
             self.claude_model = "opus".into();
         }
+        self.parallel_tasks = self.parallel_tasks.clamp(1, 5);
+        self.quick_model = self.quick_model.trim().to_string();
+        if self.quick_model.is_empty() {
+            self.quick_model = "same".into();
+        }
         for h in [&mut self.hotkey_talk, &mut self.hotkey_type, &mut self.hotkey_stop] {
             if h.eq_ignore_ascii_case("none") {
                 *h = "none".into();
@@ -650,6 +666,8 @@ pub const ALL_FIELDS: &[Field] = {
         Perceive,
         UnloadAfter,
         QueueFile,
+        ParallelTasks,
+        QuickModel,
         Approvals,
         Drag,
         Images,

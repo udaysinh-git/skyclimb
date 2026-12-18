@@ -147,9 +147,15 @@ pub fn choose(op: Op, value: Option<&str>, n: &Node) -> Result<Pattern, String> 
 /// `NotSent` reason for an element with no usable pattern that can still be clicked by mouse.
 pub const TAG_MOUSE: &str = "\u{1}mouse";
 
-/// A click with no pattern falls back to the mouse only for an enabled, on-screen, non-password element.
+/// A click with no pattern falls back to the mouse only for an enabled, on-screen element, and at
+/// the stricter levels not a password field (bypass clicks into one to type a password the user
+/// asked for; its value is still never read).
 pub fn mouse_ok(n: &Node) -> bool {
-    n.enabled && !n.offscreen && !n.password && n.rect[2] > n.rect[0] && n.rect[3] > n.rect[1]
+    mouse_ok_in(n, crate::keys::bypass_on())
+}
+
+pub fn mouse_ok_in(n: &Node, bypass: bool) -> bool {
+    n.enabled && !n.offscreen && (bypass || !n.password) && n.rect[2] > n.rect[0] && n.rect[3] > n.rect[1]
 }
 
 /// Some(true/false) when the pattern has a readable postcondition, None when it has none
@@ -832,13 +838,24 @@ impl Engine {
         let (pattern, sent_err, dispatch_us) = match sent.dispatch {
             Dispatch::Stale => return Err(format!("stale e{r}")),
             Dispatch::Ambiguous(k) => return Err(format!("e{r} is ambiguous now ({k} elements match); snapshot again")),
-            Dispatch::NotSent(why) => return Ok(format!("w{wn} r{rev0} failed {}ms\n{why}; nothing was sent\n", eng(&ap))),
+            Dispatch::NotSent(why) => {
+                return Ok(format!(
+                    "w{wn} r{rev0} failed {}ms\n{why}; nothing was sent; {}\n",
+                    eng(&ap),
+                    crate::keys::NEXT_ROUTE
+                ));
+            }
             Dispatch::Sent {
                 pattern,
                 result: Err((msg, true)),
                 ..
             } => {
-                return Ok(format!("w{wn} r{rev0} failed {}ms\n{} refused: {msg}\n", eng(&ap), pattern.route()));
+                return Ok(format!(
+                    "w{wn} r{rev0} failed {}ms\n{} refused: {msg}; nothing happened in the app; {}\n",
+                    eng(&ap),
+                    pattern.route(),
+                    crate::keys::NEXT_ROUTE
+                ));
             }
             Dispatch::Sent {
                 pattern,

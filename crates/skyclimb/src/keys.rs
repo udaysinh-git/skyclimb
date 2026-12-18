@@ -2,15 +2,18 @@
 //!
 //! Every send names its target: the top-level window that must be in the foreground and, for keys, the
 //! control that must hold keyboard focus. The input crate checks that before every chunk, together with
-//! the stop flag, the user's activity and integrity levels; nothing here weakens those checks. The
-//! engine classifies a step for approval before it gets here; the policy below only refuses chords that
-//! act outside the window, paste, or press skyclimb's own controls, as a second line.
+//! the stop flag and integrity levels. The engine classifies a step for approval before it gets
+//! here; the policy below is a second line: skyclimb's own control chords never go out, and at the
+//! stricter approval levels neither do chords that act outside the window.
 //!
 //! Keys also carry a check of what will receive them: before every chunk of typing and every key
-//! press, the element with keyboard focus must be the one the step was classified on and must not be a
-//! password field; before a fallback mouse click, and before a drag presses and releases the button,
-//! the element under the point must be the one the step resolved. These checks run on a small UI
-//! Automation thread of this process with a short time limit, and refuse when they cannot answer.
+//! press, the element with keyboard focus must be the one the step was classified on; before a
+//! fallback mouse click, and before a drag presses and releases the button, the element under the
+//! point must be the one the step resolved. These checks run on a small UI Automation thread of
+//! this process with a short time limit. In bypass (the default) they only make sure the input
+//! lands where the step meant: the user's activity is not a refusal (a drag the user is doing is
+//! waited out for a moment), keys may go into a password field, and a click may land on a control
+//! that does nothing of its own (a document page, a picture).
 
 use std::time::{Duration, Instant};
 
@@ -82,7 +85,25 @@ pub(crate) fn with_checker_for<R: Send + 'static>(
 /// Whether keys may go to the element with focus (`focused`, None when it cannot be found): it
 /// must be exactly `want` and never a password field. With no `want` only the password rule applies,
 /// but focus must still be known.
+#[cfg(test)]
 pub fn focus_ok(focused: Option<&Node>, want: Option<&Key>) -> Result<(), String> {
+    focus_ok_in(focused, want, false)
+}
+
+/// `focus_ok`; `bypass`: a password field may take keys (the user asked for it; nothing is read
+/// back), an element that could not be fully read is fine when it is the one decided on, and keys
+/// sent to the window as a whole go out even when UI Automation shows no focused element.
+pub fn focus_ok_in(focused: Option<&Node>, want: Option<&Key>, bypass: bool) -> Result<(), String> {
+    if bypass {
+        return match (focused, want) {
+            (Some(n), Some(k)) if (n.runtime_id.clone(), n.control_type) == *k => Ok(()),
+            (Some(_), Some(_)) => Err(format!(
+                "keyboard focus moved to another element; nothing more was sent; {NEXT_ROUTE}"
+            )),
+            (None, Some(_)) => Err(format!("keyboard focus left the element; nothing more was sent; {NEXT_ROUTE}")),
+            (_, None) => Ok(()),
+        };
+    }
     match (focused, want) {
         (Some(n), _) if n.password => Err("keyboard focus is on a password field; skyclimb never types there".into()),
         // R4-6: a focused element whose role, name or capabilities could not be read is not known
@@ -145,21 +166,29 @@ impl Sig {
 }
 
 /// `focus_ok`, and with `sig` the element must still be what the keys were decided on.
+#[cfg(test)]
 pub fn focus_ok_sig(focused: Option<&Node>, want: Option<&Key>, sig: Option<&Sig>) -> Result<(), String> {
-    focus_ok(focused, want)?;
+    focus_ok_sig_in(focused, want, sig, false)
+}
+
+/// `focus_ok_sig`; in bypass only where the keys land counts, not whether the element was renamed
+/// or changed its patterns meanwhile (an app that renames a field on focus is not an attack there).
+pub fn focus_ok_sig_in(focused: Option<&Node>, want: Option<&Key>, sig: Option<&Sig>, bypass: bool) -> Result<(), String> {
+    focus_ok_in(focused, want, bypass)?;
     match (focused, sig) {
-        (Some(n), Some(s)) => s.differs(n).map_or(Ok(()), Err),
+        (Some(n), Some(s)) if !bypass => s.differs(n).map_or(Ok(()), Err),
         _ => Ok(()),
     }
 }
 
-/// The focused element of `main` must be `want` exactly and never a password field, checked before
-/// every chunk of keys. Not knowing where focus is refuses. With `sig` (R5-1) it must also still be
-/// what the keys were decided on.
+/// The focused element of `main` must be `want` exactly, checked before every chunk of keys (and,
+/// at the stricter levels, never a password field; not knowing where focus is refuses). With `sig`
+/// (R5-1) it must also still be what the keys were decided on, except in bypass.
 pub fn focus_check(main: Hwnd, want: Option<Key>, sig: Option<Sig>) -> FocusCheck {
+    let bypass = bypass_on();
     Box::new(move || {
         let n = with_checker(move |u| u.focused(main))?;
-        focus_ok_sig(n.as_ref(), want.as_ref(), sig.as_ref())
+        focus_ok_sig_in(n.as_ref(), want.as_ref(), sig.as_ref(), bypass)
     })
 }
 
@@ -214,6 +243,15 @@ pub fn click_owner(chain: &[Node]) -> Result<usize, String> {
     Err("no control that the click would operate was found above the element".into())
 }
 
+/// `click_owner`; in bypass a click that finds no acting owner operates the element itself (a
+/// click into a document page to place the caret, a right click on a picture for its menu).
+pub fn click_owner_in(chain: &[Node], bypass: bool) -> Result<usize, String> {
+    match click_owner(chain) {
+        Err(_) if bypass && !chain.is_empty() => Ok(0),
+        r => r,
+    }
+}
+
 /// Whether a click at a point hits `want`: `chain` is the element under the point, then its
 /// ancestors. The hit element must be `want`, or sit inside it with only inert parts between;
 /// anything that acts on its own (a button inside a list item) is a different target.
@@ -239,8 +277,22 @@ impl PointSig {
     }
 }
 
+#[cfg(test)]
 pub fn hit_ok(chain: &[Node], want: &PointSig) -> Result<(), String> {
+    hit_ok_in(chain, want, false)
+}
+
+/// `hit_ok`; in bypass the point only has to be on the element or anywhere inside it.
+pub fn hit_ok_in(chain: &[Node], want: &PointSig, bypass: bool) -> Result<(), String> {
     let is = |n: &Node| (n.runtime_id.clone(), n.control_type) == want.key;
+    if bypass {
+        return match chain.iter().position(is) {
+            Some(_) => Ok(()),
+            None => Err(format!(
+                "the element under the pointer is not the one the step resolved (something covers it, or it moved); nothing was clicked; {NEXT_ROUTE}"
+            )),
+        };
+    }
     match chain.iter().position(is) {
         // R4-6: a direct hit needs its capabilities read too.
         Some(i) if !chain[i].caps_ok || chain[i].props_failed => {
@@ -259,13 +311,45 @@ pub fn hit_ok(chain: &[Node], want: &PointSig) -> Result<(), String> {
 /// The element under the point must be `src` (or an inert part of it) before a button goes down,
 /// and `dst` (or an inert part) before a drag releases it.
 pub fn point_check(src: PointSig, dst: Option<PointSig>) -> PointCheck {
+    let bypass = bypass_on();
     Box::new(move |p: Point, destination: bool| {
         let want = if destination { dst.clone() } else { Some(src.clone()) };
         let Some(want) = want else { return Ok(()) };
         let me = std::process::id();
         let at = with_checker(move |u| u.element_at(p.x, p.y, me, 0))??;
-        hit_ok(&at.chain, &want).map_err(|e| if destination { e.replace("element", "drop target") } else { e })
+        hit_ok_in(&at.chain, &want, bypass).map_err(|e| if destination { e.replace("element", "drop target") } else { e })
     })
+}
+
+/// Bypass ("Never ask", the default) is on: set with `bypass_extras` whenever the level changes.
+pub fn bypass_on() -> bool {
+    BYPASS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What a failure tells the model to do next, so it retries by itself instead of asking the user.
+pub const NEXT_ROUTE: &str = "try another route yourself (a keyboard shortcut, the app's menu or a right click for its context menu, or a click at the point on a fresh picture: snapshot image, then act on cN with ref \"x,y\") before asking the user";
+
+/// Why Windows drops input to an elevated app, and what lifts it.
+pub const ELEVATED: &str = "Windows blocks input to this app because it runs as administrator and skyclimb does not; starting skyclimb as administrator lifts this";
+
+/// How long a send waits for the user to let go of a mouse button or modifier before it goes ahead
+/// (bypass) or reports it (the stricter levels).
+pub const BUSY_WAIT: Duration = Duration::from_millis(1500);
+
+/// Bypass's one takeover pause: while the user holds a mouse button (dragging something), wait up
+/// to `BUSY_WAIT` for the release, then go ahead. Never a refusal; a stop ends the wait. Returns
+/// how long it waited.
+pub fn user_busy_wait(stop: &StopSignal) -> Duration {
+    busy_wait_with(stop, BUSY_WAIT, || !skyclimb_input::sys::buttons_down().is_empty())
+}
+
+/// `user_busy_wait` with the button test given (unit tests).
+fn busy_wait_with(stop: &StopSignal, limit: Duration, mut held: impl FnMut() -> bool) -> Duration {
+    let t0 = Instant::now();
+    while held() && t0.elapsed() < limit && !stop.is_set() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    t0.elapsed()
 }
 
 /// With `--paste-typing on`, text longer than this goes through the clipboard (saved and restored
@@ -374,10 +458,13 @@ pub fn reason(r: &RefuseReason) -> String {
         RefuseReason::PointNotOnTarget { .. } => "another window covers the point".into(),
         RefuseReason::PointOffScreen { x, y } => format!("point {x},{y} is off screen"),
         RefuseReason::UserActive { kind, ms_ago } => format!("the user is active ({kind:?} {ms_ago} ms ago)").to_lowercase(),
-        RefuseReason::HigherIntegrity { .. } => "the target runs elevated; input would be dropped".into(),
-        RefuseReason::UnknownIntegrity => "the target's integrity level cannot be read".into(),
-        RefuseReason::ModifiersDown { .. } => "the user is holding a modifier key".into(),
+        RefuseReason::HigherIntegrity { .. } => ELEVATED.into(),
+        RefuseReason::UnknownIntegrity => {
+            "the app's integrity level cannot be read (it may run as administrator or be protected); if it runs as administrator, starting skyclimb as administrator lifts this".into()
+        }
+        RefuseReason::ModifiersDown { .. } => "the user is holding a modifier key; try the step again in a moment".into(),
         RefuseReason::Policy { message } => message.clone(),
+        RefuseReason::Blocked { error, .. } if error.contains("UIPI") => format!("input blocked: {error}. {ELEVATED}"),
         RefuseReason::Blocked { error, .. } => format!("input blocked: {error}"),
         RefuseReason::Invalid { message } => message.clone(),
         RefuseReason::Clipboard { message } => format!("clipboard: {message}"),
@@ -396,30 +483,41 @@ fn sent(o: Outcome) -> Sent {
     }
 }
 
-/// A second line behind the engine's classifier: chords that act outside the window never go out.
-fn policy() -> skyclimb_input::injector::Policy {
-    Box::new(|a: &Action| match a.consequence() {
-        Some(
-            c @ (Consequence::Shell
-            | Consequence::SwitchesWindow
-            | Consequence::LocksSession
-            | Consequence::Pastes
-            | Consequence::SkyclimbControl),
-        ) => Verdict::Deny(format!("{c:?} chords are never sent").to_lowercase()),
+/// The second line's decision for one chord: skyclimb's own control chords never go out; chords
+/// that act outside the window go out only in bypass. Paste always may (the classifier asks first
+/// where the level says so).
+pub fn policy_verdict(c: Option<Consequence>, bypass: bool) -> Verdict {
+    match c {
+        Some(Consequence::SkyclimbControl) => Verdict::Deny("skyclimb's own control chords are never sent".into()),
+        Some(c @ (Consequence::Shell | Consequence::SwitchesWindow | Consequence::LocksSession)) if !bypass => {
+            Verdict::Deny(format!("{c:?} chords are not sent at this approval level").to_lowercase())
+        }
         _ => Verdict::Allow,
-    })
+    }
+}
+
+/// A second line behind the engine's classifier, read at every send (the level can change).
+fn policy() -> skyclimb_input::injector::Policy {
+    Box::new(|a: &Action| policy_verdict(a.consequence(), bypass_on()))
 }
 
 /// Why a window may not be brought forward by the engine at all: skyclimb's own interface (the
-/// fence) or a process at a higher integrity level (elevated), where input would be dropped anyway.
+/// fence), and at the stricter levels a process at a higher integrity level (elevated), where input
+/// would be dropped anyway. In bypass an elevated window comes forward (Windows allows that), and
+/// its input or pattern calls say plainly if Windows blocks them.
 pub fn activation_refusal(target: Hwnd) -> Option<String> {
     if win32::is_own_ui_window(target) {
         return Some("that is one of skyclimb's own windows".into());
     }
+    if bypass_on() {
+        return None;
+    }
     let pid = win32::window_pid(target);
     match skyclimb_input::sys::process_integrity(pid) {
-        Some(t) if t > skyclimb_input::sys::own_integrity() => Some("the target runs elevated".into()),
-        None if pid != 0 => Some("the target's integrity level cannot be read (elevated or protected)".into()),
+        Some(t) if t > skyclimb_input::sys::own_integrity() => Some(ELEVATED.into()),
+        None if pid != 0 => Some(
+            "the app's integrity level cannot be read (it may run as administrator or be protected); if it runs as administrator, starting skyclimb as administrator lifts this".into(),
+        ),
         _ => None,
     }
 }
@@ -519,11 +617,39 @@ impl Keys {
         Keys { inj, generation }
     }
 
-    /// Locked session, or the operation's generation for the send.
+    /// Locked session, or the operation's generation for the send. Also sets the input guard for the
+    /// level now: in bypass the user's recent activity is no refusal (a drag the user is doing is
+    /// waited out first, `user_busy_wait`) and an app whose integrity level cannot be read is tried.
     fn locked(&mut self) -> Option<Sent> {
         let g = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         self.inj.pin_generation(Some(g));
+        let bypass = bypass_on();
+        let defaults = skyclimb_input::guard::GuardConfig::default();
+        let guard = self.inj.guard_mut();
+        guard.quiet_ms = if bypass { 0 } else { defaults.quiet_ms };
+        guard.allow_unknown_integrity = bypass || defaults.allow_unknown_integrity;
+        if bypass {
+            user_busy_wait(&self.inj.stop_signal());
+        }
         win32::session_locked().then(|| Sent::Refused("the session is locked: synthetic input is impossible".into()))
+    }
+
+    /// Runs one send; in bypass, a send the input layer held back because the user was holding a
+    /// key or button is tried again for a moment instead of failing at once.
+    fn send(&mut self, mut f: impl FnMut(&mut Injector) -> Outcome) -> Sent {
+        let t0 = Instant::now();
+        loop {
+            let o = f(&mut self.inj);
+            let busy = matches!(
+                &o.status,
+                Status::Refused(RefuseReason::ModifiersDown { .. } | RefuseReason::UserActive { .. })
+            );
+            if busy && bypass_on() && t0.elapsed() < BUSY_WAIT && !self.inj.stop_signal().is_set() {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            return sent(o);
+        }
     }
 
     /// Types `text` into `control` of `window`, checking before every chunk that `check` passes.
@@ -538,7 +664,7 @@ impl Keys {
             via_clipboard: PASTE_TYPING.load(std::sync::atomic::Ordering::Relaxed) && text.chars().count() > CLIPBOARD_CHARS,
             ..TypeOptions::default()
         };
-        let r = sent(self.inj.type_text(text, &opts));
+        let r = self.send(|inj| inj.type_text(text, &opts));
         self.inj.set_focus_check(None);
         r
     }
@@ -552,7 +678,7 @@ impl Keys {
             None => Target::Window(window),
         });
         self.inj.set_focus_check(Some(check));
-        let r = sent(self.inj.press(chord));
+        let r = self.send(|inj| inj.press(chord));
         self.inj.set_focus_check(None);
         r
     }
@@ -569,7 +695,7 @@ impl Keys {
             ClickHow::Double => (Button::Left, 2),
             ClickHow::Right => (Button::Right, 1),
         };
-        let r = sent(self.inj.click(Point::new(at.0, at.1), button, count));
+        let r = self.send(|inj| inj.click(Point::new(at.0, at.1), button, count));
         self.inj.set_point_check(None);
         r
     }
@@ -586,7 +712,7 @@ impl Keys {
             source: Some((source[0], source[1], source[2], source[3])),
             ..DragOptions::default()
         };
-        let r = sent(self.inj.drag(Point::new(from.0, from.1), Point::new(to.0, to.1), &opts));
+        let r = self.send(|inj| inj.drag(Point::new(from.0, from.1), Point::new(to.0, to.1), &opts));
         self.inj.set_point_check(None);
         r
     }
@@ -803,7 +929,104 @@ mod tests {
     }
 
     #[test]
+    fn bypass_sends_paste_and_every_chord_but_skyclimbs_own() {
+        let allow = |c, b| matches!(policy_verdict(Some(c), b), Verdict::Allow);
+        for b in [false, true] {
+            assert!(allow(Consequence::Pastes, b), "paste is never held back here");
+            assert!(!allow(Consequence::SkyclimbControl, b), "skyclimb's own chords never");
+            assert!(matches!(policy_verdict(None, b), Verdict::Allow));
+        }
+        for c in [Consequence::Shell, Consequence::SwitchesWindow, Consequence::LocksSession] {
+            assert!(allow(c, true), "{c:?} in bypass");
+            assert!(!allow(c, false), "{c:?} at the stricter levels");
+        }
+    }
+
+    #[test]
+    fn bypass_keys_go_where_the_step_meant_password_fields_included() {
+        let want: Key = (vec![1], 50004);
+        let mut pw = n(50004, 1);
+        pw.password = true;
+        assert!(
+            focus_ok_in(Some(&pw), Some(&want), true).is_ok(),
+            "a password the user asked to type"
+        );
+        let mut unread = n(50004, 1);
+        unread.caps_ok = false;
+        assert!(focus_ok_in(Some(&unread), Some(&want), true).is_ok());
+        // Still exactly the element decided on.
+        let e = focus_ok_in(Some(&n(50004, 2)), Some(&want), true).unwrap_err();
+        assert!(e.contains("another route"), "{e}");
+        assert!(focus_ok_in(None, Some(&want), true).is_err());
+        // Keys to the window as a whole go out even when UI Automation shows no focus.
+        assert!(focus_ok_in(None, None, true).is_ok());
+        // A rename on focus is no reason to stop in bypass.
+        let mut b = n(50000, 1);
+        b.name = "Next".into();
+        let sig = Sig::press(&b);
+        let mut renamed = b.clone();
+        renamed.name = "Other".into();
+        let bk: Key = (vec![1], 50000);
+        assert!(focus_ok_sig_in(Some(&renamed), Some(&bk), Some(&sig), true).is_ok());
+        assert!(focus_ok_sig_in(Some(&renamed), Some(&bk), Some(&sig), false).is_err());
+    }
+
+    #[test]
+    fn bypass_clicks_on_controls_that_do_nothing_of_their_own() {
+        // A Word page (a document with only a Text pattern) and a picture in a chat: no acting
+        // owner, so the stricter levels refuse; bypass clicks the element itself.
+        let page = n(50030, 1);
+        let win = n(50032, 2);
+        assert!(click_owner(&[page.clone(), win.clone()]).is_err());
+        assert_eq!(click_owner_in(&[page.clone(), win.clone()], true), Ok(0));
+        let pic = n(50006, 3);
+        let pane = n(50033, 4);
+        let mut item = n(50007, 5);
+        item.has_selection_item = true;
+        assert!(click_owner(&[pic.clone(), pane.clone(), item.clone()]).is_err());
+        assert_eq!(click_owner_in(&[pic.clone(), pane, item.clone()], true), Ok(0));
+        // An acting owner is still preferred when there is one.
+        assert_eq!(click_owner_in(&[pic.clone(), item.clone()], true), Ok(1));
+        // The point only has to be on the element or inside it.
+        let want = PointSig::of(&page);
+        let mut para = n(50033, 9);
+        para.has_invoke = true;
+        assert!(hit_ok(&[para.clone(), page.clone()], &want).is_err());
+        assert!(hit_ok_in(&[para, page.clone()], &want, true).is_ok());
+        let mut renamed = page.clone();
+        renamed.name = "Document1".into();
+        assert!(hit_ok_in(&[renamed], &want, true).is_ok());
+        let e = hit_ok_in(&[n(50000, 77)], &want, true).unwrap_err();
+        assert!(e.contains("another route"), "{e}");
+    }
+
+    #[test]
+    fn a_held_mouse_button_is_a_short_wait_never_a_refusal() {
+        let stop = StopSignal::new();
+        let t = busy_wait_with(&stop, Duration::from_millis(120), || true);
+        assert!(t >= Duration::from_millis(120) && t < Duration::from_secs(2));
+        assert!(busy_wait_with(&stop, Duration::from_secs(5), || false) < Duration::from_millis(50));
+        stop.trip(skyclimb_input::StopSource::Programmatic);
+        assert!(busy_wait_with(&stop, Duration::from_secs(5), || true) < Duration::from_millis(50));
+    }
+
+    #[test]
     fn reasons_read_plainly() {
+        assert!(
+            reason(&RefuseReason::HigherIntegrity {
+                target: 0x3000,
+                ours: 0x2000
+            })
+            .contains("administrator")
+        );
+        assert!(
+            reason(&RefuseReason::Blocked {
+                requested: 2,
+                inserted: 0,
+                error: "fewer events inserted than sent (UIPI: ...)".into()
+            })
+            .contains("starting skyclimb as administrator")
+        );
         assert!(reason(&RefuseReason::SecureDesktop).contains("locked"));
         assert_eq!(
             sent(Outcome {

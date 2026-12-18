@@ -302,6 +302,15 @@ fn connection_in_place(p: &Pipe, handle: &Handler) {
     }
 }
 
+/// The program at the other end of a server pipe handle (the client).
+pub fn client_image(h: HANDLE) -> String {
+    let mut pid = 0u32;
+    if unsafe { GetNamedPipeClientProcessId(h, &mut pid) }.is_err() {
+        return String::new();
+    }
+    super::win32::process_path(pid)
+}
+
 /// The program that serves the pipe a client handle is connected to.
 pub fn server_image(h: HANDLE) -> String {
     let mut pid = 0u32;

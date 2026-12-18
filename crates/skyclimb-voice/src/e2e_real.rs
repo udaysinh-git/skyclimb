@@ -361,6 +361,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         ],
         server_env: vec![("SKYCLIMB_TEST_ONLY_PID".into(), tw.pid.to_string())],
         extra_prompt: Some(PROMPT.into()),
+        attach: false,
     };
     let opts = CoreOpts {
         input: Input::Feed,

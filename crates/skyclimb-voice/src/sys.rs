@@ -356,6 +356,33 @@ pub fn mem_info() -> Option<MemInfo> {
     })
 }
 
+/// Memory of another process (a Claude Code session this pop-up started), or None.
+pub fn mem_of(pid: u32) -> Option<MemInfo> {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let mut c = PROCESS_MEMORY_COUNTERS_EX {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a query-only handle, closed below; the counters as in `mem_info`.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let r = GetProcessMemoryInfo(
+            h,
+            (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+            c.cb,
+        );
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+        r.ok()?;
+    }
+    Some(MemInfo {
+        private: c.PrivateUsage,
+        peak_private: c.PeakPagefileUsage,
+        working_set: c.WorkingSetSize,
+        peak_working_set: c.PeakWorkingSetSize,
+    })
+}
+
 /// User plus kernel CPU time of this process.
 pub fn cpu_time() -> Option<Duration> {
     use windows::Win32::Foundation::FILETIME;

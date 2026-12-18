@@ -48,6 +48,8 @@ pub enum Ev {
     /// stdin closed or the WAV file has been played.
     InputDone,
     Brain(BrainEvent, Instant),
+    /// An event from a session beside the first (its slot number).
+    Side(u32, BrainEvent, Instant),
     Backend(BackendMsg),
     /// A control pipe reply.
     Control {
@@ -214,6 +216,10 @@ pub enum ListenCmd {
 const PARTIAL_DELAY: Duration = Duration::from_millis(360);
 /// How long a clause waits for the engine's `point` answer before it goes without it.
 const POINT_WAIT: Duration = Duration::from_millis(700);
+/// The bar's error when the model session runs without a reachable engine.
+const ENGINE_MISSING: &str = "The skyclimb engine did not start, so nothing on screen can be done. Restart skyclimb.";
+/// After the session is ready, the engine is asked once whether it answers.
+const ENGINE_CHECK: Duration = Duration::from_secs(3);
 /// A clause said this long after the running task's last clause is a new task (queued).
 const NEW_TASK_GAP: Duration = Duration::from_millis(1500);
 /// While an instant command has acted on the open clause, its end waits this long.
@@ -326,6 +332,41 @@ struct Clause {
     rec: Rec,
     /// Queue task id, when this clause is a queued task being run.
     qid: Option<u32>,
+}
+
+/// A task running in a session beside the first one.
+struct SideTask {
+    slot: u32,
+    /// Its number on screen and by voice ("stop task 2"); the first session's task is 1.
+    n: u8,
+    text: String,
+    /// The window in front when it was asked.
+    fg: isize,
+    since: Instant,
+    clauses: Vec<Clause>,
+}
+
+/// Sessions beside the first and the tasks they run (see `pool`).
+#[derive(Default)]
+struct Sides {
+    pool: crate::pool::Pool,
+    links: std::collections::HashMap<u32, Box<dyn BrainLink>>,
+    spawned: std::collections::HashMap<u32, Instant>,
+    tasks: Vec<SideTask>,
+    /// The first session's task as the router sees it: what was asked, the window in front, when.
+    main: Option<(String, isize, Instant)>,
+    /// Approval id to the session whose task asked for it.
+    approvals: std::collections::HashMap<String, u32>,
+    /// How to start one: Claude Code with this config, or a stub (tests).
+    cfg: Option<BrainConfig>,
+    stub: bool,
+    /// App names the router matches requests against.
+    apps: Vec<String>,
+    mem_at: Option<Instant>,
+    /// A session failed to start: wait before trying again.
+    retry_at: Option<Instant>,
+    /// When to ask the engine whether it answers (once, after the first session is ready).
+    engine_check: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -663,11 +704,13 @@ struct Core {
     resume_code: Option<String>,
     /// A yes or resume said without its code, waiting a moment for the digits alone.
     code_wait: Option<(CodeFor, Instant)>,
+    /// Tasks run beside the first session's.
+    side: Sides,
 }
 
 /// The request id in an engine reply such as `NEEDS_APPROVAL id=a7: ...` (the reply's other text
 /// is never used).
-fn needs_approval_id(r: &str) -> Option<String> {
+pub(crate) fn needs_approval_id(r: &str) -> Option<String> {
     let rest = r.trim_start().strip_prefix("NEEDS_APPROVAL id=")?;
     let id: String = rest.chars().take_while(char::is_ascii_alphanumeric).collect();
     (id.len() > 1 && id.starts_with('a') && id[1..].chars().all(|c| c.is_ascii_digit())).then_some(id)
@@ -813,6 +856,10 @@ impl Core {
             challenge: None,
             resume_code: None,
             code_wait: None,
+            side: Sides {
+                apps: crate::pool::app_words(&[]),
+                ..Sides::default()
+            },
         }
     }
 }
@@ -899,11 +946,16 @@ pub fn run(o: CoreOpts, tx: Sender<Ev>, rx: Receiver<Ev>, popup: Option<PopupHan
 
     // Claude Code first: it warms up while the speech model loads.
     match c.o.brain.clone() {
-        BrainChoice::Claude(cfg) => {
+        BrainChoice::Claude(mut cfg) => {
+            // Tasks side by side (off by default): the engine lets the further sessions join it.
+            if c.ui_set.parallel_tasks > 1 && matches!(cfg.server, crate::brain::McpServer::Skyclimb { .. }) {
+                cfg.server_args.extend(["--sessions".to_string(), "on".to_string()]);
+            }
             let t = Instant::now();
             match Brain::spawn(&cfg, tx.clone()) {
                 Ok(b) => {
                     c.brain = Some(Box::new(b));
+                    c.side.cfg = Some(cfg.clone());
                     c.brain_spawned = Some(t);
                     timing::event("brain_spawned", Instant::now(), json!({ "model": cfg.model }));
                     c.set_status("Starting Claude Code");
@@ -913,6 +965,7 @@ pub fn run(o: CoreOpts, tx: Sender<Ev>, rx: Receiver<Ev>, popup: Option<PopupHan
         }
         BrainChoice::Stub => {
             c.brain = Some(Box::new(StubBrain::spawn(tx.clone())));
+            c.side.stub = true;
             c.brain_spawned = Some(Instant::now());
         }
         BrainChoice::None => c.primed = true,
@@ -1430,6 +1483,7 @@ impl Core {
                 self.input_done = Some(Instant::now());
             }
             Ev::Brain(e, at) => self.on_brain(e, at),
+            Ev::Side(n, e, at) => self.on_side(n, e, at),
             Ev::Backend(m) => {
                 let heard = self.backend.as_mut().map(|b| b.on_message(m)).unwrap_or_default();
                 for h in heard {
@@ -1509,6 +1563,7 @@ impl Core {
                         self.save_words();
                     }
                 }
+                self.side.apps = crate::pool::app_words(&names);
                 self.commands.set_index(names);
             }
             Ev::Approve { yes, id, nonce } => {
@@ -1566,6 +1621,11 @@ impl Core {
 
     fn tick(&mut self) {
         let now = Instant::now();
+        if self.side.engine_check.is_some_and(|t| now >= t) {
+            self.side.engine_check = None;
+            self.control.send("status");
+        }
+        self.pool_tick(now);
         if self.last_mem.elapsed() > Duration::from_secs(10) {
             let state = if !self.voice.echo(now) && self.listening {
                 "listening"
@@ -2599,6 +2659,12 @@ impl Core {
     /// Writes `text` on screen as a reply card of `kind` (answer, question, failed, status): beside
     /// the marks the agent just drew, else above the bar while it shows.
     fn caption(&mut self, kind: &str, text: &str) {
+        self.caption_for(kind, 0, text);
+    }
+
+    /// `caption` for task `n` of several (0: the first session's, shown as before): each task has
+    /// its own status line, stacked above the bar.
+    fn caption_for(&mut self, kind: &str, n: u8, text: &str) {
         let t = text.trim();
         if t.is_empty() {
             return;
@@ -2607,7 +2673,9 @@ impl Core {
             (true, Some(r)) => format!(" bar={},{},{},{}", r[0], r[1], r[2], r[3]),
             _ => String::new(),
         };
-        self.control.send(format!("caption {kind}{bar} :{}", crate::commands::pipe_text(t)));
+        let task = if n > 0 { format!(" task={n}") } else { String::new() };
+        self.control
+            .send(format!("caption {kind}{task}{bar} :{}", crate::commands::pipe_text(t)));
     }
 
     /// "Talk to me" / "stop talking", and the Replies setting. Spoken replies start at Brief when they
@@ -3571,6 +3639,7 @@ impl Core {
                 self.control.send("screen clear");
                 self.set_status("Cleared");
             }
+            Ctl::StopTask(n) => self.stop_one(n),
             Ctl::ShowAgain => {
                 self.control.send("screen again");
                 self.set_status("Showing it again");
@@ -4774,6 +4843,11 @@ impl Core {
             self.finish(rec);
             return;
         }
+        // Tasks side by side (when on): independent work goes to a session of its own, a follow-up
+        // to its task's session; everything else takes the first session's path below.
+        if !direct && self.route_apart(&text, &mut rec) {
+            return;
+        }
         let running_since = self.clauses.iter().filter(|c| !c.done).filter_map(|c| c.sent).max();
         let new_task = !direct
             && self.task_running()
@@ -4835,6 +4909,12 @@ impl Core {
                 c.rec.model = true;
                 c.rec.clause = Some(c.id);
                 if !self.task_running() {
+                    // The engine learns only whether the user's words mention the clipboard (a
+                    // paste they asked for runs without a question). Long requests are cut to fit
+                    // the pipe's line.
+                    let words: String = c.text.chars().take(300).collect();
+                    self.control.send(format!("request {}", crate::commands::pipe_text(&words)));
+                    self.side.main = Some((c.text.clone(), crate::sys::foreground(), now));
                     // The next command clears the last reply on screen.
                     self.control.send("caption clear");
                     self.caption_at = None;
@@ -4864,6 +4944,8 @@ impl Core {
         }
         self.control.purge();
         self.cancel_local(label);
+        // Bare stop stops everything: the tasks beside the first end too.
+        self.stop_sides();
         cues::play(Cue::Stopped);
     }
 
@@ -4969,7 +5051,12 @@ impl Core {
 
     /// The running task finished: start the next queued one.
     fn run_queue(&mut self) {
-        if self.task_running() || self.approval.is_some() || self.mode_pending() {
+        if self.approval.is_some() || self.mode_pending() {
+            return;
+        }
+        if self.task_running() {
+            // The first session is busy: queued independent work can start beside it.
+            self.run_queue_apart();
             return;
         }
         let Some((qid, text)) = self.queue.pop_front() else { return };
@@ -4999,6 +5086,7 @@ impl Core {
     fn on_control(&mut self, id: u64, msg: &str, reply: Result<String, String>, sent: Instant, at: Instant) {
         let cmd = control::command_word(msg);
         let ok = control::reply_ok(msg, &reply);
+        self.engine_health(&reply, at);
         if cmd != "status" {
             timing::event(
                 "control_reply",
@@ -5101,6 +5189,13 @@ impl Core {
                 fire: Some(at),
                 ..Rec::default()
             };
+            // A request a task beside the first asked for goes back to that task's session.
+            if let Some(slot) = self.side.approvals.remove(&approval)
+                && self.side.tasks.iter().any(|t| t.slot == slot)
+                && self.follow_side(slot, text.clone(), rec.clone())
+            {
+                return;
+            }
             self.send_now(text, None, rec);
             return;
         }
@@ -5109,6 +5204,520 @@ impl Core {
             timing::event("stop_failed", at, json!({ "detail": reply.err() }));
             self.voice.error("The stop did not reach the engine. Press control alt backspace.");
             self.set_status("Stop not delivered: press the stop hotkey");
+        }
+    }
+
+    /// A pop-up whose model session has no engine must not look ready: any control message that
+    /// finds no engine on the pipe puts a plain error on the bar; the next answer clears it.
+    fn engine_health(&mut self, reply: &Result<String, String>, at: Instant) {
+        if !matches!(self.o.control, ControlChoice::Pipe(_)) {
+            return;
+        }
+        match reply {
+            Err(e) if control::engine_missing(e) => {
+                if !self.error.as_ref().is_some_and(|x| x.kind == ErrKind::EngineUnreachable) {
+                    timing::event("engine_unreachable", at, json!({ "primed": self.primed }));
+                    self.error = Some(UiError {
+                        kind: ErrKind::EngineUnreachable,
+                        text: ENGINE_MISSING.into(),
+                    });
+                    self.set_status("The skyclimb engine is not running");
+                }
+            }
+            Ok(_) => {
+                if self.error.as_ref().is_some_and(|x| x.kind == ErrKind::EngineUnreachable) {
+                    self.error = None;
+                    timing::event("engine_reachable", at, json!({}));
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    // ---- Tasks side by side (see `pool`) ----------------------------------------------------
+
+    /// Tasks that may run at once: the setting, or 1 without a way to start more sessions.
+    fn cap(&self) -> usize {
+        if self.side.cfg.is_none() && !self.side.stub {
+            return 1;
+        }
+        self.ui_set.parallel_tasks.clamp(1, 5) as usize
+    }
+
+    /// The model for a session beside the first: the "quick tasks model" setting, or the main one.
+    fn side_model(&self) -> String {
+        let main = self.side.cfg.as_ref().map_or_else(|| "stub".to_string(), |c| c.model.clone());
+        match self.ui_set.quick_model.trim() {
+            "" | "same" => main,
+            m => m.to_string(),
+        }
+    }
+
+    /// The tasks in flight, as the router sees them.
+    fn running(&self) -> Vec<crate::pool::Running> {
+        use crate::pool::{Owner, Running};
+        let mut v = Vec::new();
+        if self.task_running()
+            && let Some((text, fg, since)) = &self.side.main
+        {
+            v.push(Running {
+                owner: Owner::Main,
+                text: text.clone(),
+                fg: *fg,
+                since: *since,
+            });
+        }
+        v.extend(self.side.tasks.iter().map(|t| Running {
+            owner: Owner::Side(t.slot),
+            text: t.text.clone(),
+            fg: t.fg,
+            since: t.since,
+        }));
+        v
+    }
+
+    /// Starts one more session (a warm spare). It joins the first session's engine.
+    fn spawn_side(&mut self) {
+        let now = Instant::now();
+        if self.side.retry_at.is_some_and(|t| now < t) {
+            return;
+        }
+        let model = self.side_model();
+        let id = self.side.pool.add(&model, now);
+        let tag = crate::brain::Tag::Side(id);
+        let link: Result<Box<dyn BrainLink>, String> = if self.side.stub {
+            Ok(Box::new(StubBrain::spawn_as(self.tx.clone(), tag)))
+        } else if let Some(cfg) = &self.side.cfg {
+            Brain::spawn_as(&cfg.side(&model), self.tx.clone(), tag).map(|b| Box::new(b) as Box<dyn BrainLink>)
+        } else {
+            Err("no way to start a session".into())
+        };
+        match link {
+            Ok(l) => {
+                self.side.links.insert(id, l);
+                self.side.spawned.insert(id, now);
+                timing::event("side_spawned", now, json!({ "slot": id, "model": model }));
+            }
+            Err(e) => {
+                self.side.pool.remove(id);
+                self.side.retry_at = Some(now + Duration::from_secs(60));
+                timing::event("side_spawn_failed", now, json!({ "detail": e }));
+            }
+        }
+    }
+
+    /// Closes a session beside the first, ending its task if it had one.
+    fn close_side(&mut self, id: u32, why: &str) {
+        if let Some(i) = self.side.tasks.iter().position(|t| t.slot == id) {
+            let t = self.side.tasks.remove(i);
+            self.end_side_task(t, why, true, Instant::now());
+        }
+        // Dropping the link ends its Claude Code process (and its shim with it).
+        self.side.links.remove(&id);
+        self.side.spawned.remove(&id);
+        self.side.pool.remove(id);
+        self.side.approvals.retain(|_, s| *s != id);
+        timing::event("side_closed", Instant::now(), json!({ "slot": id, "why": why }));
+    }
+
+    /// Keeps one warm spare while there is room, closes extras idle too long, logs their memory.
+    fn pool_tick(&mut self, now: Instant) {
+        let cap = self.cap();
+        for id in self.side.pool.to_unload(cap, now, crate::pool::IDLE_UNLOAD) {
+            self.close_side(id, "idle");
+        }
+        // The engine runs inside the first session: spares start once it is up and nothing is stopped.
+        if self.primed && self.brain.is_some() && self.stopped.is_none() && self.side.pool.wants_spare(cap) {
+            self.spawn_side();
+        }
+        if !self.side.links.is_empty()
+            && self
+                .side
+                .mem_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(60))
+        {
+            self.side.mem_at = Some(now);
+            let mb = |b: usize| (b as f64 / 1_048_576.0 * 10.0).round() / 10.0;
+            let mut rows = Vec::new();
+            let main = self.brain.as_ref().and_then(|b| b.pid());
+            for (slot, pid) in std::iter::once((0, main)).chain(self.side.links.iter().map(|(id, l)| (*id, l.pid()))) {
+                if let Some(m) = pid.and_then(crate::sys::mem_of) {
+                    rows.push(json!({ "slot": slot, "working_set_mb": mb(m.working_set), "private_mb": mb(m.private) }));
+                }
+            }
+            timing::event("pool_mem", now, json!({ "sessions": rows }));
+        }
+    }
+
+    /// Starts `text` as a task of its own in session `slot`. False when that session is gone.
+    fn start_side(&mut self, slot: u32, text: String, mut rec: Rec, qid: Option<u32>, fg: isize) -> bool {
+        let Some(link) = self.side.links.get_mut(&slot) else { return false };
+        if let Err(e) = link.send(&text) {
+            timing::event("side_send_failed", Instant::now(), json!({ "slot": slot, "detail": e }));
+            self.close_side(slot, "send failed");
+            return false;
+        }
+        let now = Instant::now();
+        let n = (2..=9u8).find(|n| !self.side.tasks.iter().any(|t| t.n == *n)).unwrap_or(9);
+        if let Some(s) = self.side.pool.get(slot) {
+            s.busy = true;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        timing::event(
+            "sent",
+            now,
+            json!({ "clause": id, "slot": slot, "task": n, "since_stable_ms": rec.fire.map(|f| ms_between(f, now)), "pre_parsed": rec.preparsed, "text": text }),
+        );
+        rec.sent = Some(now);
+        rec.fire.get_or_insert(now);
+        rec.model = true;
+        rec.clause = Some(id);
+        let words: String = text.chars().take(300).collect();
+        self.control.send(format!("request {}", crate::commands::pipe_text(&words)));
+        self.caption_for("status", n, &format!("Task {n}: starting\u{2026}"));
+        cues::play(Cue::Heard);
+        self.set_status(&format!("Task {n} started alongside"));
+        self.side.tasks.push(SideTask {
+            slot,
+            n,
+            text: text.clone(),
+            fg,
+            since: now,
+            clauses: vec![Clause {
+                id,
+                text,
+                stable: now,
+                speech_end: rec.speech_end,
+                sent: Some(now),
+                took: None,
+                first_tool: false,
+                done: false,
+                rec,
+                qid,
+            }],
+        });
+        true
+    }
+
+    /// Sends a follow-up to a side task's session (Claude Code folds it into the running turn).
+    fn follow_side(&mut self, slot: u32, text: String, mut rec: Rec) -> bool {
+        let Some(link) = self.side.links.get_mut(&slot) else { return false };
+        if link.send(&text).is_err() {
+            return false;
+        }
+        let now = Instant::now();
+        let id = self.next_id;
+        self.next_id += 1;
+        timing::event("sent", now, json!({ "clause": id, "slot": slot, "follow_up": true, "text": text }));
+        rec.sent = Some(now);
+        rec.fire.get_or_insert(now);
+        rec.model = true;
+        rec.clause = Some(id);
+        let Some(t) = self.side.tasks.iter_mut().find(|t| t.slot == slot) else {
+            return false;
+        };
+        t.clauses.push(Clause {
+            id,
+            text,
+            stable: now,
+            speech_end: rec.speech_end,
+            sent: Some(now),
+            took: None,
+            first_tool: false,
+            done: false,
+            rec,
+            qid: None,
+        });
+        true
+    }
+
+    /// A side task is over: its records, its status line, its session free again.
+    fn end_side_task(&mut self, t: SideTask, line: &str, cancelled: bool, at: Instant) {
+        for mut c in t.clauses.into_iter().filter(|c| !c.done) {
+            timing::event(
+                "turn_end",
+                at,
+                json!({ "clause": c.id, "slot": t.slot, "cancelled": cancelled, "since_sent_ms": c.sent.map(|s| ms_between(s, at)) }),
+            );
+            c.rec.turn_end = Some(at);
+            c.rec.done = Some(at);
+            if c.rec.line.is_empty() {
+                c.rec.line = line.to_string();
+            }
+            if let Some(q) = c.qid {
+                self.control.send(format!("queue {} q{q}", if cancelled { "stop" } else { "done" }));
+            }
+            self.finish(c.rec);
+        }
+        self.control.send(format!("caption clear task={}", t.n));
+        if let Some(s) = self.side.pool.get(t.slot) {
+            s.busy = false;
+            s.idle_since = at;
+        }
+    }
+
+    /// "Stop that one" (the newest task), "stop task 2": interrupts that task's session only. The
+    /// engine is not stopped, so a step already handed to it finishes; nothing after it runs.
+    fn stop_one(&mut self, n: Option<u8>) {
+        let newest_side = self.side.tasks.iter().max_by_key(|t| t.since).map(|t| (t.n, t.slot, t.since));
+        let main_since = self.task_running().then(|| self.side.main.as_ref().map(|m| m.2)).flatten();
+        let target = match n {
+            Some(1) => main_since.map(|_| None),
+            Some(k) => self.side.tasks.iter().find(|t| t.n == k).map(|t| Some(t.slot)),
+            None => match (newest_side, main_since) {
+                (Some((_, slot, s)), Some(m)) if s >= m => Some(Some(slot)),
+                (Some((_, slot, _)), None) => Some(Some(slot)),
+                (_, Some(_)) => Some(None),
+                (None, None) => None,
+            },
+        };
+        match target {
+            Some(Some(slot)) => {
+                let k = self.side.tasks.iter().find(|t| t.slot == slot).map_or(0, |t| t.n);
+                if let Some(l) = self.side.links.get_mut(&slot) {
+                    let _ = l.interrupt();
+                }
+                timing::event("stop_one", Instant::now(), json!({ "task": k, "slot": slot }));
+                self.set_status(&format!("Stopping task {k}"));
+            }
+            Some(None) => {
+                if let Some(b) = self.brain.as_mut() {
+                    let _ = b.interrupt();
+                }
+                timing::event("stop_one", Instant::now(), json!({ "task": 1 }));
+                self.set_status("Stopping task 1");
+            }
+            None => self.set_status("No task like that is running"),
+        }
+        cues::play(Cue::Stopped);
+    }
+
+    /// Bare stop: every side task ends with the first session's.
+    fn stop_sides(&mut self) {
+        let now = Instant::now();
+        for t in std::mem::take(&mut self.side.tasks) {
+            if let Some(l) = self.side.links.get_mut(&t.slot) {
+                let _ = l.interrupt();
+            }
+            self.end_side_task(t, "cancelled", true, now);
+        }
+        self.side.approvals.clear();
+    }
+
+    /// Where a request said while work is in flight goes. True when it went somewhere (a side
+    /// session, or a side task's session as a follow-up); false leaves it to the first session's
+    /// path (sent to it, or queued behind it).
+    fn route_apart(&mut self, text: &str, rec: &mut Rec) -> bool {
+        use crate::pool::{Owner, Route};
+        let running = self.running();
+        if running.is_empty() || self.cap() <= 1 {
+            return false;
+        }
+        let fg = crate::sys::foreground();
+        let route = crate::pool::route(text, fg, &running, &self.side.apps);
+        timing::event(
+            "routed",
+            Instant::now(),
+            json!({ "to": match route { Route::Apart => "apart".to_string(), Route::Follow(Owner::Main) => "main".into(), Route::Follow(Owner::Side(s)) => format!("slot {s}") }, "running": running.len() }),
+        );
+        match route {
+            Route::Follow(Owner::Main) => false,
+            Route::Follow(Owner::Side(slot)) => {
+                let r = std::mem::take(rec);
+                self.follow_side(slot, text.to_string(), r)
+            }
+            Route::Apart => {
+                // The first session idle: it takes the task, as always.
+                if !self.task_running() && !self.perceiving {
+                    return false;
+                }
+                let model = self.side_model();
+                match self.side.pool.free(&model) {
+                    Some(slot) => {
+                        let mut r = std::mem::take(rec);
+                        r.path = "parallel";
+                        self.start_side(slot, text.to_string(), r, None, fg)
+                    }
+                    None => false,
+                }
+            }
+        }
+    }
+
+    /// Queued tasks the router now sends apart start in free sessions beside the first, in order;
+    /// the first one that belongs behind a running task stops the walk (the order is kept).
+    fn run_queue_apart(&mut self) {
+        if self.cap() <= 1 || self.stopped.is_some() {
+            return;
+        }
+        while let Some((_, text)) = self.queue.front() {
+            let route = crate::pool::route(text, crate::sys::foreground(), &self.running(), &self.side.apps);
+            let Some(slot) = self.side.pool.free(&self.side_model()) else {
+                return;
+            };
+            if route != crate::pool::Route::Apart {
+                return;
+            }
+            let Some((qid, text)) = self.queue.pop_front() else { return };
+            timing::event("queue_start", Instant::now(), json!({ "qid": qid, "slot": slot, "text": text }));
+            let rec = Rec {
+                path: "queued_run",
+                text: text.clone(),
+                fire: Some(Instant::now()),
+                ..Rec::default()
+            };
+            let fg = crate::sys::foreground();
+            if !self.start_side(slot, text, rec, qid, fg) {
+                return;
+            }
+        }
+    }
+
+    /// Events of sessions beside the first.
+    fn on_side(&mut self, slot: u32, e: BrainEvent, at: Instant) {
+        let n = self.side.tasks.iter().find(|t| t.slot == slot).map(|t| t.n);
+        match e {
+            BrainEvent::Ready { model, tools, .. } => {
+                let sky = tools.iter().filter(|t| t.starts_with("mcp__skyclimb__")).count();
+                timing::event(
+                    "side_init",
+                    at,
+                    json!({ "slot": slot, "model": model, "tools": sky, "since_spawn_ms": self.side.spawned.get(&slot).map(|s| ms_between(*s, at)) }),
+                );
+                if sky == 0 {
+                    // It could not join the engine: no use as a task session.
+                    self.side.retry_at = Some(at + Duration::from_secs(60));
+                    self.close_side(slot, "engine not joined");
+                }
+            }
+            BrainEvent::TurnEnd {
+                text, is_error, cancelled, ..
+            } => {
+                // The priming turn: the session is ready for work.
+                if self.side.pool.get(slot).is_some_and(|s| !s.ready) {
+                    if let Some(s) = self.side.pool.get(slot) {
+                        s.ready = true;
+                        s.idle_since = at;
+                    }
+                    timing::event(
+                        "side_primed",
+                        at,
+                        json!({ "slot": slot, "is_error": is_error, "since_spawn_ms": self.side.spawned.get(&slot).map(|s| ms_between(*s, at)) }),
+                    );
+                    if is_error {
+                        self.side.retry_at = Some(at + Duration::from_secs(60));
+                        self.close_side(slot, "priming failed");
+                    } else {
+                        self.run_queue();
+                    }
+                    return;
+                }
+                let Some(i) = self.side.tasks.iter().position(|t| t.slot == slot) else {
+                    return;
+                };
+                // Clauses Claude Code has taken end with this turn; one sent since stays for the next.
+                let waiting = self.side.tasks[i].clauses.iter().any(|c| c.took.is_none() && !c.done);
+                for c in self.side.tasks[i].clauses.iter_mut().filter(|c| c.took.is_some() && !c.done) {
+                    c.rec.line = one_line(&text);
+                }
+                if waiting && !cancelled {
+                    let t = &mut self.side.tasks[i];
+                    let ended: Vec<Clause> = t
+                        .clauses
+                        .iter_mut()
+                        .filter(|c| c.took.is_some() && !c.done)
+                        .map(|c| {
+                            c.done = true;
+                            Clause {
+                                id: c.id,
+                                text: String::new(),
+                                stable: c.stable,
+                                speech_end: None,
+                                sent: c.sent,
+                                took: c.took,
+                                first_tool: c.first_tool,
+                                done: true,
+                                rec: std::mem::take(&mut c.rec),
+                                qid: c.qid,
+                            }
+                        })
+                        .collect();
+                    for mut c in ended {
+                        timing::event(
+                            "turn_end",
+                            at,
+                            json!({ "clause": c.id, "slot": slot, "cancelled": false, "since_sent_ms": c.sent.map(|s| ms_between(s, at)) }),
+                        );
+                        c.rec.turn_end = Some(at);
+                        c.rec.done = Some(at);
+                        self.finish(c.rec);
+                    }
+                    self.side.tasks[i].clauses.retain(|c| !c.done);
+                    return;
+                }
+                let t = self.side.tasks.remove(i);
+                let k = t.n;
+                self.end_side_task(t, if cancelled { "cancelled" } else { "" }, cancelled, at);
+                if !cancelled && !text.trim().is_empty() {
+                    self.caption_for(reply_kind(&text, is_error), k, &text);
+                }
+                if !cancelled {
+                    let line = one_line(&text);
+                    self.set_status(&if line.is_empty() {
+                        format!("Task {k} done")
+                    } else {
+                        format!("Task {k}: {line}")
+                    });
+                    if is_error {
+                        self.voice.error(if line.is_empty() { "That did not work." } else { &line });
+                    } else {
+                        cues::play(Cue::Done);
+                        if self.voice.verbosity == Verbosity::Full || phrases::is_question(&text) {
+                            self.speak_answer(&text);
+                        }
+                    }
+                }
+                self.run_queue();
+            }
+            BrainEvent::Took(text) => {
+                if let Some(t) = self.side.tasks.iter_mut().find(|t| t.slot == slot)
+                    && let Some(c) = t.clauses.iter_mut().find(|c| c.took.is_none() && c.text == text)
+                {
+                    c.took = Some(at);
+                }
+            }
+            BrainEvent::ToolStart(name) => {
+                if let Some(t) = self.side.tasks.iter_mut().find(|t| t.slot == slot) {
+                    for c in t.clauses.iter_mut().filter(|c| c.took.is_some() && !c.first_tool) {
+                        c.first_tool = true;
+                        c.rec.first_tool = Some(at);
+                        timing::event(
+                            "first_tool_call",
+                            at,
+                            json!({ "clause": c.id, "slot": slot, "tool": name, "since_sent_ms": c.sent.map(|s| ms_between(s, at)) }),
+                        );
+                    }
+                }
+            }
+            BrainEvent::ToolCall { name, summary } => {
+                timing::event("tool_call", at, json!({ "tool": name, "slot": slot, "text": summary }));
+                if let Some(k) = n {
+                    self.caption_for("status", k, &format!("Task {k}: {summary}\u{2026}"));
+                }
+            }
+            BrainEvent::NeedsApproval(id) => {
+                self.side.approvals.insert(id, slot);
+            }
+            // The reply is written once the turn ends; the first session's keyterms stand.
+            BrainEvent::Text(_) | BrainEvent::Outline(_) => {}
+            BrainEvent::Exited(msg) => {
+                timing::event("side_exit", at, json!({ "slot": slot, "detail": msg }));
+                if msg.starts_with("Claude Code exited") && self.side.links.contains_key(&slot) {
+                    self.close_side(slot, "exited");
+                    self.run_queue();
+                }
+            }
         }
     }
 
@@ -5125,6 +5734,12 @@ impl Core {
                     );
                     if sky.is_empty() {
                         self.set_status(&format!("skyclimb MCP server not connected ({mcp})"));
+                        if matches!(self.o.control, ControlChoice::Pipe(_)) {
+                            self.error = Some(UiError {
+                                kind: ErrKind::EngineUnreachable,
+                                text: ENGINE_MISSING.into(),
+                            });
+                        }
                     }
                 }
             }
@@ -5172,7 +5787,9 @@ impl Core {
                 timing::event("tool_call", at, json!({ "tool": name, "text": summary }));
                 // A short live status on screen, built from the call (never from model prose).
                 if !self.perceiving && self.primed && self.task_running() && summary != name {
-                    self.caption("status", &format!("{summary}\u{2026}"));
+                    // With tasks side by side each status line says which task it is.
+                    let who = if self.side.tasks.is_empty() { "" } else { "Task 1: " };
+                    self.caption("status", &format!("{who}{summary}\u{2026}"));
                 }
                 self.set_status(&summary);
                 self.step = summary;
@@ -5188,6 +5805,8 @@ impl Core {
                     self.caption(reply_kind(&text, false), &text);
                 }
             }
+            // The first session's approvals are answered back to it, as always.
+            BrainEvent::NeedsApproval(_) => {}
             BrainEvent::Outline(text) => {
                 let terms = crate::eleven::keyterms_from_outline(&text, self.o.keyterm_titles);
                 if let Some(b) = self.backend.as_mut() {
@@ -5212,6 +5831,9 @@ impl Core {
                 );
                 if !self.primed {
                     self.primed = true;
+                    if matches!(self.o.control, ControlChoice::Pipe(_)) {
+                        self.side.engine_check = Some(at + ENGINE_CHECK);
+                    }
                     timing::event(
                         "primed",
                         at,
@@ -5653,6 +6275,81 @@ mod tests {
             other_audio: None,
         };
         (Core::new(o, tx, None, String::new()), rx)
+    }
+
+    /// Handles events and ticks until `done` holds; panics after `secs`.
+    fn pump(c: &mut Core, rx: &Receiver<Ev>, secs: u64, what: &str, done: fn(&Core) -> bool) {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while !done(c) {
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(ev) => c.handle(ev),
+                Err(_) => c.tick(),
+            }
+        }
+    }
+
+    /// The stub scenario for tasks side by side: a long task runs in the first session, an
+    /// independent one starts beside it in a warm spare and ends first, a follow-up goes to the
+    /// task it is about, and a bare stop ends everything. Stub sessions only: no model, no engine.
+    #[test]
+    fn independent_work_runs_beside_the_running_task_and_stop_ends_all() {
+        let (mut c, rx) = test_core();
+        c.brain = Some(Box::new(StubBrain::spawn(c.tx.clone())));
+        c.side.stub = true;
+        c.ui_set.parallel_tasks = 3;
+        pump(&mut c, &rx, 10, "the first session", |c| c.primed);
+        pump(&mut c, &rx, 10, "a warm spare", |c| c.side.pool.free("stub").is_some());
+        // A long task (the stub works 5 s on an invoice) in the first session.
+        c.on_line("find the latest invoice", Instant::now());
+        pump(&mut c, &rx, 10, "the first task", |c| c.task_running());
+        c.side.main.as_mut().expect("the first task is known").1 = 0x10;
+        // Independent work said while it runs: a session of its own, at once, not queued.
+        std::thread::sleep(NEW_TASK_GAP);
+        c.on_line("open the calculator", Instant::now());
+        pump(&mut c, &rx, 10, "the task beside it", |c| !c.side.tasks.is_empty());
+        assert!(c.queue.is_empty(), "nothing waits in the queue");
+        assert_eq!(c.side.tasks[0].n, 2);
+        assert!(c.task_running(), "the first task still runs");
+        // A follow-up on the side task goes to its session.
+        let slot = c.side.tasks[0].slot;
+        c.side.tasks[0].fg = crate::sys::foreground();
+        c.on_line("and make it bigger", Instant::now());
+        pump(&mut c, &rx, 10, "the follow-up", |c| {
+            c.side.tasks.first().is_none_or(|t| t.clauses.len() >= 2)
+        });
+        if let Some(t) = c.side.tasks.first() {
+            assert_eq!(t.slot, slot);
+        }
+        // The side task ends on its own, long before the first one.
+        pump(&mut c, &rx, 10, "the side task's end", |c| c.side.tasks.is_empty());
+        assert!(c.task_running(), "the first task is still running after the side task ended");
+        assert!(
+            c.recs.iter().any(|r| r["path"] == "parallel"),
+            "the side task was recorded as run alongside"
+        );
+        // A second independent task, then a bare stop: both end.
+        c.on_line("rename the report to final", Instant::now());
+        pump(&mut c, &rx, 10, "a second side task", |c| !c.side.tasks.is_empty());
+        c.cancel("Stopped");
+        assert!(c.side.tasks.is_empty(), "a bare stop ends the tasks beside the first");
+        pump(&mut c, &rx, 10, "the first task's end", |c| !c.task_running());
+    }
+
+    #[test]
+    fn with_one_task_at_a_time_a_second_task_is_queued_as_before() {
+        let (mut c, rx) = test_core();
+        c.brain = Some(Box::new(StubBrain::spawn(c.tx.clone())));
+        c.side.stub = true;
+        c.ui_set.parallel_tasks = 1;
+        pump(&mut c, &rx, 10, "the first session", |c| c.primed);
+        c.on_line("find the latest invoice", Instant::now());
+        pump(&mut c, &rx, 10, "the first task", |c| c.task_running());
+        std::thread::sleep(NEW_TASK_GAP);
+        c.on_line("open the calculator", Instant::now());
+        pump(&mut c, &rx, 10, "the queue", |c| !c.queue.is_empty());
+        assert!(c.side.links.is_empty() && c.side.tasks.is_empty(), "no session beside the first");
+        c.cancel("Stopped");
     }
 
     #[test]

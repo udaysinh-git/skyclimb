@@ -13,6 +13,7 @@ mod diff;
 mod extras;
 mod gating;
 mod guide;
+mod hub;
 mod keys;
 mod launcher;
 mod link;
@@ -65,6 +66,10 @@ usage:
                                   UI Automation runs in a worker process that is killed and replaced
                                   when a call hangs (--standby on keeps a warm spare, default off);
                                   --in-process runs it on a thread instead
+                 [--sessions on]  let `skyclimb attach` sessions join this engine (off by default)
+  skyclimb attach --control-pipe NAME
+                                  joins the engine serving NAME as one more MCP session over stdio
+                                  (the pop-up's extra sessions; needs its pairing secret)
                                   --pointer defaults to SKYCLIMB_POINTER, then fast; --approvals to
                                   SKYCLIMB_APPROVALS, then ask; --mode to SKYCLIMB_MODE, then act;
                                   --stop-key to SKYCLIMB_STOP_KEY, then ctrl+alt+backspace
@@ -191,6 +196,7 @@ fn serve_opts(a: &Args) -> Result<serve::ServeOpts, String> {
         pipe: a.value("--control-pipe").unwrap_or("skyclimb-control").to_string(),
         test_control: test_control(a)?,
         unpaired_control: on_off(a, "--unpaired-control")?,
+        sessions: on_off(a, "--sessions")?,
     })
 }
 
@@ -376,6 +382,7 @@ fn run() -> Result<(), String> {
         "guide-demo" => check::guide_demo(),
         "test-probe" => check::test_probe(&a.0),
         "serve" => serve::run(serve_opts(&a)?),
+        "attach" => hub::attach(a.value("--control-pipe").ok_or("attach --control-pipe NAME")?),
         "uia-worker" => link::worker_main(),
         "worker-bench" => wbench::run(a.num("--n", 200)? as usize, a.flag("--charmap")),
         "mcp-check" => {

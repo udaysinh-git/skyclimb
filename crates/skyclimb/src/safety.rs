@@ -14,10 +14,12 @@
 //! `cancel-task`, which bumps the generation without the stop bit: the running call ends, nothing
 //! stays stopped, and an emergency stop is left as it is.
 //!
-//! A [`TakeoverMonitor`] watches raw input. While the user is active, injection refuses (the input
-//! crate's guard) and UIA steps that change state wait for a quiet period first; a call during which
-//! the user was active says so and marks the window stale. A single Esc on the real keyboard (not
-//! swallowed) clears annotations.
+//! A [`TakeoverMonitor`] watches raw input. At the stricter approval levels, while the user is
+//! active, injection refuses (the input crate's guard) and UIA steps that change state wait for a
+//! quiet period first; a call during which the user was active says so and marks the window stale.
+//! In bypass (the default) the user's activity is no refusal: a step waits a moment only while the
+//! user holds a mouse button, then goes ahead. A single Esc on the real keyboard (not swallowed)
+//! clears annotations.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -325,8 +327,17 @@ impl Safety {
     }
 
     /// Before a UIA step that changes state: wait until the user has been quiet for the quiet period.
-    /// Ok(waited) or Err when the user stays active past `quiet_max` or a stop comes.
+    /// Ok(waited) or Err when the user stays active past `quiet_max` or a stop comes. In bypass the
+    /// only pause is a short one while the user holds a mouse button (dragging something), and it
+    /// always goes ahead afterwards: only a stop ends the step.
     pub fn wait_quiet(&self, until: Instant) -> Result<Duration, String> {
+        if crate::keys::bypass_on() {
+            let waited = crate::keys::user_busy_wait(&self.stop);
+            if self.stop.is_set() {
+                return Err(self.stop_reason());
+            }
+            return Ok(waited);
+        }
         let t0 = Instant::now();
         let limit = (t0 + self.settings.quiet_max).min(until.max(t0 + self.settings.quiet));
         loop {

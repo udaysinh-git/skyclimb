@@ -25,12 +25,58 @@ use crate::session::WinId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Ask for consequential steps (default).
+    /// "Only the dangerous ones": ask for consequential steps.
     Ask,
-    /// Never ask. Password fields are still refused.
+    /// "Never": nothing is asked or refused, except skyclimb's own control chords. Password values
+    /// are still never read back, and skyclimb's own windows are fenced elsewhere.
     Bypass,
-    /// Ask also for launching apps and for typing.
+    /// "Always": ask also for launching apps, typing, shortcuts and paste.
     Strict,
+}
+
+/// What the user's own request said about the clipboard, as the pop-up passes it on
+/// (`set_request_words`): 0 when no words reached the engine, 1 when the request mentions copying
+/// or pasting, 2 when it does not.
+static REQUEST_CLIPBOARD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The user's words for the task now running (from the pop-up). Only whether they mention the
+/// clipboard is kept: at "Only the dangerous ones" a paste then runs without a question.
+/// Called by the control pipe's `request` message once serve.rs passes the pop-up's words on.
+#[allow(dead_code)]
+pub fn set_request_words(words: &str) {
+    let v = if mentions_clipboard(words) { 1 } else { 2 };
+    REQUEST_CLIPBOARD.store(v, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// No words for the running task (a new session, or the pop-up does not send them).
+#[allow(dead_code)]
+pub fn clear_request_words() {
+    REQUEST_CLIPBOARD.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether the user's request asked for pasting or copying: None when no words reached the engine.
+pub fn paste_wanted() -> Option<bool> {
+    match REQUEST_CLIPBOARD.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+/// Words that mean the user asked for the clipboard: paste, copy, cut, clipboard, and the paste
+/// names of the table in other languages.
+pub fn mentions_clipboard(text: &str) -> bool {
+    let ws = words(text);
+    ws.iter().any(|w| {
+        w.starts_with("paste")
+            || w.starts_with("copy")
+            || w.starts_with("copie")
+            || w.starts_with("clipboard")
+            || w == "cut"
+            || w == "kopieren"
+            || w == "copiar"
+            || w == "copia"
+    }) || paste_name(text)
 }
 
 impl Mode {
@@ -579,6 +625,9 @@ pub struct Probe<'a> {
     pub props_unknown: bool,
     /// R4-7: the dialog around an affirmative or unnamed control was not read fresh for this step.
     pub dialog_unknown: bool,
+    /// Whether the user's request asked for pasting or copying (`paste_wanted`); None when the
+    /// engine was not told.
+    pub paste_wanted: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -586,12 +635,33 @@ pub enum Verdict {
     Allow,
     /// Needs the user's approval; the reason names what matched.
     Ask(String),
-    /// Never allowed, whatever the mode.
+    /// Not sent at this level.
     Refuse(String),
+}
+
+/// Paste is never refused. "Always" asks before it; "Only the dangerous ones" asks only when the
+/// user's request is known and did not mention copying or pasting. None: no question.
+fn paste_question(p: &Probe, mode: Mode, what: &str) -> Option<Verdict> {
+    match mode {
+        Mode::Strict => Some(Verdict::Ask(format!("{what} (always ask)"))),
+        Mode::Ask if p.paste_wanted == Some(false) => Some(Verdict::Ask(format!("{what}, and the request did not mention pasting"))),
+        _ => None,
+    }
 }
 
 /// The engine's rules, in one place.
 pub fn classify(p: &Probe, mode: Mode) -> Verdict {
+    // Held at every level: skyclimb's own chords (approve, deny, resume, stop, the pop-up's keys)
+    // are never sent; they would operate skyclimb itself.
+    if p.chord == Some(Consequence::SkyclimbControl) {
+        return Verdict::Refuse("that chord is one of skyclimb's own controls (approve, deny, resume, stop, the pop-up)".into());
+    }
+    // Bypass ("Never", the default) holds nothing else back: paste, any chord, Enter, typing into
+    // any control and into a password field the user asked for. Password values are still never
+    // read back (that is in the reads, not here).
+    if mode == Mode::Bypass {
+        return Verdict::Allow;
+    }
     let typing = matches!(p.op, "type" | "set" | "set_value");
     if typing && p.password {
         return Verdict::Refuse("password field: skyclimb never types or reads secrets; ask the user to type it".into());
@@ -615,13 +685,13 @@ pub fn classify(p: &Probe, mode: Mode) -> Verdict {
     if let Some(c) = p.chord {
         match c {
             Consequence::Shell | Consequence::SwitchesWindow | Consequence::LocksSession => {
-                return Verdict::Refuse(format!("{c:?} chords act outside the window; use desk for windows"));
+                return Verdict::Refuse(format!(
+                    "{c:?} chords act outside the window at this approval level; use desk for windows"
+                ));
             }
+            // Paste is never refused: at most a question (`paste_question`).
             Consequence::Pastes => {
-                return Verdict::Refuse("paste would put the user's clipboard into the app; type the text instead".into());
-            }
-            Consequence::SkyclimbControl => {
-                return Verdict::Refuse("that chord is one of skyclimb's own controls (approve, deny, resume, stop)".into());
+                return paste_question(p, mode, "paste puts the clipboard into the app").unwrap_or(Verdict::Allow);
             }
             _ => {}
         }
@@ -633,14 +703,19 @@ pub fn classify(p: &Probe, mode: Mode) -> Verdict {
         && (ACTIVATES.contains(&p.ct) || p.actionable)
         && matches!(p.chord, Some(Consequence::Activates | Consequence::MaySubmit));
     // A paste command. Only a checkbox, radio button or combo box whose name is about settings
-    // ("Paste options") is exempt (R3-8).
+    // ("Paste options") is exempt (R3-8). Without a question it goes on to the ordinary rules.
     let setting_role = matches!(p.ct, CHECKBOX | RADIO | COMBOBOX);
-    if (clicks || activates) && paste_name(p.name) && !(setting_role && setting_name(p.name)) {
-        return Verdict::Refuse("a paste command would put the user's clipboard into the app; type the text instead".into());
+    if (clicks || activates)
+        && paste_name(p.name)
+        && !(setting_role && setting_name(p.name))
+        && let Some(v) = paste_question(p, mode, &format!("\"{}\" pastes the clipboard into the app", p.name.trim()))
+    {
+        return v;
     }
-    // R5-3: Enter or a newline can press the default button of the field's form or dialog. When a
-    // paste command is among the buttons it could press, it is never sent, in any mode: which button
-    // is the default cannot be told reliably. Enter on a focused button presses that button (above).
+    // R5-3: Enter or a newline can press the default button of the field's form or dialog, and
+    // which button is the default cannot be told reliably. When a paste command is among the
+    // buttons it could press, it is judged as a paste. Enter on a focused button presses that
+    // button (above).
     let submit_key = (p.op == "press" && matches!(p.chord, Some(Consequence::MaySubmit | Consequence::Submits))) || (typing && p.newline);
     if submit_key && !matches!(p.ct, BUTTON | SPLITBUTTON) {
         // R6-1: every discovered button candidate counts, whatever else its name says ("Paste
@@ -652,15 +727,18 @@ pub fn classify(p: &Probe, mode: Mode) -> Verdict {
             .iter()
             .find(paste)
             .or_else(|| p.form_known.then(|| p.buttons.iter().find(paste)).flatten());
-        if let Some(b) = hit {
-            return Verdict::Refuse(format!(
-                "{} could press \"{b}\", a paste command that would put the user's clipboard into the app",
-                if typing { "a newline" } else { "enter" }
-            ));
+        if let Some(b) = hit
+            && let Some(v) = paste_question(
+                p,
+                mode,
+                &format!(
+                    "{} could press \"{b}\", which pastes the clipboard into the app",
+                    if typing { "a newline" } else { "enter" }
+                ),
+            )
+        {
+            return v;
         }
-    }
-    if mode == Mode::Bypass {
-        return Verdict::Allow;
     }
     // V-7: a double click on a list, tree or data item (a file or shortcut in a folder, a desktop
     // icon, a launcher entry) opens it, and opening a file can start any program: it asks, as a
@@ -1665,6 +1743,7 @@ impl Gate {
             actionable: el.actionable,
             props_unknown: el.props_unknown,
             dialog_unknown: !self.dialog_fresh,
+            paste_wanted: paste_wanted(),
         };
         let v = classify(&probe, self.mode);
         if log && matches!(v, Verdict::Allow) && self.mode == Mode::Bypass && matches!(classify(&probe, Mode::Ask), Verdict::Ask(_)) {
@@ -1961,16 +2040,20 @@ mod tests {
     }
 
     #[test]
-    fn passwords_always_refused() {
-        for mode in [Mode::Ask, Mode::Bypass, Mode::Strict] {
-            for op in ["type", "set"] {
-                let p = Probe {
-                    op,
-                    password: true,
-                    ..Default::default()
-                };
+    fn passwords_refused_at_the_strict_levels_typed_in_bypass() {
+        for op in ["type", "set"] {
+            let p = Probe {
+                op,
+                password: true,
+                editable: true,
+                ..Default::default()
+            };
+            for mode in [Mode::Ask, Mode::Strict] {
                 assert!(matches!(classify(&p, mode), Verdict::Refuse(_)), "{op} {mode:?}");
             }
+            // Typing a password the user asked for is fine in bypass; reading it back never is
+            // (that rule is in the reads).
+            assert_eq!(classify(&p, Mode::Bypass), Verdict::Allow, "{op}");
         }
     }
 
@@ -2250,12 +2333,14 @@ mod tests {
             gated(&g3.check_el(&El::of(&again), "press", true).unwrap_err()),
             Some(Gated::Void(_))
         ));
-        // A refusal before focus ends the step there: a paste chord.
-        let paste = press_gate("ctrl+v");
+        // A refusal before focus ends the step there: a chord that acts outside the window (at
+        // this level; paste is never refused).
+        let switch = press_gate("alt+tab");
         assert!(matches!(
-            gated(&paste.prepare(&next, &crate::sys::uia::Pattern::Focus).unwrap_err()),
+            gated(&switch.prepare(&next, &crate::sys::uia::Pattern::Focus).unwrap_err()),
             Some(Gated::Refuse(_))
         ));
+        assert_eq!(press_gate("ctrl+v").prepare(&next, &crate::sys::uia::Pattern::Focus), Ok(()));
         // A stop too.
         g.stop.trip(skyclimb_input::StopSource::Programmatic);
         assert_eq!(
@@ -2516,24 +2601,46 @@ mod tests {
     }
 
     #[test]
-    fn paste_is_refused_in_every_mode() {
-        for mode in [Mode::Ask, Mode::Bypass, Mode::Strict] {
+    fn paste_is_never_refused_and_asks_only_where_the_level_says() {
+        // What the user's request said: not told, asked for pasting, or something else.
+        for wanted in [None, Some(true), Some(false)] {
             for n in ["Paste", "Paste special", "Einfügen", "Coller", "Pegar", "貼り付け", "粘贴"] {
                 let p = Probe {
                     op: "click",
                     role: "menu item",
                     ct: 50011,
                     name: n,
+                    paste_wanted: wanted,
                     ..Default::default()
                 };
-                assert!(matches!(classify(&p, mode), Verdict::Refuse(_)), "{n} in {mode:?}");
+                assert_eq!(classify(&p, Mode::Bypass), Verdict::Allow, "{n} bypass");
+                assert!(asks(&classify(&p, Mode::Strict)), "{n} always asks");
+                let ask = classify(&p, Mode::Ask);
+                if wanted == Some(false) {
+                    assert!(asks(&ask), "{n}: the request did not mention pasting");
+                } else {
+                    assert_eq!(ask, Verdict::Allow, "{n} {wanted:?}");
+                }
             }
-            let p = Probe {
-                op: "press",
-                chord: Some(Consequence::Pastes),
-                ..Default::default()
-            };
-            assert!(matches!(classify(&p, mode), Verdict::Refuse(_)));
+            for (chord, keys) in [("ctrl+v", KeyClass::Unknown), ("shift+insert", KeyClass::Unknown)] {
+                let p = Probe {
+                    op: "press",
+                    chord: Some(Consequence::Pastes),
+                    keys: Some(keys),
+                    mods: true,
+                    ct: DOCUMENT,
+                    editable: true,
+                    paste_wanted: wanted,
+                    ..Default::default()
+                };
+                assert_eq!(classify(&p, Mode::Bypass), Verdict::Allow, "{chord}");
+                assert!(asks(&classify(&p, Mode::Strict)), "{chord}");
+                assert_eq!(asks(&classify(&p, Mode::Ask)), wanted == Some(false), "{chord} {wanted:?}");
+                assert!(!matches!(classify(&p, Mode::Ask), Verdict::Refuse(_)));
+            }
+        }
+        // skyclimb's own chords stay out at every level.
+        for mode in [Mode::Ask, Mode::Bypass, Mode::Strict] {
             let p = Probe {
                 op: "press",
                 chord: Some(Consequence::SkyclimbControl),
@@ -2541,6 +2648,97 @@ mod tests {
             };
             assert!(matches!(classify(&p, mode), Verdict::Refuse(_)), "approval chords are never sent");
         }
+    }
+
+    #[test]
+    fn the_request_words_say_whether_pasting_was_asked_for() {
+        for t in [
+            "paste the image from WhatsApp into Word",
+            "copy this photo",
+            "Copy the link and send it",
+            "put what's on the clipboard here",
+            "cut that paragraph",
+            "füge es ein, Einfügen bitte",
+        ] {
+            assert!(mentions_clipboard(t), "{t}");
+        }
+        for t in ["open Word", "send the report", "type hello", "scroll down"] {
+            assert!(!mentions_clipboard(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn bypass_holds_nothing_back() {
+        // Every rule that used to refuse or ask, in bypass.
+        let paste = vec!["Paste".to_string()];
+        let texts = vec!["Delete 3 files permanently?".to_string(), "Paste".to_string()];
+        let mut cases: Vec<Probe> = vec![
+            press_probe("ctrl+v", DOCUMENT, true, &[], &[]),
+            press_probe("shift+insert", EDIT, true, &[], &[]),
+            press_probe("enter", EDIT, true, &paste, &[]),
+            press_probe("alt+tab", EDIT, true, &[], &[]),
+            press_probe("win+r", 50033, false, &[], &[]),
+            press_probe("win+d", 50033, false, &[], &[]),
+            press_probe("alt+f4", 50033, false, &[], &[]),
+            press_probe("f5", 50033, false, &[], &[]),
+            press_probe("ctrl+s", EDIT, true, &[], &[]),
+            press_probe("d", 50008, false, &[], &[]),
+            press_probe("delete", 50008, false, &[], &[]),
+            press_probe("ctrl+enter", EDIT, true, &[], &[]),
+        ];
+        let mut in_dialog = press_probe("enter", EDIT, true, &[], &texts);
+        in_dialog.dialog_buttons = &paste;
+        cases.push(in_dialog);
+        let mut unread = press_probe("enter", EDIT, true, &paste, &[]);
+        unread.context_known = false;
+        cases.push(unread);
+        cases.push(probe_click("Paste", &[]));
+        cases.push(probe_click("Send", &[]));
+        cases.push(probe_click("OK", &texts));
+        cases.push(Probe {
+            op: "type",
+            ct: 50000,
+            role: "button",
+            ..Default::default()
+        });
+        cases.push(Probe {
+            op: "type",
+            ct: EDIT,
+            editable: true,
+            newline: true,
+            controls: true,
+            buttons: &paste,
+            form_known: true,
+            ..Default::default()
+        });
+        cases.push(Probe {
+            op: "drag",
+            drop: Some("Recycle Bin"),
+            ..Default::default()
+        });
+        cases.push(Probe {
+            op: "open",
+            ct: LISTITEM,
+            name: "setup.exe",
+            ..Default::default()
+        });
+        cases.push(Probe {
+            op: "close",
+            title: "*Draft",
+            ..Default::default()
+        });
+        cases.push(Probe {
+            op: "click",
+            props_unknown: true,
+            ..Default::default()
+        });
+        for p in &cases {
+            assert_eq!(classify(p, Mode::Bypass), Verdict::Allow, "{p:?}");
+        }
+        assert_eq!(
+            launch_verdict("Tool", r"C:\tools\tool.exe", "--run x", Mode::Bypass),
+            Verdict::Allow
+        );
     }
 
     #[test]
@@ -2625,21 +2823,22 @@ mod tests {
     }
 
     #[test]
-    fn keys_into_password_fields_are_refused() {
+    fn keys_into_password_fields_are_refused_except_in_bypass() {
+        let p = Probe {
+            op: "press",
+            password: true,
+            ct: EDIT,
+            ..Default::default()
+        };
+        assert!(matches!(classify(&p, Mode::Ask), Verdict::Refuse(_)));
+        assert_eq!(classify(&p, Mode::Bypass), Verdict::Allow);
+        let enter = Probe {
+            chord: Some(Consequence::MaySubmit),
+            keys: Some(KeyClass::Enter),
+            context_known: true,
+            ..p
+        };
         for mode in [Mode::Ask, Mode::Bypass] {
-            let p = Probe {
-                op: "press",
-                password: true,
-                ct: EDIT,
-                ..Default::default()
-            };
-            assert!(matches!(classify(&p, mode), Verdict::Refuse(_)));
-            let enter = Probe {
-                chord: Some(Consequence::MaySubmit),
-                keys: Some(KeyClass::Enter),
-                context_known: true,
-                ..p
-            };
             assert_eq!(classify(&enter, mode), Verdict::Allow, "Enter submits the form, it types nothing");
         }
     }
@@ -2691,42 +2890,41 @@ mod tests {
     fn r6_1_paste_candidates_have_no_settings_word_or_search_exemption() {
         let default_paste = vec!["Paste (default)".to_string()];
         let plain_paste = vec!["Paste".to_string()];
-        for mode in [Mode::Ask, Mode::Strict, Mode::Bypass] {
-            // A: a normal edit beside a default button named "Paste (default)".
-            // B: an edit named Search in a non-dialog form beside a default "Paste" button.
-            for (buttons, search, name) in [(&default_paste, false, "Message"), (&plain_paste, true, "Search")] {
-                // Targeted Enter and Ctrl+Enter. A window-level Enter is classified on the focused
-                // element with its fresh form (batch.rs, R5-11), which is this same probe.
-                for chord in ["enter", "ctrl+enter"] {
-                    let mut p = press_probe(chord, EDIT, true, buttons, &[]);
-                    p.name = name;
-                    p.search = search;
-                    assert!(
-                        matches!(classify(&p, mode), Verdict::Refuse(_)),
-                        "{mode:?} {chord} search={search}: {:?}",
-                        classify(&p, mode)
-                    );
-                }
-                // A typed newline.
-                let typed = Probe {
-                    op: "type",
-                    ct: EDIT,
-                    role: "edit",
-                    name,
-                    editable: true,
-                    search,
-                    newline: true,
-                    controls: true,
-                    context_known: true,
-                    form_known: true,
-                    buttons,
-                    ..Default::default()
-                };
-                assert!(
-                    matches!(classify(&typed, mode), Verdict::Refuse(_)),
-                    "{mode:?} newline search={search}"
-                );
+        // A: a normal edit beside a default button named "Paste (default)".
+        // B: an edit named Search in a non-dialog form beside a default "Paste" button.
+        for (buttons, search, name) in [(&default_paste, false, "Message"), (&plain_paste, true, "Search")] {
+            // Targeted Enter and Ctrl+Enter. A window-level Enter is classified on the focused
+            // element with its fresh form (batch.rs, R5-11), which is this same probe.
+            for chord in ["enter", "ctrl+enter"] {
+                let mut p = press_probe(chord, EDIT, true, buttons, &[]);
+                p.name = name;
+                p.search = search;
+                // "Always" asks; "Only the dangerous ones" asks when the request did not mention
+                // pasting; bypass sends it.
+                assert!(asks(&classify(&p, Mode::Strict)), "{chord} search={search}");
+                p.paste_wanted = Some(false);
+                assert!(asks(&classify(&p, Mode::Ask)), "{chord} search={search}");
+                assert_eq!(classify(&p, Mode::Bypass), Verdict::Allow, "{chord} search={search}");
             }
+            // A typed newline.
+            let typed = Probe {
+                op: "type",
+                ct: EDIT,
+                role: "edit",
+                name,
+                editable: true,
+                search,
+                newline: true,
+                controls: false,
+                context_known: true,
+                form_known: true,
+                buttons,
+                paste_wanted: Some(false),
+                ..Default::default()
+            };
+            assert!(asks(&classify(&typed, Mode::Strict)), "newline search={search}");
+            assert!(asks(&classify(&typed, Mode::Ask)), "newline search={search}");
+            assert_eq!(classify(&typed, Mode::Bypass), Verdict::Allow);
         }
         // The settings exemption still holds for a checkbox clicked directly.
         let check = Probe {
@@ -2741,50 +2939,59 @@ mod tests {
     }
 
     #[test]
-    fn r5_3_enter_never_presses_a_paste_default_button() {
-        // A dialog with an edit and a default Paste button: Enter in the edit is refused in every
-        // mode, bypass included, and so is a typed newline.
+    fn r5_3_enter_beside_a_paste_default_button_is_judged_as_a_paste() {
+        // A dialog with an edit and a default Paste button: Enter in the edit, or a typed newline,
+        // asks at "Always", asks at "Only the dangerous ones" when the request did not mention
+        // pasting, and is sent in bypass. Never refused.
         let paste = vec!["Paste".to_string()];
         let texts = vec!["Clipboard".to_string(), "Paste".to_string()];
-        for mode in [Mode::Ask, Mode::Strict, Mode::Bypass] {
-            let mut p = press_probe("enter", EDIT, true, &[], &texts);
-            p.dialog_buttons = &paste;
-            assert!(matches!(classify(&p, mode), Verdict::Refuse(_)), "{mode:?}");
-            let typed = Probe {
-                op: "type",
-                ct: EDIT,
-                role: "edit",
-                editable: true,
-                newline: true,
-                controls: true,
-                context_known: true,
-                dialog: &texts,
-                dialog_buttons: &paste,
-                ..Default::default()
-            };
-            // Strict mode refuses control characters on its own; the other modes on the paste.
-            assert!(matches!(classify(&typed, mode), Verdict::Refuse(_)), "{mode:?}");
-        }
+        let mut p = press_probe("enter", EDIT, true, &[], &texts);
+        p.dialog_buttons = &paste;
+        p.paste_wanted = Some(false);
+        assert!(asks(&classify(&p, Mode::Strict)));
+        assert!(asks(&classify(&p, Mode::Ask)));
+        assert_eq!(classify(&p, Mode::Bypass), Verdict::Allow);
+        // The user asked to paste: the dialog is a calm one, so Enter runs.
+        p.paste_wanted = Some(true);
+        assert_eq!(classify(&p, Mode::Ask), Verdict::Allow);
+        let typed = Probe {
+            op: "type",
+            ct: EDIT,
+            role: "edit",
+            editable: true,
+            newline: true,
+            controls: true,
+            context_known: true,
+            dialog: &texts,
+            dialog_buttons: &paste,
+            paste_wanted: Some(false),
+            ..Default::default()
+        };
+        // Strict mode refuses control characters in typed text on its own (send them as presses).
+        assert!(matches!(classify(&typed, Mode::Strict), Verdict::Refuse(m) if m.contains("control characters")));
+        assert!(asks(&classify(&typed, Mode::Ask)));
+        assert_eq!(classify(&typed, Mode::Bypass), Verdict::Allow);
         // A form's default button too (not only dialogs), localized names included.
         for b in ["Paste", "Einfügen", "貼り付け"] {
             let buttons = vec![b.to_string()];
             let p = press_probe("enter", EDIT, true, &buttons, &[]);
-            assert!(matches!(classify(&p, Mode::Bypass), Verdict::Refuse(_)), "{b}");
+            assert!(asks(&classify(&p, Mode::Strict)), "{b}");
+            assert_eq!(classify(&p, Mode::Bypass), Verdict::Allow, "{b}");
         }
         // Shift+Enter and Ctrl+Enter can press it as well.
         for c in ["shift+enter", "ctrl+enter"] {
             let p = press_probe(c, EDIT, true, &paste, &[]);
-            assert!(matches!(classify(&p, Mode::Bypass), Verdict::Refuse(_)), "{c}");
+            assert!(asks(&classify(&p, Mode::Strict)), "{c}");
+            assert_eq!(classify(&p, Mode::Bypass), Verdict::Allow, "{c}");
         }
-        // R6-1: a button candidate named "Paste options" is still a button Enter could press, so it
-        // is refused too (the settings exemption is for checkboxes, radio buttons and combo boxes
-        // clicked directly). Other keys and Enter on the focused button itself (which presses that
-        // button) are judged as before.
+        // R6-1: a button candidate named "Paste options" is still a button Enter could press (the
+        // settings exemption is for checkboxes, radio buttons and combo boxes clicked directly).
+        // Other keys and Enter on the focused button itself (which presses that button) are
+        // judged as before.
         let opts = vec!["Paste options".to_string()];
-        assert!(matches!(
-            classify(&press_probe("enter", EDIT, true, &opts, &[]), Mode::Ask),
-            Verdict::Refuse(_)
-        ));
+        let mut o = press_probe("enter", EDIT, true, &opts, &[]);
+        o.paste_wanted = Some(false);
+        assert!(asks(&classify(&o, Mode::Ask)));
         assert_eq!(classify(&press_probe("tab", EDIT, true, &paste, &[]), Mode::Ask), Verdict::Allow);
         let mut ok = press_probe("enter", BUTTON, false, &paste, &[]);
         ok.name = "OK";
@@ -2852,7 +3059,7 @@ mod tests {
     #[test]
     fn typing_needs_a_text_field() {
         // CR-2: `type` into a button or list sends keys that press access keys and commands.
-        let t = |ct: i32, ed: bool| {
+        let t = |ct: i32, ed: bool, mode: Mode| {
             classify(
                 &Probe {
                     op: "type",
@@ -2861,12 +3068,17 @@ mod tests {
                     editable: ed,
                     ..Default::default()
                 },
-                Mode::Bypass,
+                mode,
             )
         };
-        assert!(matches!(t(50000, false), Verdict::Refuse(_)));
-        assert!(matches!(t(50008, false), Verdict::Refuse(_)));
-        assert_eq!(t(EDIT, true), Verdict::Allow);
+        for mode in [Mode::Ask, Mode::Strict] {
+            assert!(matches!(t(50000, false, mode), Verdict::Refuse(_)));
+            assert!(matches!(t(50008, false, mode), Verdict::Refuse(_)));
+        }
+        assert_eq!(t(EDIT, true, Mode::Ask), Verdict::Allow);
+        // Bypass types into whatever the model picked (a Word page that only has a Text pattern).
+        assert_eq!(t(50000, false, Mode::Bypass), Verdict::Allow);
+        assert_eq!(t(DOCUMENT, false, Mode::Bypass), Verdict::Allow);
         // R3-7: editable only on positive evidence.
         assert!(editable(COMBOBOX, true, Some(false), false, true));
         assert!(!editable(COMBOBOX, true, None, false, true), "IsReadOnly unknown");
@@ -2983,7 +3195,7 @@ mod tests {
         assert!(!search_field("Research notes", ""));
         assert!(!search_field("Findings", "researchNotes"));
         // The paste-settings exemption covers only checkboxes, radio buttons and combo boxes.
-        let paste = |ct: i32| {
+        let paste = |ct: i32, mode: Mode| {
             classify(
                 &Probe {
                     op: "click",
@@ -2992,13 +3204,14 @@ mod tests {
                     context_known: true,
                     ..Default::default()
                 },
-                Mode::Bypass,
+                mode,
             )
         };
-        assert!(matches!(paste(50000), Verdict::Refuse(_)), "a button named Paste options pastes");
-        assert_eq!(paste(CHECKBOX), Verdict::Allow);
-        assert_eq!(paste(RADIO), Verdict::Allow);
-        assert_eq!(paste(COMBOBOX), Verdict::Allow);
+        assert!(asks(&paste(50000, Mode::Strict)), "a button named Paste options pastes");
+        assert_eq!(paste(50000, Mode::Bypass), Verdict::Allow);
+        for ct in [CHECKBOX, RADIO, COMBOBOX] {
+            assert_eq!(paste(ct, Mode::Strict), Verdict::Allow);
+        }
     }
 
     #[test]
@@ -3084,19 +3297,20 @@ mod tests {
             search: true,
             ..press_probe("enter", EDIT, true, &[], &d)
         });
-        assert!(matches!(
-            classify(
-                &Probe {
-                    op: "click",
-                    ct: 50011,
-                    role: "menu item",
-                    name: "Paste",
-                    ..Default::default()
-                },
-                Mode::Ask
-            ),
-            Verdict::Refuse(_)
-        ));
+        // A Paste menu item runs at this level unless the user's request is known not to mention
+        // pasting; it is never refused.
+        let paste = Probe {
+            op: "click",
+            ct: 50011,
+            role: "menu item",
+            name: "Paste",
+            ..Default::default()
+        };
+        assert_eq!(classify(&paste, Mode::Ask), Verdict::Allow);
+        ask(Probe {
+            paste_wanted: Some(false),
+            ..paste
+        });
     }
 
     #[test]

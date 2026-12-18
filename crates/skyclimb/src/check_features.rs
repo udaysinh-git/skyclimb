@@ -153,6 +153,10 @@ fn flows(exe: &Path, a: &TestWin, b: &TestWin, pipe_name: &str, locked: bool) ->
             "300",
             "--drag",
             "on",
+            // These cases are the "Only the dangerous ones" level; bypass is switched on where a
+            // case checks it.
+            "--approvals",
+            "ask",
         ],
     )?;
     let r = (|| -> Result<(), String> {
@@ -590,7 +594,7 @@ fn flows(exe: &Path, a: &TestWin, b: &TestWin, pipe_name: &str, locked: bool) ->
             want(&mut problems, "press refuses cleanly while locked", t.contains("locked"));
             crate::check::skip("live typing, press, drag and mouse fallback: the session is locked");
         } else {
-            keyboard(&mut c, &mut times, &mut problems, &wa)?;
+            keyboard(&mut c, &mut times, &mut problems, &wa, pipe_name)?;
         }
 
         // Close B through approval.
@@ -734,7 +738,13 @@ fn flows(exe: &Path, a: &TestWin, b: &TestWin, pipe_name: &str, locked: bool) ->
 }
 
 /// Live keyboard and mouse: only with the session unlocked and window A brought to the front.
-fn keyboard(c: &mut Client, times: &mut Vec<(String, Duration)>, problems: &mut Vec<String>, wa: &str) -> Result<(), String> {
+fn keyboard(
+    c: &mut Client,
+    times: &mut Vec<(String, Duration)>,
+    problems: &mut Vec<String>,
+    wa: &str,
+    pipe_name: &str,
+) -> Result<(), String> {
     let (t, _) = call(c, times, "desk focus A", "desk", json!({"op":"focus","window":wa}))?;
     if t.contains("refused") {
         crate::check::skip("live keyboard, typing, drag and mouse fallback: Windows kept another window in front; not forcing it");
@@ -827,7 +837,8 @@ fn keyboard(c: &mut Client, times: &mut Vec<(String, Duration)>, problems: &mut 
         }
         None => crate::check::skip("the mouse fallback: UI Automation shows no image inside Tap pad"),
     }
-    // A pad that does nothing of its own has no owner: the click is refused, nothing is sent.
+    // At "Only the dangerous ones", a pad that does nothing of its own has no owner: the click is
+    // refused, nothing is sent.
     let (t, _) = call(
         c,
         times,
@@ -837,9 +848,26 @@ fn keyboard(c: &mut Client, times: &mut Vec<(String, Duration)>, problems: &mut 
     )?;
     want(
         problems,
-        "a click on a pad with no owner is refused",
+        "a click on a pad with no owner is refused at the ask level",
         t.contains("refused") && t.contains("does nothing of its own"),
     );
+    // In bypass the click lands on the pad itself (a document page, a picture in a chat).
+    let r = pipe::send(pipe_name, "approvals bypass").unwrap_or_else(|e| e);
+    want(problems, "the level is set to bypass", r.contains("approvals bypass"));
+    let (t, _) = call(
+        c,
+        times,
+        "batch click pad (no owner, bypass)",
+        "batch",
+        json!({"window":wa,"steps":[{"op":"click","target":{"name":"Drag me"},"expect":{"text":"Pad clicked"}}]}),
+    )?;
+    want(
+        problems,
+        "bypass: a click on a pad with no owner goes by mouse to the pad",
+        !t.contains("refused") && !t.contains("NEEDS_APPROVAL") && t.contains("clicked by mouse"),
+    );
+    let r = pipe::send(pipe_name, "approvals ask").unwrap_or_else(|e| e);
+    want(problems, "the level is set back to ask", r.contains("approvals ask"));
     // Double and right click: mouse input on the click's owner, under the same rules.
     let (o, _) = call(c, times, "snapshot A (double click)", "snapshot", json!({"window":wa}))?;
     let pad = find_ref(&o, "button", Some("Tap pad"))?;

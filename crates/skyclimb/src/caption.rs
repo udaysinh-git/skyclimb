@@ -29,7 +29,31 @@ pub struct Line {
     pub kind: ReplyKind,
     pub bar: Option<Rect>,
     pub at: Option<(i32, i32)>,
+    /// The task this is about when several run at once (1 to 9): each has its own status line.
+    pub task: u8,
     pub text: String,
+}
+
+/// The status group of `task` (0: the only task).
+pub fn status_group(task: u8) -> String {
+    if task == 0 {
+        STATUS_GROUP.to_string()
+    } else {
+        format!("{STATUS_GROUP}-{task}")
+    }
+}
+
+/// `task=N` among `opts`, 1 to 9.
+pub fn task_of(opts: &str) -> Result<u8, String> {
+    for w in opts.split_whitespace() {
+        if let Some(v) = w.strip_prefix("task=") {
+            return match v.parse::<u8>() {
+                Ok(n @ 1..=9) => Ok(n),
+                _ => Err(format!("bad task {v:?}")),
+            };
+        }
+    }
+    Ok(0)
 }
 
 /// Parses the words before the colon and the text after it.
@@ -39,6 +63,7 @@ pub fn parse(rest: &str) -> Result<Line, String> {
         kind: ReplyKind::Answer,
         bar: None,
         at: None,
+        task: task_of(opts)?,
         text: crate::serve::pipe_text(text),
     };
     for w in opts.split_whitespace() {
@@ -74,6 +99,7 @@ pub fn parse(rest: &str) -> Result<Line, String> {
                 let v = nums(&w[3..], 2)?;
                 line.at = Some((v[0], v[1]));
             }
+            _ if w.starts_with("task=") => {}
             _ => return Err(format!("bad caption option {w:?}")),
         }
     }
@@ -100,7 +126,8 @@ pub fn anchor(recent: &[[i32; 4]]) -> (Option<Rect>, Vec<Rect>) {
 #[derive(Default)]
 struct Shown {
     reply: Option<(AnnotId, String)>,
-    status: Option<AnnotId>,
+    /// One status line per task, stacked above the bar.
+    status: std::collections::HashMap<u8, AnnotId>,
     /// The last answer, for "show that again".
     last: Option<Line>,
 }
@@ -141,22 +168,27 @@ impl Captions {
                 at,
                 avoid: Vec::new(),
             };
-            if let Some(id) = shown.status
-                && ov.update(id, Geom::Text(line.text.clone())).is_ok()
+            if let Some(id) = shown.status.get(&line.task)
+                && ov.update(*id, Geom::Text(line.text.clone())).is_ok()
             {
                 return "status updated".into();
             }
-            let _ = ov.clear(Clear::Group(STATUS_GROUP.into()));
-            shown.status = ov.annotate(shape, AnnotOptions::group(STATUS_GROUP).ttl(STATUS_MS)).ok();
-            return if shown.status.is_some() {
-                "status shown".into()
-            } else {
-                "status not shown".into()
+            let group = status_group(line.task);
+            let _ = ov.clear(Clear::Group(group.clone()));
+            return match ov.annotate(shape, AnnotOptions::group(&group).ttl(STATUS_MS)) {
+                Ok(id) => {
+                    shown.status.insert(line.task, id);
+                    "status shown".into()
+                }
+                Err(_) => {
+                    shown.status.remove(&line.task);
+                    "status not shown".into()
+                }
             };
         }
-        // The answer replaces the status line.
-        if shown.status.take().is_some() {
-            let _ = ov.clear(Clear::Group(STATUS_GROUP.into()));
+        // The answer replaces its task's status line.
+        if shown.status.remove(&line.task).is_some() {
+            let _ = ov.clear(Clear::Group(status_group(line.task)));
         }
         // The same answer, longer now: grow it in place.
         if let Some((id, was)) = &shown.reply
@@ -194,11 +226,23 @@ impl Captions {
     pub fn clear(&self, ov: Option<&Overlay>) {
         if let Ok(mut s) = self.shown.lock() {
             s.reply = None;
-            s.status = None;
+            s.status.clear();
         }
         if let Some(ov) = ov {
             let _ = ov.clear(Clear::Group(REPLY_GROUP.into()));
-            let _ = ov.clear(Clear::Group(STATUS_GROUP.into()));
+            for t in 0..=9 {
+                let _ = ov.clear(Clear::Group(status_group(t)));
+            }
+        }
+    }
+
+    /// Takes one task's status line away (it ended or was stopped).
+    pub fn clear_task(&self, ov: Option<&Overlay>, task: u8) {
+        if let Ok(mut s) = self.shown.lock() {
+            s.status.remove(&task);
+        }
+        if let Some(ov) = ov {
+            let _ = ov.clear(Clear::Group(status_group(task)));
         }
     }
 
@@ -243,6 +287,15 @@ mod tests {
         assert!(parse("loud :x").is_err());
         assert!(parse("bar=1,2 :x").is_err());
         assert!(parse(":   ").is_err());
+        // Each task of several has its own status line.
+        let l = parse("status task=2 :Typing in Name").unwrap();
+        assert_eq!((l.kind, l.task), (ReplyKind::Status, 2));
+        assert_eq!(parse("status :x").unwrap().task, 0);
+        assert!(parse("status task=0 :x").is_err());
+        assert!(parse("status task=10 :x").is_err());
+        assert_eq!(status_group(0), "status");
+        assert_eq!(status_group(3), "status-3");
+        assert_eq!(task_of("clear task=4"), Ok(4));
     }
 
     #[test]

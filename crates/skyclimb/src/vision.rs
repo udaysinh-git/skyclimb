@@ -478,7 +478,7 @@ impl Engine {
             (sx, sy) = (sx + f[0] - c.frame[0], sy + f[1] - c.frame[1]);
         }
         let hit = self.point_xy(sx, sy)?;
-        if c.hwnd != 0 && hit.top != c.hwnd {
+        if c.hwnd != 0 && hit.top != c.hwnd && !crate::keys::bypass_on() {
             return Err("refused: that point is now over another window; nothing was clicked".into());
         }
         if hit.node.password {

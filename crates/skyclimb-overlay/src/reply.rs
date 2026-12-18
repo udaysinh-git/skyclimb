@@ -117,6 +117,23 @@ pub fn place(
     s: f32,
     avoid: &[IRect],
 ) -> (IRect, Option<Side>) {
+    place_in(bw, bh, about, near, at, mons, s, avoid, false)
+}
+
+/// `place`; with `stack`, a box that finds its row above the bar taken goes on the row above that
+/// (status lines of tasks running at once).
+#[allow(clippy::too_many_arguments)]
+pub fn place_in(
+    bw: f32,
+    bh: f32,
+    about: Option<&Rect>,
+    near: Option<&Rect>,
+    at: Pt,
+    mons: &[MonitorInfo],
+    s: f32,
+    avoid: &[IRect],
+    stack: bool,
+) -> (IRect, Option<Side>) {
     let mut keep: Vec<IRect> = avoid.to_vec();
     if let Some(bar) = near {
         keep.push(irect(bar));
@@ -142,7 +159,14 @@ pub fn place(
             let (l, t, r, b) = fbox(bar);
             let above = t - BAR_GAP * s - bh;
             let below = b + BAR_GAP * s;
-            ((l + r) * 0.5, vec![above, below])
+            // Status lines of tasks running side by side stack upwards from the bar.
+            let row = bh + 4.0 * s;
+            let mut rows = vec![above];
+            if stack {
+                rows.extend((1..4).map(|k| above - k as f32 * row));
+            }
+            rows.push(below);
+            ((l + r) * 0.5, rows)
         }
         None => ((w.left + w.right) as f32 * 0.5, vec![w.bottom as f32 - 72.0 * s - bh]),
     };
@@ -150,8 +174,19 @@ pub fn place(
     rows.sort_by_key(|y| !(*y >= w.top as f32 + edge && *y + bh <= w.bottom as f32 - edge));
     let step = bw * 0.5 + 12.0 * s;
     let margin = (4.0 * s).round() as i32;
-    for &y in &rows {
-        for k in [0.0f32, -1.0, 1.0, -2.0, 2.0] {
+    // A stacked status line keeps to the bar's centre line before stepping sideways.
+    let order: Vec<(f32, f32)> = if stack {
+        [0.0f32, -1.0, 1.0, -2.0, 2.0]
+            .iter()
+            .flat_map(|&k| rows.iter().map(move |&y| (y, k)))
+            .collect()
+    } else {
+        rows.iter()
+            .flat_map(|&y| [0.0f32, -1.0, 1.0, -2.0, 2.0].into_iter().map(move |k| (y, k)))
+            .collect()
+    };
+    for (y, k) in order {
+        {
             let x = cx - bw * 0.5 + k * step;
             let bx = clamp_box((x, y, x + bw, y + bh), w, edge);
             if inside_work(&bx, w, edge - 1.0) && !hits(&bx, &keep, margin) {
@@ -309,7 +344,7 @@ pub fn build(
     let head_h = head.as_ref().map_or(0.0, |h| h.h as f32 + gap);
     let inner_w = (body.w as f32 + dot).max(head.as_ref().map_or(0.0, |h| h.w as f32));
     let (bw, bh) = (inner_w + 2.0 * padx, body.h as f32 + head_h + 2.0 * pady);
-    let (bx, side) = place(bw, bh, about, near, at, mons, s, avoid);
+    let (bx, side) = place_in(bw, bh, about, near, at, mons, s, avoid, status);
     if let Some(r) = about {
         leader(ops, bx, r, s, look);
     }
@@ -484,6 +519,39 @@ mod tests {
         };
         let (b, _) = boxed(&reply("Saved.", None, Some(bar), (0, 0), vec![mark]));
         assert!(b.intersect(&first).is_empty(), "{b:?} {first:?}");
+    }
+
+    #[test]
+    fn status_lines_of_tasks_side_by_side_stack_above_the_bar() {
+        let status = |text: &str, avoid: Vec<Rect>| Shape::Reply {
+            text: text.into(),
+            kind: ReplyKind::Status,
+            about: None,
+            near: Some(Rect::from_xywh(2560 + 760, 960, 400, 44)),
+            at: (0, 0),
+            avoid,
+        };
+        let bar = Rect::from_xywh(2560 + 760, 960, 400, 44);
+        let rect = |b: &IRect| Rect {
+            left: b.l,
+            top: b.t,
+            right: b.r,
+            bottom: b.b,
+        };
+        let (one, _) = boxed(&status("Typing in Name\u{2026}", vec![]));
+        let (two, _) = boxed(&status("Opening the app\u{2026}", vec![rect(&one)]));
+        let (three, _) = boxed(&status("Finding it\u{2026}", vec![rect(&one), rect(&two)]));
+        // Each one row higher, none over another or the bar, all on the bar's centre line.
+        assert!(one.b <= bar.top && two.b <= one.t && three.b <= two.t, "{one:?} {two:?} {three:?}");
+        let bcx = (bar.left + bar.right) / 2;
+        for b in [one, two, three] {
+            assert!(b.intersect(&ir(&bar)).is_empty());
+            assert!(((b.l + b.r) / 2 - bcx).abs() <= 2, "{b:?}");
+        }
+        assert!(
+            one.t - two.b < 12 && two.t - three.b < 12,
+            "rows stay close: {one:?} {two:?} {three:?}"
+        );
     }
 
     #[test]

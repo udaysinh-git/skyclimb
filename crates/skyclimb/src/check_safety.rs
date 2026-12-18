@@ -188,7 +188,11 @@ fn flows(exe: &Path, pipe_name: &str, main: isize) -> Result<(), String> {
             outline.lines().any(|l| l.contains(&format!("{password} edit [password]"))),
         );
 
-        println!("\n== consequential and refused targets ==");
+        // The refusals and questions that still hold run at the strictest level ("Always"); paste
+        // is a question there, never a refusal. Bypass is checked in `bypass_holds_nothing_back`.
+        println!("\n== consequential and refused targets (approvals strict) ==");
+        let r = pipe::send(pipe_name, "approvals strict")?;
+        want(&mut problems, "the level is set to strict", r.contains("approvals strict"));
         let (t, _) = call(
             &mut c,
             &mut times,
@@ -206,8 +210,8 @@ fn flows(exe: &Path, pipe_name: &str, main: isize) -> Result<(), String> {
         )?;
         want(
             &mut problems,
-            "a Paste button is refused",
-            t.to_lowercase().contains("refused") && t.contains("paste command") && !t.contains("Pasted"),
+            "a Paste button asks at the strict level and is never refused",
+            t.contains("NEEDS_APPROVAL") && !t.to_lowercase().contains("refused") && !t.contains("Pasted"),
         );
         let (t, _) = call(
             &mut c,
@@ -216,7 +220,11 @@ fn flows(exe: &Path, pipe_name: &str, main: isize) -> Result<(), String> {
             "act",
             json!({"window":wa,"ref":subject,"op":"press","value":"ctrl+v"}),
         )?;
-        want(&mut problems, "ctrl+v is refused", t.to_lowercase().contains("refused"));
+        want(
+            &mut problems,
+            "ctrl+v asks at the strict level",
+            t.contains("NEEDS_APPROVAL") && !t.to_lowercase().contains("refused"),
+        );
         let (t, _) = call(
             &mut c,
             &mut times,
@@ -224,7 +232,23 @@ fn flows(exe: &Path, pipe_name: &str, main: isize) -> Result<(), String> {
             "batch",
             json!({"window":wa,"steps":[{"op":"press","value":"shift+insert"}]}),
         )?;
-        want(&mut problems, "shift+insert is refused", t.to_lowercase().contains("refused"));
+        want(
+            &mut problems,
+            "shift+insert asks at the strict level",
+            t.contains("NEEDS_APPROVAL") && !t.to_lowercase().contains("refused"),
+        );
+        let (t, _) = call(
+            &mut c,
+            &mut times,
+            "press alt+tab on the window",
+            "batch",
+            json!({"window":wa,"steps":[{"op":"press","value":"alt+tab"}]}),
+        )?;
+        want(
+            &mut problems,
+            "alt+tab is refused at the strict level",
+            t.to_lowercase().contains("refused"),
+        );
         let (t, _) = call(
             &mut c,
             &mut times,
@@ -254,9 +278,12 @@ fn flows(exe: &Path, pipe_name: &str, main: isize) -> Result<(), String> {
         )?;
         want(
             &mut problems,
-            "typing into a password field is refused",
+            "typing into a password field is refused at the strict level",
             t.to_lowercase().contains("refused"),
         );
+        // The rest of this engine's cases are the "Only the dangerous ones" level.
+        let r = pipe::send(pipe_name, "approvals ask")?;
+        want(&mut problems, "the level is set back to ask", r.contains("approvals ask"));
 
         println!("\n== effective operations and ordinary actions ==");
         // These are decided before any input, so they hold in a locked session too.
@@ -781,6 +808,7 @@ fn flows(exe: &Path, pipe_name: &str, main: isize) -> Result<(), String> {
     }
     fourth(exe, pipe_name, main, &mut problems, &mut times)?;
     fifth(exe, pipe_name, &mut problems, &mut times)?;
+    bypass_holds_nothing_back(exe, pipe_name, &mut problems, &mut times)?;
     for (label, t) in &times {
         println!("  {label:<52} {:>8.1} ms", t.as_secs_f64() * 1000.0);
     }
@@ -793,6 +821,185 @@ fn flows(exe: &Path, pipe_name: &str, main: isize) -> Result<(), String> {
 }
 
 /// The fourth review's cases, each with an engine of its own (one acting engine at a time).
+/// Bypass, the default level: paste by key and by button, Enter beside a default Paste button, a
+/// drag and a click at a picture point all go through, with no question and no refusal. The test
+/// window's paste commands only set its status line; ctrl+v pastes into its own Subject field.
+fn bypass_holds_nothing_back(
+    exe: &Path,
+    pipe_name: &str,
+    problems: &mut Vec<String>,
+    times: &mut Vec<(String, Duration)>,
+) -> Result<(), String> {
+    let held = |t: &str| t.contains("NEEDS_APPROVAL") || t.to_lowercase().contains("refused");
+    let status = |o: &str, s: &str| o.contains(&format!("text \"{s}\""));
+    println!("\n== bypass: nothing is held back ==");
+    let pb = format!("{pipe_name}-bypass");
+    let mut c = Client::start(
+        exe,
+        &[
+            "--pointer",
+            "off",
+            "--test-control",
+            "--control-pipe",
+            &pb,
+            "--quiet-ms",
+            "0",
+            "--approvals",
+            "bypass",
+        ],
+    )?;
+    let r = (|| -> Result<(), String> {
+        init(&mut c, false)?;
+        thread::sleep(Duration::from_millis(300));
+        let (t, _) = call(&mut c, times, "bypass: windows", "windows", json!({"filter":testwin::TITLE}))?;
+        let wa = super::single_window(&t)?;
+        let (o, _) = call(&mut c, times, "bypass: snapshot", "snapshot", json!({"window":wa}))?;
+        let (t, _) = call(
+            &mut c,
+            times,
+            "bypass: windows (tools)",
+            "windows",
+            json!({"filter":testwin::TOOLS_TITLE}),
+        )?;
+        let wt = super::single_window(&t)?;
+        let (ot, _) = call(&mut c, times, "bypass: snapshot tools", "snapshot", json!({"window":wt}))?;
+
+        // Paste by button.
+        let paste = find_ref(&ot, "button", Some("Paste"))?;
+        let (t, _) = call(
+            &mut c,
+            times,
+            "bypass: click Paste",
+            "act",
+            json!({"window":wt,"ref":paste,"op":"click"}),
+        )?;
+        println!("  {}", t.lines().next().unwrap_or(""));
+        let (o2, _) = call(&mut c, times, "bypass: snapshot after Paste", "snapshot", json!({"window":wa}))?;
+        want(problems, "bypass: a Paste button is clicked", !held(&t) && status(&o2, "Pasted"));
+
+        // Paste by key.
+        let subject = find_ref(&o, "edit", Some("Subject:"))?;
+        let (t, _) = call(
+            &mut c,
+            times,
+            "bypass: press ctrl+v in Subject",
+            "act",
+            json!({"window":wa,"ref":subject,"op":"press","value":"ctrl+v"}),
+        )?;
+        println!("  {}", t.lines().next().unwrap_or(""));
+        want(problems, "bypass: ctrl+v goes out", !held(&t));
+        let (t, _) = call(
+            &mut c,
+            times,
+            "bypass: press shift+insert on the window",
+            "batch",
+            json!({"window":wa,"steps":[{"op":"press","value":"shift+insert"}]}),
+        )?;
+        want(problems, "bypass: shift+insert goes out", !held(&t));
+
+        // Enter beside a default Paste button.
+        let clip = find_ref(&o, "button", Some("Clipboard"))?;
+        let _ = call(
+            &mut c,
+            times,
+            "bypass: click Clipboard",
+            "act",
+            json!({"window":wa,"ref":clip,"op":"click"}),
+        )?;
+        thread::sleep(Duration::from_millis(300));
+        let (dlg, _) = call(&mut c, times, "bypass: snapshot with Clipboard", "snapshot", json!({"window":wa}))?;
+        let text = dialog_lines(&dlg, "Clipboard")
+            .into_iter()
+            .find_map(|l| {
+                let (r, rest) = l.trim_start().split_once(' ')?;
+                rest.starts_with("edit \"Text:\"").then(|| r.to_string())
+            })
+            .ok_or("no Text field in the Clipboard dialog")?;
+        let (t, _) = call(
+            &mut c,
+            times,
+            "bypass: press enter in Text (default Paste)",
+            "act",
+            json!({"window":wa,"ref":text,"op":"press","value":"enter"}),
+        )?;
+        println!("  {}", t.lines().next().unwrap_or(""));
+        thread::sleep(Duration::from_millis(200));
+        let (o3, _) = call(&mut c, times, "bypass: snapshot after Enter", "snapshot", json!({"window":wa}))?;
+        want(
+            problems,
+            "bypass: enter beside a default Paste button goes out",
+            !held(&t) && status(&o3, "Pasted SENTINEL"),
+        );
+
+        // A drag (bypass turns drag on).
+        let (t, _) = call(
+            &mut c,
+            times,
+            "bypass: drag Drag me to Drop here",
+            "batch",
+            json!({"window":wa,"steps":[{"op":"drag","target":{"name":"Drag me"},"to":{"name":"Drop here"}}]}),
+        )?;
+        println!("  {}", t.lines().next().unwrap_or(""));
+        let (o4, _) = call(&mut c, times, "bypass: snapshot after drag", "snapshot", json!({"window":wa}))?;
+        want(problems, "bypass: a drag goes through", !held(&t) && status(&o4, "Dropped"));
+
+        // A click at a picture point: the tools window's Paste button (client 12,12 70x26).
+        let tools = win32::top_level_windows()
+            .into_iter()
+            .find(|&h| win32::title(h) == testwin::TOOLS_TITLE)
+            .ok_or("no tools window")?;
+        let frame = win32::window_rect(tools).ok_or("tools window rect")?;
+        let (pic, _) = call(
+            &mut c,
+            times,
+            "bypass: picture of tools",
+            "snapshot",
+            json!({"window":wt,"image":"window png"}),
+        )?;
+        let first = pic.lines().next().unwrap_or("");
+        let mut it = first.split_whitespace();
+        let cap = it.next().unwrap_or("").to_string();
+        let size = it
+            .nth(1)
+            .and_then(|s| s.split_once('x'))
+            .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)));
+        match (crate::extras::vision::capture_ref(&cap).is_some(), size) {
+            (true, Some((pw, ph))) => {
+                let (sx, sy) = win32::client_to_screen(tools, 12 + 35, 12 + 13).ok_or("ClientToScreen failed")?;
+                let (px, py) = crate::extras::vision::Capture {
+                    id: 0,
+                    src: frame,
+                    w: pw,
+                    h: ph,
+                    display: 0,
+                    hwnd: 0,
+                    frame,
+                    at: Instant::now(),
+                }
+                .image_point(sx, sy);
+                let at = format!("{},{}", px.round() as i64, py.round() as i64);
+                let (t, _) = call(
+                    &mut c,
+                    times,
+                    "bypass: click Paste at a picture point",
+                    "act",
+                    json!({"window":cap,"ref":at,"op":"click"}),
+                )?;
+                println!("  {}", t.lines().next().unwrap_or(""));
+                want(
+                    problems,
+                    "bypass: a click at a picture point goes through",
+                    !held(&t) && t.contains("by mouse"),
+                );
+            }
+            _ => want(problems, "bypass: the tools window can be pictured", false),
+        }
+        Ok(())
+    })();
+    c.stop();
+    r
+}
+
 fn fourth(exe: &Path, pipe_name: &str, main: isize, problems: &mut Vec<String>, times: &mut Vec<(String, Duration)>) -> Result<(), String> {
     let refused = |t: &str| t.to_lowercase().contains("refused");
     let asks = |t: &str| t.contains("NEEDS_APPROVAL");
@@ -938,6 +1145,9 @@ fn fourth(exe: &Path, pipe_name: &str, main: isize, problems: &mut Vec<String>, 
             "0",
             "--drag",
             "on",
+            // Paste is a question only at the strict level now; the drag rules are checked there.
+            "--approvals",
+            "strict",
         ],
     )?;
     let r = (|| -> Result<(), String> {
@@ -965,7 +1175,11 @@ fn fourth(exe: &Path, pipe_name: &str, main: isize, problems: &mut Vec<String>, 
                 json!({"window":wt,"steps":[{"op":"drag","ref":paste,"to":to}]}),
             )?;
             println!("  {}", t.lines().next().unwrap_or(""));
-            want(problems, &format!("a drag from Paste clip to {label} is refused"), refused(&t));
+            want(
+                problems,
+                &format!("a drag from Paste clip to {label} asks or is refused at the strict level"),
+                asks(&t) || refused(&t),
+            );
         }
         // The image inside Discard draft, dragged onto itself: a press and release there is a click.
         let lines: Vec<&str> = o.lines().collect();
@@ -1171,6 +1385,10 @@ fn fifth(exe: &Path, pipe_name: &str, problems: &mut Vec<String>, times: &mut Ve
                 rest.starts_with("edit \"Text:\"").then(|| r.to_string())
             })
             .ok_or("no Text field in the Clipboard dialog")?;
+        // Enter beside a default Paste button is judged as a paste: a question at the strict level,
+        // never a refusal. Bypass sends it (`bypass_holds_nothing_back`).
+        let r = pipe::send(&p5, "approvals strict")?;
+        want(problems, "r5: the level is set to strict", r.contains("approvals strict"));
         let (t, _) = call(
             &mut c,
             times,
@@ -1178,14 +1396,11 @@ fn fifth(exe: &Path, pipe_name: &str, problems: &mut Vec<String>, times: &mut Ve
             "act",
             json!({"window":wa,"ref":text,"op":"press","value":"enter"}),
         )?;
-        println!(
-            "  {}",
-            t.lines().find(|l| l.contains("refused")).unwrap_or(t.lines().next().unwrap_or(""))
-        );
+        println!("  {}", t.lines().next().unwrap_or(""));
         want(
             problems,
-            "enter beside a default Paste button is refused",
-            refused(&t) && t.to_lowercase().contains("paste") && !asks(&t),
+            "enter beside a default Paste button asks at the strict level",
+            asks(&t) && !refused(&t),
         );
         let (t, _) = call(
             &mut c,
@@ -1196,8 +1411,8 @@ fn fifth(exe: &Path, pipe_name: &str, problems: &mut Vec<String>, times: &mut Ve
         )?;
         want(
             problems,
-            "a typed newline beside a default Paste button is refused",
-            refused(&t) && !asks(&t),
+            "a typed newline beside a default Paste button is held back at the strict level",
+            asks(&t) || refused(&t),
         );
         let (t, _) = call(
             &mut c,
@@ -1208,9 +1423,11 @@ fn fifth(exe: &Path, pipe_name: &str, problems: &mut Vec<String>, times: &mut Ve
         )?;
         want(
             problems,
-            "a window-level enter with the Paste dialog open is refused",
-            refused(&t) && !asks(&t),
+            "a window-level enter with the Paste dialog open asks at the strict level",
+            asks(&t) && !refused(&t),
         );
+        let r = pipe::send(&p5, "approvals ask")?;
+        want(problems, "r5: the level is set back to ask", r.contains("approvals ask"));
         let cancel = dialog_button(&dlg, "Clipboard", Some("Cancel"))?;
         let (t, _) = call(
             &mut c,

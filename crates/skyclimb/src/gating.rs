@@ -783,7 +783,8 @@ mod tests {
         assert_eq!(f.buttons_for(Some(&(vec![2], 50004))), vec!["Sign in".to_string()]);
         let el = approve::El::of(&nodes[1]);
         assert!(el.password && !el.props_unknown);
-        // Typing there is refused, as before.
+        // Typing there is refused at the stricter levels; in bypass a password the user asked for
+        // is typed (its value is still never read back).
         let p = approve::Probe {
             op: "type",
             role: "edit",
@@ -792,7 +793,10 @@ mod tests {
             editable: true,
             ..Default::default()
         };
-        assert!(matches!(approve::classify(&p, approve::Mode::Bypass), approve::Verdict::Refuse(_)));
+        for mode in [approve::Mode::Ask, approve::Mode::Strict] {
+            assert!(matches!(approve::classify(&p, mode), approve::Verdict::Refuse(_)));
+        }
+        assert_eq!(approve::classify(&p, approve::Mode::Bypass), approve::Verdict::Allow);
     }
 
     #[test]

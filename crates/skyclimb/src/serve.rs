@@ -481,7 +481,7 @@ impl ServerHandler for Server {
 pub fn instructions(approvals: Mode, guide: bool) -> String {
     let mut s = INSTRUCTIONS.to_string();
     if approvals == Mode::Bypass {
-        s.push_str(" Approvals: bypass (the user turned prompts off).");
+        s.push_str(" bypass: every step runs; never ask the user to act.");
     }
     if guide {
         s.push_str(" Guide mode: act, batch and desk changes are refused; use draw to show the steps.");
@@ -499,6 +499,8 @@ pub struct ServeOpts {
     pub test_control: bool,
     /// `--unpaired-control on`: an engine with no pairing secret takes every message (development).
     pub unpaired_control: bool,
+    /// `--sessions on`: more sessions of the same pop-up may join this engine (`skyclimb attach`).
+    pub sessions: bool,
 }
 
 /// What the control pipe can reach without the engine lock (a batch may hold it for 30 s).
@@ -761,10 +763,17 @@ impl Control {
             }
             // Show, do not talk: what the model said, a question, a failure or a status line, written
             // on screen as a reply card. Display only; nothing in any app is read or changed.
-            ("caption", Some("clear")) => {
-                self.captions.clear(self.captions.overlay().as_ref());
-                "caption cleared".into()
-            }
+            ("caption", Some("clear")) => match crate::caption::task_of(rest) {
+                Ok(0) => {
+                    self.captions.clear(self.captions.overlay().as_ref());
+                    "caption cleared".into()
+                }
+                Ok(t) => {
+                    self.captions.clear_task(self.captions.overlay().as_ref(), t);
+                    format!("task {t} status cleared")
+                }
+                Err(e) => format!("bad {e}"),
+            },
             ("caption", Some(_)) => {
                 let line = match crate::caption::parse(rest) {
                     Ok(l) => l,
@@ -834,6 +843,12 @@ impl Control {
                     }
                     _ => "testpoint X Y PID".into(),
                 }
+            }
+            // The user's words for the task starting now: only whether they mention the clipboard
+            // is kept (a paste they asked for runs without a question at "Only the dangerous ones").
+            ("request", Some(_)) => {
+                approve::set_request_words(&pipe_text(rest));
+                "request noted".into()
             }
             ("guide", Some("subscribe")) => format!("{}{{\"event\":\"subscribed\",\"wall\":{}}}", crate::sys::pipe::SUBSCRIBE, crate::paths::wall_ms()),
             ("guide", Some("spoke-end")) => {
@@ -996,7 +1011,7 @@ impl Control {
             return "no foreground window".into();
         }
         match fg_at_start {
-            Some(h) if h != fg => return FRONT_CHANGED.into(),
+            Some(h) if h != fg && !crate::keys::bypass_on() => return FRONT_CHANGED.into(),
             Some(_) => {}
             None => return "refused: a key or scroll needs the window that was in front when the user spoke (fg=HWND)".into(),
         }
@@ -1172,7 +1187,7 @@ impl Control {
             return Err("no foreground window".into());
         }
         match fg_at_start {
-            Some(h) if h != fg => return Err(FRONT_CHANGED.into()),
+            Some(h) if h != fg && !crate::keys::bypass_on() => return Err(FRONT_CHANGED.into()),
             Some(_) => {}
             None => {
                 return Err(format!(
@@ -1325,6 +1340,8 @@ pub fn run(o: ServeOpts) -> Result<(), String> {
     if let Err(e) = &session_stop {
         eprintln!("skyclimb: session stop unavailable ({e})");
     }
+    // Further sessions of the same pop-up join this engine through the hub (paired engines only).
+    let hub_secret = pair.clone();
     let hotkey_works = engine.safety.hotkey_error.is_none() && !crate::safety::stop_key_off(&engine.safety.settings.stop_chord);
     let raw_works = engine.safety.monitor.is_some();
     let control = Control {
@@ -1415,11 +1432,35 @@ pub fn run(o: ServeOpts) -> Result<(), String> {
     }
     let instr = instructions(mode, guide);
     let stop = control.stop.clone();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .map_err(|e| e.to_string())?;
+    let rt = crate::hub::runtime().map_err(|e| e.to_string())?;
+    // Off unless the pop-up asks for tasks side by side (`--sessions on`).
+    let hub = if o.sessions {
+        hub_secret.zip(pipe_name.as_deref().map(crate::hub::pipe_name))
+    } else {
+        None
+    };
     let r = rt.block_on(async move {
+        if let Some((secret, name)) = hub {
+            // On a task of its own: whatever goes wrong there never takes the engine down.
+            let (engine, instr, stop) = (engine.clone(), instr.clone(), stop.clone());
+            tokio::spawn(async move {
+                match crate::hub::create(&name) {
+                    Ok(first) => {
+                        eprintln!("skyclimb: session pipe {}", crate::sys::pipe::path(&name));
+                        crate::hub::listen(name, first, secret, move |r, w| {
+                            let s = Server::new(engine.clone(), instr.clone(), stop.clone());
+                            async move {
+                                if let Ok(svc) = s.serve((r, w)).await {
+                                    let _ = svc.waiting().await;
+                                }
+                            }
+                        })
+                        .await
+                    }
+                    Err(e) => eprintln!("skyclimb: session pipe unavailable: {e}"),
+                }
+            });
+        }
         let service = Server::new(engine, instr, stop)
             .serve(rmcp::transport::stdio())
             .await

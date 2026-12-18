@@ -30,6 +30,7 @@ mod onnx_ext;
 mod paint;
 mod paths;
 mod phrases;
+mod pool;
 #[allow(unsafe_code)]
 mod popup;
 mod release;
@@ -597,6 +598,7 @@ fn brain_config(a: &Args) -> Result<Option<BrainConfig>, String> {
                 .map(|w| skyclimb_vocab::Word::from_parts(&w.word, &w.sounds_like, w.auto))
                 .collect::<Vec<_>>(),
         ),
+        attach: false,
     }))
 }
 

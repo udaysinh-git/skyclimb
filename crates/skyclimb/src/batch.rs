@@ -145,8 +145,10 @@ pub fn decide(action: Action, value: Option<&str>, n: &Node) -> Result<Pattern, 
         // read back. Anything else, and any text with a control character, is typed at the caret
         // after a UIA focus.
         Action::Type => {
-            if n.password {
-                return Err("refused: password field: never typed into".into());
+            // Bypass types a password the user asked for (it is never read back); the stricter
+            // levels do not.
+            if n.password && !keys::bypass_on() {
+                return Err("refused: password field: never typed into at this approval level".into());
             }
             let text = value.unwrap_or_default();
             segments(text)?;
@@ -824,11 +826,16 @@ impl Run<'_> {
             Dispatch::Ambiguous(k) => return Err(Stop::new(Mark::Failed, format!("{text}: ambiguous now ({k} elements match)"))),
             Dispatch::NotSent(why) if why == ALREADY => return Ok((Mark::Verified, format!("{text} (already)"))),
             Dispatch::NotSent(why) if why == TAG_MOUSE => {
+                let bypass = self.gcfg.mode == approve::Mode::Bypass;
                 // No pattern to call: the one input path left is a mouse click on the element. R3-4:
                 // the click operates the element's owner (itself when it acts, else the nearest acting
                 // ancestor with only text or image parts between), so the owner is classified, named
                 // in any approval, bound, and must be what is under the point. No owner, no click.
-                let owner = self.owner_of_click(&key, &text)?;
+                // Bypass: when the walk up cannot be read, the click operates the element itself.
+                let owner = match self.owner_of_click(&key, &text) {
+                    Err(_) if bypass && !node.runtime_id.is_empty() => node.clone(),
+                    r => r?,
+                };
                 let okey: Key = (owner.runtime_id.clone(), owner.control_type);
                 let el = approve::El::of(&owner);
                 // R4-7: an affirmative or unnamed owner is judged by its dialog as read now.
@@ -847,7 +854,9 @@ impl Run<'_> {
                     Some(_) => {
                         return Err(Stop::new(
                             Mark::Failed,
-                            format!("{text}: refused: the grid point is no longer on that element; nothing was clicked"),
+                            format!(
+                                "{text}: the point is no longer on that element (it moved); nothing was clicked; take a fresh picture and click again"
+                            ),
                         ));
                     }
                     None => keys::center(node.rect).ok_or_else(|| Stop::new(Mark::Failed, format!("{text}: no rectangle to click")))?,
@@ -855,8 +864,7 @@ impl Run<'_> {
                 let fg = self.front()?;
                 // R6-2: bringing the window forward can change the owner. It is read again now and
                 // must be the control that was classified, unchanged.
-                let again = self.owner_of_click(&key, &text)?;
-                if keys::PointSig::of(&again) != keys::PointSig::of(&owner) {
+                if !bypass && keys::PointSig::of(&self.owner_of_click(&key, &text)?) != keys::PointSig::of(&owner) {
                     return Err(Stop::new(
                         Mark::Failed,
                         format!("{text}: refused: what the click would operate changed when the window came forward; nothing was clicked"),
@@ -895,13 +903,25 @@ impl Run<'_> {
                 if let Some(g) = approve::gated(&why) {
                     return Err(self.gate_stop(g, &gate, Some(el()), value, &text));
                 }
-                return Err(Stop::new(Mark::Failed, format!("{text}: {why}; nothing was sent")));
+                return Err(Stop::new(
+                    Mark::Failed,
+                    format!("{text}: {why}; nothing was sent; {}", keys::NEXT_ROUTE),
+                ));
             }
             Dispatch::Sent {
                 pattern,
                 result: Err((msg, true)),
                 ..
-            } => return Err(Stop::new(Mark::Failed, format!("{text}: {} refused: {msg}", pattern.route()))),
+            } => {
+                return Err(Stop::new(
+                    Mark::Failed,
+                    format!(
+                        "{text}: {} refused: {msg}; nothing happened in the app; {}",
+                        pattern.route(),
+                        keys::NEXT_ROUTE
+                    ),
+                ));
+            }
             Dispatch::Sent {
                 pattern,
                 result: Err((msg, false)),
@@ -998,17 +1018,24 @@ impl Run<'_> {
     /// The window (main or one of its dialogs) in the foreground, brought there by winops if needed.
     fn front(&mut self) -> Result<Hwnd, Stop> {
         let also = self.surfaces();
-        self.keys
-            .foreground(self.h, &also)
-            .map(|(fg, _)| fg)
-            .map_err(|e| Stop::new(Mark::Failed, format!("refused: {e}; nothing was sent")))
+        self.keys.foreground(self.h, &also).map(|(fg, _)| fg).map_err(|e| {
+            let next = if e.contains("skyclimb's own") || e.contains("locked") {
+                String::new()
+            } else {
+                format!("; bring it forward with desk focus, then {}", keys::NEXT_ROUTE)
+            };
+            Stop::new(Mark::Failed, format!("refused: {e}; nothing was sent{next}"))
+        })
     }
 
     /// A refused, partial or stopped send, as a stop.
     fn input_stop(&mut self, s: keys::Sent, text: &str, verb: &str) -> Stop {
         match s {
             keys::Sent::Done(_) => Stop::new(Mark::Dispatched, text.to_string()),
-            keys::Sent::Refused(r) => Stop::new(Mark::Failed, format!("{text}: refused: {r}; nothing was {verb}")),
+            keys::Sent::Refused(r) => Stop::new(
+                Mark::Failed,
+                format!("{text}: refused: {r}; nothing was {verb}; {}", keys::NEXT_ROUTE),
+            ),
             keys::Sent::Partial(r) => Stop::new(Mark::Unknown, format!("unknown delivery: {text}: {r}")),
             keys::Sent::Stopped { sent, total } => {
                 self.keys.release_all();
@@ -1050,9 +1077,12 @@ impl Run<'_> {
         let Some(Some(mut cur_node)) = now else {
             return Err(Stop::new(
                 Mark::Failed,
-                format!("{text}: focus did not land on the field; nothing was typed"),
+                format!(
+                    "{text}: focus did not land on the field; nothing was typed; click into it first (or at its point on a picture), then try again"
+                ),
             ));
         };
+        let bypass = self.gcfg.mode == approve::Mode::Bypass;
         // The window in front once focus has landed: focusing a field in an owned dialog activates
         // that dialog, which can come after the first look. It must still be the window or one of
         // its own surfaces (`front`), and the focused control must sit in it.
@@ -1122,8 +1152,8 @@ impl Run<'_> {
                 };
                 let ok = fresh.and_then(|n| {
                     // R6-4: the field must still say it takes text as it did when typing began;
-                    // the baseline is never replaced by changed evidence.
-                    if keys::Sig::typing(&n) != keys::Sig::typing(&cur_node) {
+                    // the baseline is never replaced by changed evidence (not checked in bypass).
+                    if !bypass && keys::Sig::typing(&n) != keys::Sig::typing(&cur_node) {
                         return Err("the field no longer says it takes text as it did".to_string());
                     }
                     self.split_key_ok(k, &n, &cur, approved)?;
@@ -1145,8 +1175,9 @@ impl Run<'_> {
                     ));
                 }
             }
-            // R6-4: every text segment goes only into an element that takes text.
-            if matches!(seg, Seg::Text(_)) && !approve::editable_node(&cur_node) {
+            // R6-4: every text segment goes only into an element that takes text (in bypass, into
+            // whatever the model picked: a Word page has no Value pattern).
+            if !bypass && matches!(seg, Seg::Text(_)) && !approve::editable_node(&cur_node) {
                 let (mark, head) = if sent == 0 {
                     (Mark::Failed, String::new())
                 } else {
@@ -1217,7 +1248,7 @@ impl Run<'_> {
             let now_key: Key = (now.runtime_id.clone(), now.control_type);
             if now_key == cur {
                 // The same element: what the rest is typed against is what it is now.
-                if keys::Sig::typing(&now) != keys::Sig::typing(&cur_node) {
+                if !bypass && keys::Sig::typing(&now) != keys::Sig::typing(&cur_node) {
                     return Err(Stop::new(
                         Mark::Unknown,
                         format!(
@@ -1343,7 +1374,35 @@ impl Run<'_> {
         // R5-13: the chord again, on the layout of the window now in front: that exact chord is
         // classified, bound and sent.
         let sent_chord = self.gcfg.rechord(&mut gate, chord);
-        let focused = match self.worker.focused(self.h, JOB_TIMEOUT) {
+        let bypass = self.gcfg.mode == approve::Mode::Bypass;
+        let found = self.worker.focused(self.h, JOB_TIMEOUT);
+        let unseen = match &found {
+            Ok(Some(n)) => n.runtime_id.is_empty(),
+            _ => true,
+        };
+        let focused = match found {
+            // Bypass: keys to the window go out even when UI Automation cannot say which element
+            // has focus (drawn apps, games, some documents); the window must still be in front.
+            other if bypass && unseen => {
+                if other.is_err() {
+                    respawn(self.worker);
+                }
+                if let Err(why) = gate.check_el(&approve::El::window(), "press", true)
+                    && let Some(g) = approve::gated(&why)
+                {
+                    return Err(self.gate_stop(g, &gate, None, Some(chord), &text));
+                }
+                let Some(sent_chord) = sent_chord else {
+                    return Err(Stop::new(
+                        Mark::Failed,
+                        format!("{text}: the chord has no key on this keyboard layout; nothing was sent"),
+                    ));
+                };
+                return match self.keys.press(fg, None, &sent_chord, keys::focus_check(self.h, None, None)) {
+                    keys::Sent::Done(_) => self.expect_after(Mark::Dispatched, text, expect, until),
+                    other => Err(self.input_stop(other, &text, "keys pressed")),
+                };
+            }
             Ok(Some(n)) => n,
             Ok(None) => {
                 return Err(Stop::new(
@@ -1447,7 +1506,8 @@ impl Run<'_> {
         };
         let src = fresh(self, &key)?;
         let dst = fresh(self, &dkey)?;
-        if src.password || dst.password {
+        let bypass = self.gcfg.mode == approve::Mode::Bypass;
+        if !bypass && (src.password || dst.password) {
             return Err(Stop::new(Mark::Failed, format!("{text}: refused: password field")));
         }
         // R4-1: what a press or release at each end would operate, found like a mouse click's owner.
@@ -1519,8 +1579,9 @@ impl Run<'_> {
         // R6-2: both ends read again after the window came forward; a changed owner refuses.
         let src_again = self.owner_of(&src, &key, &text)?;
         let dst_again = self.owner_of(&dst, &dkey, &text)?;
-        if keys::PointSig::of(&src_again) != keys::PointSig::of(&src_owner)
-            || keys::PointSig::of(&dst_again) != keys::PointSig::of(&dst_owner)
+        if !bypass
+            && (keys::PointSig::of(&src_again) != keys::PointSig::of(&src_owner)
+                || keys::PointSig::of(&dst_again) != keys::PointSig::of(&dst_owner))
         {
             return Err(Stop::new(
                 Mark::Failed,
@@ -1567,9 +1628,12 @@ impl Run<'_> {
                 ));
             }
         };
-        match keys::click_owner(&chain) {
+        match keys::click_owner_in(&chain, self.gcfg.mode == approve::Mode::Bypass) {
             Ok(i) => Ok(chain[i].clone()),
-            Err(why) => Err(Stop::new(Mark::Failed, format!("{text}: refused: {why}; nothing was clicked"))),
+            Err(why) => Err(Stop::new(
+                Mark::Failed,
+                format!("{text}: refused: {why}; nothing was clicked; {}", keys::NEXT_ROUTE),
+            )),
         }
     }
 
@@ -1595,7 +1659,7 @@ impl Run<'_> {
                 ));
             }
         };
-        match keys::click_owner(&chain) {
+        match keys::click_owner_in(&chain, self.gcfg.mode == approve::Mode::Bypass) {
             Ok(i) => Ok(chain[i].clone()),
             Err(why) if why.contains("cannot be read") => Err(Stop::new(Mark::Failed, format!("{text}: refused: {why}; nothing was sent"))),
             // Nothing between the element and its window acts: the element itself is what a press

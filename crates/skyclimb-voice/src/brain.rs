@@ -26,6 +26,7 @@ A message starting 'Pre-parsed:' is already understood: do exactly that, usually
 'Pointing at:' names the element under the user's pointer when they said this, that or here. \
 When the user asks to be shown how, start a guide (batch mode guide, one step per control through to the end of the task, a short say per step; name menu and list items even when not on screen yet) and do not act; the user does the steps. \
 On NEEDS_APPROVAL stop and say in a few words what waits; the user answers by voice and you get 'The user approved aN', then retry with that approval. \
+Never ask the user to click, type or paste something you can do; when a step fails, try another route first (shortcut, menu, right-click menu, a click on a fresh picture). \
 Show, do not tell. Every answer about something on screen (what is this, where is, how do I, show me) is one draw call: a ring or box on each thing (on eN, or [x,y,w,h] on a cN picture) with a label of at most four words, step marks numbered n for several places, an arrow for then here. Never answer in prose what you can point at, and never narrate what you are doing. \
 Your reply is written on screen next to your marks: one short plain sentence, or an empty line when the marks say it all. No lists, symbols, markdown or file paths.";
 
@@ -66,6 +67,20 @@ pub struct BrainConfig {
     pub server_env: Vec<(String, String)>,
     /// Appended to the system prompt (end-to-end runs confine the session to their test window).
     pub extra_prompt: Option<String>,
+    /// A further session for a task run at the same time: it joins the first session's engine
+    /// (`skyclimb attach`) instead of starting one.
+    pub attach: bool,
+}
+
+impl BrainConfig {
+    /// The config for one more session beside this one, on `model`.
+    pub fn side(&self, model: &str) -> BrainConfig {
+        BrainConfig {
+            model: model.to_string(),
+            attach: true,
+            ..self.clone()
+        }
+    }
 }
 
 /// Token use of one turn, from the `result` message.
@@ -98,6 +113,8 @@ pub enum BrainEvent {
     Outline(String),
     /// The text block the model is writing, so far (streamed onto the screen).
     Text(String),
+    /// A tool result asked for approval `aN`: the request belongs to this session's task.
+    NeedsApproval(String),
     /// A turn ended. `cancelled` when it was interrupted.
     TurnEnd {
         text: String,
@@ -113,6 +130,10 @@ pub trait BrainLink {
     fn send(&mut self, text: &str) -> Result<(), String>;
     /// Interrupts the running turn; queued messages go with it.
     fn interrupt(&mut self) -> Result<(), String>;
+    /// The Claude Code process, when there is one (its memory is logged).
+    fn pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 pub struct Brain {
@@ -210,8 +231,11 @@ impl BrainConfig {
     pub fn mcp_json(&self) -> Value {
         let server = match &self.server {
             McpServer::Skyclimb { exe } => {
-                let mut args = vec!["serve".to_string(), "--control-pipe".into(), self.pipe.clone()];
-                args.extend(self.server_args.iter().cloned());
+                let verb = if self.attach { "attach" } else { "serve" };
+                let mut args = vec![verb.to_string(), "--control-pipe".into(), self.pipe.clone()];
+                if !self.attach {
+                    args.extend(self.server_args.iter().cloned());
+                }
                 let mut s = json!({
                     "type": "stdio",
                     "command": exe.to_string_lossy(),
@@ -318,12 +342,20 @@ impl BrainConfig {
 impl Brain {
     /// Starts Claude Code, sends the priming turn and starts the stdout reader.
     pub fn spawn(cfg: &BrainConfig, tx: Sender<crate::app::Ev>) -> Result<Self, String> {
+        Self::spawn_as(cfg, tx, Tag::Main)
+    }
+
+    /// `spawn` for a session that tags its events (`Tag::Side(n)`: one more session beside the first).
+    pub fn spawn_as(cfg: &BrainConfig, tx: Sender<crate::app::Ev>, tag: Tag) -> Result<Self, String> {
         let cwd = crate::paths::claude_cwd();
         std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
         // The config with the pairing secret goes to a file only this user can read (their profile),
         // removed when this session ends; one left by a pop-up that did not end cleanly goes now.
         remove_stale_configs(&cwd);
-        let mcp_file = cwd.join(format!("mcp-{}.json", std::process::id()));
+        let mcp_file = match tag {
+            Tag::Main => cwd.join(format!("mcp-{}.json", std::process::id())),
+            Tag::Side(n) => cwd.join(format!("mcp-{}-{n}.json", std::process::id())),
+        };
         std::fs::write(&mcp_file, cfg.mcp_json_paired().to_string()).map_err(|e| format!("write MCP config: {e}"))?;
         let mut cmd = Command::new(&cfg.claude);
         cmd.args(cfg.args_with(&mcp_file.to_string_lossy()))
@@ -346,7 +378,7 @@ impl Brain {
         let tx2 = tx.clone();
         std::thread::Builder::new()
             .name("claude-stdout".into())
-            .spawn(move || read_stdout(stdout, tx))
+            .spawn(move || read_stdout(stdout, tx, tag))
             .map_err(|e| e.to_string())?;
         std::thread::Builder::new()
             .name("claude-stderr".into())
@@ -358,10 +390,7 @@ impl Brain {
                     }
                 }
                 if !last.is_empty() {
-                    let _ = tx2.send(crate::app::Ev::Brain(
-                        BrainEvent::Exited(format!("claude stderr: {last}")),
-                        Instant::now(),
-                    ));
+                    let _ = tx2.send(tag.ev(BrainEvent::Exited(format!("claude stderr: {last}")), Instant::now()));
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -397,6 +426,10 @@ impl BrainLink for Brain {
         self.next_request += 1;
         self.send_raw(&json!({ "type": "control_request", "request_id": id, "request": { "subtype": "interrupt" } }))
     }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.child.id())
+    }
 }
 
 impl Drop for Brain {
@@ -416,9 +449,11 @@ fn remove_stale_configs(dir: &std::path::Path) {
     let me = std::process::id();
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
+        // `mcp-<pid>.json`, or `mcp-<pid>-<n>.json` for a session beside the first.
         let Some(pid) = name
             .strip_prefix("mcp-")
             .and_then(|r| r.strip_suffix(".json"))
+            .and_then(|p| p.split('-').next())
             .and_then(|p| p.parse::<u32>().ok())
         else {
             continue;
@@ -499,8 +534,33 @@ fn step_words(step: &Value) -> Option<String> {
     })
 }
 
-fn read_stdout(stdout: std::process::ChildStdout, tx: Sender<crate::app::Ev>) {
-    let send = |e: BrainEvent| tx.send(crate::app::Ev::Brain(e, Instant::now())).is_ok();
+/// Which session an event comes from: the first (`Main`) or one more beside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tag {
+    Main,
+    Side(u32),
+}
+
+impl Tag {
+    pub fn ev(self, e: BrainEvent, at: Instant) -> crate::app::Ev {
+        match self {
+            Tag::Main => crate::app::Ev::Brain(e, at),
+            Tag::Side(n) => crate::app::Ev::Side(n, e, at),
+        }
+    }
+}
+
+/// The approval id in a tool result (`NEEDS_APPROVAL id=a7: ...`, alone or as a batch step's line).
+/// Only the id is taken: it tells which session's task asked, nothing else of the text is used.
+pub fn approval_in_result(text: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let at = l.find("NEEDS_APPROVAL id=")?;
+        crate::app::needs_approval_id(&l[at..])
+    })
+}
+
+fn read_stdout(stdout: std::process::ChildStdout, tx: Sender<crate::app::Ev>, tag: Tag) {
+    let send = |e: BrainEvent| tx.send(tag.ev(e, Instant::now())).is_ok();
     let mut last_text = String::new();
     // The text block the model is writing now.
     let mut writing = String::new();
@@ -561,6 +621,9 @@ fn read_stdout(stdout: std::process::ChildStdout, tx: Sender<crate::app::Ev>) {
                             std::time::Instant::now(),
                             serde_json::json!({ "tool": name.strip_prefix("mcp__skyclimb__").unwrap_or(name), "bytes": text.len() }),
                         );
+                        if let Some(id) = approval_in_result(&text) {
+                            ok &= send(BrainEvent::NeedsApproval(id));
+                        }
                         if !text.is_empty() && (name.ends_with("__snapshot") || name.ends_with("__windows")) {
                             ok &= send(BrainEvent::Outline(text));
                         }
@@ -650,10 +713,7 @@ fn read_stdout(stdout: std::process::ChildStdout, tx: Sender<crate::app::Ev>) {
             return;
         }
     }
-    let _ = tx.send(crate::app::Ev::Brain(
-        BrainEvent::Exited("Claude Code exited".into()),
-        Instant::now(),
-    ));
+    let _ = tx.send(tag.ev(BrainEvent::Exited("Claude Code exited".into()), Instant::now()));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -673,12 +733,21 @@ pub struct StubBrain {
 
 impl StubBrain {
     pub fn spawn(events: Sender<crate::app::Ev>) -> Self {
+        Self::spawn_as(events, Tag::Main)
+    }
+
+    /// A stub session tagging its events like `Brain::spawn_as`. Approval ids of side stubs start at
+    /// a100 times the tag, so two stubs never ask with the same id.
+    pub fn spawn_as(events: Sender<crate::app::Ev>, tag: Tag) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<StubCmd>();
         let _ = std::thread::Builder::new().name("stub-brain".into()).spawn(move || {
-            let ev = |e: BrainEvent| events.send(crate::app::Ev::Brain(e, Instant::now())).is_ok();
+            let ev = |e: BrainEvent| events.send(tag.ev(e, Instant::now())).is_ok();
             // Stands in for the engine's approval request on the control pipe.
             let engine = |v: Value| events.send(crate::app::Ev::Guide(v, Instant::now())).is_ok();
-            let mut next_approval = 1u32;
+            let mut next_approval = match tag {
+                Tag::Main => 1u32,
+                Tag::Side(n) => 100 * n,
+            };
             let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
             // Running turn: (reply, ends at).
             let mut running: Option<(String, Instant)> = None;
@@ -748,6 +817,7 @@ impl StubBrain {
                             name: "batch".into(),
                             summary: "Running 2 steps".into(),
                         });
+                        ev(BrainEvent::NeedsApproval(id.clone()));
                         engine(json!({
                             "event": "approval", "id": id, "nonce": format!("{:016x}", 0x5eed_0000_u64 + u64::from(next_approval)),
                             "op": "click", "app": "stubmail.exe", "window": "Stub mail", "role": "button", "name": "Send",
@@ -857,6 +927,7 @@ mod tests {
             server_args: vec![],
             server_env: vec![],
             extra_prompt: None,
+            attach: false,
         };
         let secret = crate::sys::pair_secret();
         assert_eq!(
@@ -865,5 +936,26 @@ mod tests {
         );
         assert!(!cfg.args().join(" ").contains(secret));
         assert!(!cfg.args_with("C:\\x\\mcp-1.json").join(" ").contains(secret));
+        // A session beside the first joins its engine with the same secret, on its own model.
+        let side = BrainConfig {
+            server_args: vec!["--stop-key".into(), "off".into()],
+            ..cfg.clone()
+        }
+        .side("sonnet");
+        let m = side.mcp_json_paired();
+        assert_eq!(m["mcpServers"]["skyclimb"]["args"], json!(["attach", "--control-pipe", "p"]));
+        assert_eq!(m["mcpServers"]["skyclimb"]["env"]["SKYCLIMB_PAIR"], json!(secret));
+        assert_eq!(side.model, "sonnet");
+    }
+
+    #[test]
+    fn an_approval_in_a_tool_result_names_only_its_id() {
+        assert_eq!(approval_in_result("NEEDS_APPROVAL id=a7: click \"Send\"").as_deref(), Some("a7"));
+        assert_eq!(
+            approval_in_result("step 1 ok\nstep 2: NEEDS_APPROVAL id=a12: press enter").as_deref(),
+            Some("a12")
+        );
+        assert_eq!(approval_in_result("NEEDS_APPROVAL id=b7: x"), None);
+        assert_eq!(approval_in_result("all done"), None);
     }
 }

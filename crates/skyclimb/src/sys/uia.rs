@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, HWND};
+use windows::Win32::Foundation::{E_ACCESSDENIED, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, HWND};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, SAFEARRAY,
 };
@@ -389,6 +389,21 @@ fn proves_nothing(e: &windows::core::Error) -> bool {
         || e.code() == E_INVALIDARG
         || e.code() == E_NOTIMPL
         || e.code() == E_NOINTERFACE
+        || e.code() == E_ACCESSDENIED
+}
+
+/// A pattern call's error as the reply says it: access denied from an app that runs as
+/// administrator gets the plain reason and what lifts it.
+fn call_error(e: &windows::core::Error) -> String {
+    pattern_error_text(e.code() == E_ACCESSDENIED, &e.to_string())
+}
+
+fn pattern_error_text(access_denied: bool, raw: &str) -> String {
+    if access_denied {
+        format!("{} ({raw})", crate::keys::ELEVATED)
+    } else {
+        raw.to_string()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1526,7 +1541,7 @@ impl Uia {
         };
         Dispatch::Sent {
             pattern: p,
-            result: r.map_err(|e| (e.to_string(), proves_nothing(&e))),
+            result: r.map_err(|e| (call_error(&e), proves_nothing(&e))),
             dispatch_us: t.elapsed().as_micros() as u64,
         }
     }
@@ -2097,6 +2112,17 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn access_denied_says_why_and_what_lifts_it() {
+        let t = pattern_error_text(true, "Access is denied. (0x80070005)");
+        assert!(
+            t.contains("runs as administrator") && t.contains("starting skyclimb as administrator"),
+            "{t}"
+        );
+        assert_eq!(pattern_error_text(false, "Operation not supported"), "Operation not supported");
+        assert!(proves_nothing(&windows::core::Error::from(E_ACCESSDENIED)));
+    }
 
     #[test]
     fn display_normalization() {

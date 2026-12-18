@@ -42,6 +42,12 @@ pub enum Delivery {
     Complete(String),
 }
 
+/// Whether a send failed because no engine serves the pipe (it never started or it died), as
+/// opposed to a slow or busy one.
+pub fn engine_missing(err: &str) -> bool {
+    err.starts_with("engine pipe not reachable") || err.contains("not served by skyclimb.exe")
+}
+
 /// The prefix of an error string for a message the engine may have acted on.
 pub const UNKNOWN: &str = "unknown delivery: ";
 
