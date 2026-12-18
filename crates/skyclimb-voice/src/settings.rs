@@ -59,7 +59,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             mic: MicChoice::Default,
-            cues: true,
+            cues: false,
             first_run_done: false,
             font: None,
             font_smoothing: None,
@@ -149,7 +149,9 @@ pub fn settings_from(v: &Value) -> Settings {
     };
     Settings {
         mic,
-        cues: v.get("sounds").and_then(Value::as_bool).unwrap_or(d.cues),
+        // Files before version 5 had sounds on by default: they start with sounds off (the
+        // settings window saves the moved file; this keeps the pop-up in step until then).
+        cues: v.get("version").and_then(Value::as_u64).unwrap_or(1) >= 5 && v.get("sounds").and_then(Value::as_bool).unwrap_or(d.cues),
         first_run_done: v.get("first_run_done").and_then(Value::as_bool).unwrap_or(false),
         font: v
             .get("font")
@@ -213,6 +215,10 @@ mod tests {
         assert_eq!(settings_from(&json!({ "mic": "default" })).mic, MicChoice::Default);
         assert_eq!(settings_from(&json!({ "mic": { "id": "" } })).mic, MicChoice::Default);
         assert_eq!(settings_from(&json!({ "font": "system" })).font, None);
+        // Sounds: off by default and in files from before version 5.
+        assert!(!settings_from(&json!({})).cues);
+        assert!(!settings_from(&json!({ "version": 4, "sounds": true })).cues);
+        assert!(settings_from(&json!({ "version": 5, "sounds": true })).cues);
         assert_eq!(settings_from(&json!({ "font": "  " })).font, None);
         assert_eq!(settings_from(&json!({})).font_smoothing, None);
     }

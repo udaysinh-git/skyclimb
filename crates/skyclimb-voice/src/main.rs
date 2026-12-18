@@ -106,7 +106,8 @@ OPTIONS
   --listen-at-start S    listening (default), asleep or off
   --mic NAME|N|default   the microphone to use this run: part of its name, its number in
                          `doctor`, or default (Windows' default device). Not saved.
-  --cues on|off          short sounds for heard, done, needs you and stopped (default on)
+  --cues on|off          short sounds: one when a task ends, needs you, stopped (default: the
+                         Sounds setting, off unless turned on)
   --font FAMILY          the pop-up's font this run, for example Tahoma (default: the
                          font setting, else Segoe UI)
   --skyclimb EXE         skyclimb MCP server executable (default: skyclimb.exe next to this one)

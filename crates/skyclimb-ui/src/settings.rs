@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// The format written by this build.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 macro_rules! str_enum {
     ($(#[$m:meta])* $name:ident { $($var:ident = $s:literal),+ $(,)? } default $def:ident) => {
@@ -268,7 +268,7 @@ impl Default for Settings {
             speech_rate: 1.0,
             read_back: false,
             eyes_free: false,
-            sounds: true,
+            sounds: false,
             sound_volume: 60,
             stt: Stt::Local,
             speech_model: SpeechModel::Parakeet,
@@ -502,6 +502,10 @@ impl Settings {
         if from < 4 {
             // Version 4: replies are shown on screen, not spoken (`"talk to me`" turns speech on).
             map.insert("replies".into(), Value::String("off".into()));
+        }
+        if from < 5 {
+            // Version 5: no task sounds unless turned on ("sounds on").
+            map.insert("sounds".into(), Value::Bool(false));
         }
         // Start from the defaults and take each key that parses in its place.
         let Value::Object(mut base) = serde_json::to_value(Settings::default()).unwrap_or(Value::Null) else {
@@ -859,6 +863,17 @@ mod tests {
         assert!(r.unreadable);
         assert_eq!(s, Settings::default());
         assert!(p.with_file_name("settings.bad.json").exists());
+    }
+
+    #[test]
+    fn sounds_go_off_once_when_moving_to_version_5() {
+        let (s, _) = Settings::from_json(r#"{"version":4,"sounds":true,"replies":"brief"}"#).unwrap();
+        assert!(!s.sounds, "turned off once");
+        assert_eq!(s.version, VERSION);
+        assert_eq!(s.replies, Replies::Brief, "nothing else moves");
+        let (s, _) = Settings::from_json(r#"{"version":5,"sounds":true}"#).unwrap();
+        assert!(s.sounds, "a choice made since is kept");
+        assert!(!Settings::default().sounds);
     }
 
     #[test]

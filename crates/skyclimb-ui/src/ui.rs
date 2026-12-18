@@ -3331,9 +3331,11 @@ pub(crate) mod tests {
         go(&mut u, &mut h, Section::Voice);
         let (x, y) = center(&u, Ctl::ReadBack);
         let (x2, y2) = center(&u, Ctl::Sounds);
+        let sounds = u.settings.sounds;
         u.input(Input::Down { x, y }, true, &FakeMeasure, &mut h);
         u.input(Input::Up { x: x2, y: y2 }, true, &FakeMeasure, &mut h);
-        assert!(!u.settings.read_back && u.settings.sounds);
+        // Neither toggle changed.
+        assert!(!u.settings.read_back && u.settings.sounds == sounds);
     }
 
     #[test]

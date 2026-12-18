@@ -668,7 +668,6 @@ struct Core {
     quit: bool,
     /// When the running model task started thinking, and whether the working sound was played.
     thinking_since: Option<Instant>,
-    working_cue: bool,
     step: String,
     ui_sent: Option<UiState>,
     house_at: Instant,
@@ -839,7 +838,6 @@ impl Core {
             confirm_quit: None,
             quit: false,
             thinking_since: None,
-            working_cue: false,
             step: String::new(),
             ui_sent: None,
             house_at: Instant::now(),
@@ -903,7 +901,13 @@ pub fn run(o: CoreOpts, tx: Sender<Ev>, rx: Receiver<Ev>, popup: Option<PopupHan
         {
             // Moved once to everything on (the owner's decision); saved so it is said once.
             let _ = s.save(&path);
-            c.first_run_note = Some("Everything is now on, bypass included. Turn things down in Settings, Safety.");
+            c.first_run_note = Some(
+                if report.from_version >= 4 && !crate::startup::MIGRATED.load(std::sync::atomic::Ordering::SeqCst) {
+                    "Task sounds are now off. Say sounds on to hear them."
+                } else {
+                    "Everything is now on, bypass included. Turn things down in Settings, Safety."
+                },
+            );
         }
         cues::set_volume(s.sound_volume);
         c.voice.set_choice(crate::speech::VoiceChoice {
@@ -4934,8 +4938,6 @@ impl Core {
                     self.task_question = phrases::is_question(&c.text);
                     self.thinking_since = Some(now);
                     self.step.clear();
-                    self.working_cue = false;
-                    cues::play(Cue::Heard);
                 }
                 self.set_status(if c.rec.preparsed { "Doing it" } else { "Thinking" });
                 self.clauses.push(c);
@@ -5387,7 +5389,6 @@ impl Core {
         let words: String = text.chars().take(300).collect();
         self.control.send(format!("request {}", crate::commands::pipe_text(&words)));
         self.caption_for("status", n, &format!("Task {n}: starting\u{2026}"));
-        cues::play(Cue::Heard);
         self.set_status(&format!("Task {n} started alongside"));
         self.side.tasks.push(SideTask {
             slot,
@@ -5784,15 +5785,7 @@ impl Core {
                 let short = name.strip_prefix("mcp__skyclimb__").unwrap_or(&name).to_string();
                 self.set_status(&format!("Calling {short}"));
                 self.step = format!("Calling {short}");
-                // A task that takes a while gets a short sound once it starts acting.
-                if !self.working_cue
-                    && self
-                        .task_start
-                        .is_some_and(|t| at.saturating_duration_since(t) >= Duration::from_secs(2))
-                {
-                    self.working_cue = true;
-                    cues::play(Cue::Working);
-                }
+                // No sound per step: with sounds on, a task makes one sound, when it ends.
             }
             BrainEvent::ToolCall { name, summary } => {
                 timing::event("tool_call", at, json!({ "tool": name, "text": summary }));
@@ -6344,6 +6337,32 @@ mod tests {
         c.cancel("Stopped");
         assert!(c.side.tasks.is_empty(), "a bare stop ends the tasks beside the first");
         pump(&mut c, &rx, 10, "the first task's end", |c| !c.task_running());
+    }
+
+    /// Sounds off (the default): a task makes no sound at all. Sounds on: one sound per task,
+    /// when it ends, never one per step or when it is heard.
+    #[test]
+    fn sounds_are_off_by_default_and_one_per_task_when_on() {
+        assert!(!crate::settings::Settings::default().cues);
+        assert!(!skyclimb_ui::Settings::default().sounds);
+        let (mut c, rx) = test_core();
+        c.brain = Some(Box::new(StubBrain::spawn(c.tx.clone())));
+        pump(&mut c, &rx, 10, "the session", |c| c.primed);
+        let run = |c: &mut Core, line: &str| {
+            c.on_line(line, Instant::now());
+            pump(c, &rx, 10, "the task", |c| c.task_running());
+            pump(c, &rx, 10, "the task's end", |c| !c.task_running());
+            crate::cues::take_played()
+        };
+        c.set_cues(false);
+        assert_eq!(run(&mut c, "what is the weather like"), vec![], "sounds off: nothing plays");
+        // Spoken "sounds on" works at once.
+        c.on_line("sounds on", Instant::now());
+        assert!(crate::cues::is_on());
+        assert_eq!(run(&mut c, "what is the weather like today"), vec![Cue::Done]);
+        c.on_line("sounds off", Instant::now());
+        assert!(!crate::cues::is_on());
+        assert_eq!(run(&mut c, "what is the weather like tomorrow"), vec![]);
     }
 
     #[test]

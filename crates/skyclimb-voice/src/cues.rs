@@ -1,17 +1,15 @@
-//! Short sounds that say what happened without words: heard, working, done, needs you, stopped.
-//! Made here as small WAV buffers (no files) and played with `PlaySoundW`, quietly. They can be
-//! turned off (menu, "sounds off", `--cues off`), and are never played when speech goes to silent
-//! buffers (tests and `--ui-demo`).
+//! Short sounds that say what happened without words: done, needs you, stopped. Off unless the
+//! user turns them on ("sounds on", the menu, Settings, `--cues on`); with them on a task makes
+//! one sound, when it ends, never one per step. Made here as small WAV buffers (no files) and
+//! played with `PlaySoundW`, quietly. Never played when speech goes to silent buffers (tests and
+//! `--ui-demo`).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cue {
-    /// A request was heard and taken.
-    Heard,
-    /// The agent started on it.
-    Working,
+    /// A task ended (once per task).
     Done,
     /// A question waits for yes or no.
     NeedsYou,
@@ -30,10 +28,36 @@ static NEVER: AtomicBool = AtomicBool::new(false);
 
 pub fn set_on(on: bool) {
     ON.store(on, Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_ON.with(|t| t.set(on));
 }
 
+#[cfg(not(test))]
 pub fn is_on() -> bool {
     ON.load(Ordering::Relaxed) && !NEVER.load(Ordering::Relaxed)
+}
+
+/// Tests run side by side: each thread has its own switch, off until set.
+#[cfg(test)]
+pub fn is_on() -> bool {
+    TEST_ON.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Cues that would have played on this thread (tests).
+    pub static PLAYED: std::cell::RefCell<Vec<Cue>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes the cues this thread would have played (tests).
+#[cfg(test)]
+pub fn take_played() -> Vec<Cue> {
+    PLAYED.with(|p| std::mem::take(&mut *p.borrow_mut()))
 }
 
 pub fn never() {
@@ -45,8 +69,6 @@ const RATE: u32 = 22_050;
 /// Notes as (frequency Hz, start ms, length ms).
 fn notes(c: Cue) -> &'static [(f32, f32, f32)] {
     match c {
-        Cue::Heard => &[(880.0, 0.0, 60.0)],
-        Cue::Working => &[(660.0, 0.0, 50.0), (660.0, 90.0, 50.0)],
         Cue::Done => &[(784.0, 0.0, 90.0), (1047.0, 80.0, 140.0)],
         Cue::NeedsYou => &[(988.0, 0.0, 110.0), (740.0, 130.0, 110.0), (988.0, 260.0, 160.0)],
         Cue::Stopped => &[(523.0, 0.0, 110.0), (392.0, 100.0, 180.0)],
@@ -101,11 +123,9 @@ fn buffer(c: Cue) -> &'static [u8] {
     type Bufs = std::sync::Mutex<std::collections::HashMap<(u8, u32), &'static [u8]>>;
     static B: OnceLock<Bufs> = OnceLock::new();
     let i = match c {
-        Cue::Heard => 0,
-        Cue::Working => 1,
-        Cue::Done => 2,
-        Cue::NeedsYou => 3,
-        Cue::Stopped => 4,
+        Cue::Done => 0,
+        Cue::NeedsYou => 1,
+        Cue::Stopped => 2,
     };
     let v = VOLUME.load(Ordering::Relaxed) / 5 * 5;
     let mut m = B.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
@@ -114,7 +134,13 @@ fn buffer(c: Cue) -> &'static [u8] {
 
 /// Plays a cue if cues are on. Returns whether it was played.
 pub fn play(c: Cue) -> bool {
-    if !is_on() || cfg!(test) {
+    if !is_on() {
+        return false;
+    }
+    if cfg!(test) {
+        // Tests never make a sound; they read what would have played.
+        #[cfg(test)]
+        PLAYED.with(|p| p.borrow_mut().push(c));
         return false;
     }
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
@@ -136,7 +162,7 @@ mod tests {
 
     #[test]
     fn cues_are_short_quiet_and_never_play_in_tests() {
-        for c in [Cue::Heard, Cue::Working, Cue::Done, Cue::NeedsYou, Cue::Stopped] {
+        for c in [Cue::Done, Cue::NeedsYou, Cue::Stopped] {
             let w = wav_at(c, 60);
             // Louder at 100%, silent at 0%.
             assert!(wav_at(c, 100)[44..].iter().zip(&w[44..]).any(|(a, b)| a != b));
