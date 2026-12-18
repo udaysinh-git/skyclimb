@@ -465,6 +465,12 @@ const MODE_PENDING: &str = "not run: still switching modes, say it again in a mo
 
 /// The answer to a new request while skyclimb is stopped.
 const STOPPED_REPLY: &str = "Skyclimb is stopped. Say resume, or press control alt R.";
+/// What is said (speech on only) in place of the status line above.
+const SPOKEN_STOPPED: &str = "I'm holding off for now. Say resume when you want me to carry on.";
+/// Said (speech on only) when a task failed and the model gave no words of its own.
+const SPOKEN_FAILED: &str = "Sorry, that didn't work.";
+/// Said (speech on only) when the engine turned a direct command down; the reason is on screen.
+const SPOKEN_REFUSED: &str = "I didn't do that one. The reason is on the screen.";
 
 /// The status line when the question could not be said in full: no spoken answer counts then.
 const NOT_SAID: &str = "Answer with Yes or No on the pop-up, or ctrl+alt+Y / ctrl+alt+N";
@@ -932,7 +938,7 @@ pub fn run(o: CoreOpts, tx: Sender<Ev>, rx: Receiver<Ev>, popup: Option<PopupHan
     timing::event(
         "startup",
         Instant::now(),
-        json!({ "input": match &c.o.input { Input::Audio(_) => "audio".to_string(), i => format!("{i:?}") }, "stt": match &c.o.stt { SttChoice::Local { .. } => "local", SttChoice::Eleven(_) => "elevenlabs" } }),
+        json!({ "input": match &c.o.input { Input::Audio(_) => "audio".to_string(), i => format!("{i:?}") }, "stt": match &c.o.stt { SttChoice::Local { .. } => "local", SttChoice::Eleven(_) => "elevenlabs" }, "speak_level": match c.voice.verbosity { Verbosity::Off => 0, Verbosity::Brief => 1, Verbosity::Full => 2 },"speaker": !c.voice.muted(), "replies_on": c.voice.replies_on() }),
     );
     c.log_mem("startup");
 
@@ -2646,7 +2652,7 @@ impl Core {
             None => format!("Saved {word} to my words."),
         };
         self.set_status(&line);
-        self.voice.note(&format!("Saved {word}."));
+        self.voice.note(&format!("Got it, I'll remember {word}."));
         if to_model
             && let Some(h) = heard
             && at.elapsed() < Duration::from_secs(60)
@@ -3438,11 +3444,12 @@ impl Core {
         let now = Instant::now();
         match c {
             Ctl::Sleep => {
-                self.voice.note("Going to sleep. Click the mic or press the hotkey to wake me.");
+                self.voice
+                    .note("I'll stop listening now. Click the mic or press the hotkey when you need me.");
                 self.sleep(Listen::Asleep);
             }
             Ctl::MicOff => {
-                self.voice.note("Microphone off.");
+                self.voice.note("I've turned the microphone off.");
                 self.sleep(Listen::MicOff);
             }
             // A spoken "act mode" lets skyclimb act again: it waits for its code (V-9).
@@ -3488,7 +3495,7 @@ impl Core {
                 let (mut file, _) = skyclimb_ui::Settings::load(&p);
                 if file.claude_model == m && self.ui_set.claude_model == m {
                     self.set_status(&format!("Already using {m}"));
-                    self.voice.note(&format!("Already using {m}."));
+                    self.voice.note(&format!("I'm already using {m}."));
                     return;
                 }
                 file.claude_model = m.to_string();
@@ -3499,7 +3506,7 @@ impl Core {
                     h.settings_changed(file);
                 }
                 // The model is fixed for a Claude Code session: a restart applies it.
-                self.voice.note(&format!("Switching to {m}."));
+                self.voice.note(&format!("I'll switch to {m}."));
                 if !self.restart_now() {
                     self.set_status(&format!("{m} is saved; it applies after Restart now"));
                 }
@@ -3507,7 +3514,7 @@ impl Core {
             Ctl::Spell(None) => {
                 self.spell_wait = Some(now + Duration::from_secs(15));
                 self.set_status("Spell it, letter by letter");
-                self.voice.note("Spell it.");
+                self.voice.note("Go ahead and spell it.");
             }
             Ctl::Time => {
                 let line = crate::sys::time_of_day();
@@ -3579,9 +3586,9 @@ impl Core {
             }
             Ctl::Dictation(on) => {
                 let line = if on {
-                    "Dictating. Say stop dictation when you are done."
+                    "I'm writing down what you say. Say stop dictation when you're finished."
                 } else {
-                    "Dictation off."
+                    "I've stopped writing down what you say."
                 };
                 self.set_status(if on { "Dictating" } else { "Dictation off" });
                 self.voice.note(line);
@@ -3796,7 +3803,7 @@ impl Core {
             rec.path = "mode_pending";
             rec.line = MODE_PENDING.into();
             rec.done = Some(now);
-            self.voice.error("Still switching modes. Say that again in a moment.");
+            self.voice.error("I'm still switching modes. Say that again in a moment.");
             self.finish(std::mem::take(rec));
             return true;
         }
@@ -4118,7 +4125,8 @@ impl Core {
             let shown = spaced(&code);
             self.set_status(&format!("Say \u{201c}resume, {shown}\u{201d}, or click Resume"));
             if self.may_say_code() {
-                self.voice.note(&format!("Say resume, {}.", phrases::code_words(&code)));
+                self.voice
+                    .note(&format!("To carry on, say resume, {}.", phrases::code_words(&code)));
             }
         } else if coded || phrases::resume(text) {
             rec.path = "resume";
@@ -4132,7 +4140,7 @@ impl Core {
         } else {
             rec.path = "stopped";
             rec.line = "not run: stopped".into();
-            self.voice.error(STOPPED_REPLY);
+            self.voice.error(SPOKEN_STOPPED);
             self.set_status(STOPPED_REPLY);
         }
         rec.done = Some(Instant::now());
@@ -4179,7 +4187,8 @@ impl Core {
             );
             d.rec.done = Some(at);
             d.rec.line = r.clone();
-            self.voice.error("I am not sure whether that happened. Please check the screen.");
+            self.voice
+                .error("I'm not sure that went through. Please have a look at the screen.");
             self.set_status(&format!("unknown: {r}"));
             self.finish(d.rec);
             return;
@@ -4247,9 +4256,9 @@ impl Core {
                         .and_then(|r| r.split_whitespace().next())
                         .and_then(|n| n.parse::<usize>().ok())
                     {
-                        self.voice.note(&format!("{n} numbers."));
+                        self.voice.note(&format!("I've put {n} numbers on the screen."));
                     } else if line.starts_with("grid shown") {
-                        self.voice.note("Grid up.");
+                        self.voice.note("I've put a grid on the screen.");
                     }
                 }
                 self.set_status(&line);
@@ -4273,7 +4282,8 @@ impl Core {
             // The engine refused on purpose: say so, do not hand it to the model.
             d.rec.done = Some(at);
             d.rec.line = r.clone();
-            self.voice.error(&r);
+            // The engine's own words are for the screen; the ear gets a plain sentence.
+            self.voice.error(SPOKEN_REFUSED);
             self.set_status(&r);
             self.finish(d.rec);
             return;
@@ -4622,7 +4632,8 @@ impl Core {
                 if ok {
                     self.n.instant += 1;
                 } else {
-                    self.voice.error(&line);
+                    // The line is for the screen; the ear gets a plain sentence.
+                    self.voice.error(SPOKEN_FAILED);
                 }
                 rec.line = line.clone();
                 self.set_status(&line);
@@ -4838,7 +4849,7 @@ impl Core {
             timing::event("mode_pending", Instant::now(), json!({}));
             rec.line = MODE_PENDING.into();
             rec.done = Some(Instant::now());
-            self.voice.error("Still switching modes. Say that again in a moment.");
+            self.voice.error("I'm still switching modes. Say that again in a moment.");
             self.set_status(MODE_PENDING);
             self.finish(rec);
             return;
@@ -4859,7 +4870,7 @@ impl Core {
             let id = self.control.send(format!("queue add {text}"));
             self.queue_adds.push((id, text.clone()));
             self.queue.push_back((None, text.clone()));
-            self.voice.note("Queued");
+            // Shown, never said: status words are not spoken.
             self.set_status(&format!("Queued ({} waiting)", self.queue.len()));
             rec.path = "queued";
             rec.fire = Some(Instant::now());
@@ -5175,7 +5186,7 @@ impl Core {
                     Err(e) => e,
                 };
                 timing::event("approval_failed", at, json!({ "detail": why }));
-                self.voice.error("I could not pass that approval on.");
+                self.voice.error("Sorry, I couldn't pass your answer on.");
                 self.set_status("Approval not delivered; answer on screen with the overlay keys");
                 return;
             }
@@ -5202,7 +5213,7 @@ impl Core {
         if cmd == "stop" && !ok {
             // The engine may still be acting: say so plainly.
             timing::event("stop_failed", at, json!({ "detail": reply.err() }));
-            self.voice.error("The stop did not reach the engine. Press control alt backspace.");
+            self.voice.error("I couldn't stop it from here. Press control alt backspace.");
             self.set_status("Stop not delivered: press the stop hotkey");
         }
     }
@@ -5670,7 +5681,7 @@ impl Core {
                         format!("Task {k}: {line}")
                     });
                     if is_error {
-                        self.voice.error(if line.is_empty() { "That did not work." } else { &line });
+                        self.voice.error(if line.is_empty() { SPOKEN_FAILED } else { &line });
                     } else {
                         cues::play(Cue::Done);
                         if self.voice.verbosity == Verbosity::Full || phrases::is_question(&text) {
@@ -5902,18 +5913,17 @@ impl Core {
                     let t = one_line(&text);
                     self.set_status(if t.is_empty() { "Done" } else { &t });
                     if !self.task_running() && self.approval.is_none() {
-                        let took = self.task_start.map_or(Duration::ZERO, |s| at.saturating_duration_since(s));
                         self.step.clear();
                         self.thinking_since = None;
                         if !is_error {
                             cues::play(Cue::Done);
                         }
+                        // Only the model's own sentences are said; a task that simply finished is
+                        // the Done sound and the tick, never a spoken "Done".
                         if is_error {
-                            self.voice.error(if t.is_empty() { "That did not work." } else { &t });
+                            self.voice.error(if t.is_empty() { SPOKEN_FAILED } else { &t });
                         } else if self.guide || self.task_question || self.voice.verbosity == Verbosity::Full {
                             self.speak_answer(&text);
-                        } else {
-                            self.voice.done(took, self.task_visible);
                         }
                         self.task_start = None;
                     }

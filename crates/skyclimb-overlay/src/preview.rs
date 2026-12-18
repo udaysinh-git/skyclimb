@@ -152,6 +152,27 @@ impl Board {
     /// Draw `shape` as it looks `t_ms` after it was created (draw-on and fade-in included). Returns the
     /// windows the overlay would use for it.
     pub fn annotate(&mut self, shape: &Shape, color: Color, mons: &[MonitorInfo], t_ms: f64) -> Vec<Rect> {
+        self.annotate_scene(shape, color, mons, t_ms).0
+    }
+
+    /// Draw ops (button pictures) over the board at opacity `alpha`.
+    #[cfg(test)]
+    pub(crate) fn paint_ops(&mut self, ops: &[Op], alpha: f32) {
+        let mut cv = draw::render(ops, self.region);
+        if alpha < 1.0 {
+            cv.scale_alpha(alpha);
+        }
+        self.over(&cv);
+    }
+
+    /// The text renderer the board draws with.
+    #[cfg(test)]
+    pub(crate) fn text_source(&mut self) -> &mut GdiText {
+        &mut self.text
+    }
+
+    /// [`Board::annotate`], also returning the scene that was drawn.
+    pub(crate) fn annotate_scene(&mut self, shape: &Shape, color: Color, mons: &[MonitorInfo], t_ms: f64) -> (Vec<Rect>, scene::Scene) {
         let (c, ink) = annots::palette(color, self.accent);
         let c = if color == Color::Accent { self.tok.accent } else { c };
         let draw_p = if matches!(
@@ -196,7 +217,7 @@ impl Board {
         } else {
             draw::layout(&sc.ops, screen)
         };
-        windows
+        let rects = windows
             .into_iter()
             .map(|r| Rect {
                 left: r.l,
@@ -204,7 +225,8 @@ impl Board {
                 right: r.r,
                 bottom: r.b,
             })
-            .collect()
+            .collect();
+        (rects, sc)
     }
 
     /// The agent pointer sprite with its tip at (x, y), as the overlay draws it.

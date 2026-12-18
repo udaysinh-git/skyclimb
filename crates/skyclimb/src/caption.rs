@@ -6,7 +6,9 @@
 //!
 //! Pipe form: `caption [answer|question|failed|status] [bar=L,T,R,B] [at=X,Y] :TEXT`, and
 //! `caption clear`. A new answer replaces the one on screen; the same answer growing (the model still
-//! writing) updates it in place.
+//! writing) updates it in place. A card beside a mark follows it and goes with it; a card about no
+//! mark goes when the front window it answered about changes page or another window comes to the
+//! front (see `marks::View::bind_reply`), and everything goes on the user's next command.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -159,6 +161,10 @@ impl Captions {
             return "captions unavailable".into();
         };
         let at = line.at.or_else(skyclimb_overlay::diag::cursor_pos).unwrap_or((0, 0));
+        // "Clear all" sits just above the bar.
+        if line.bar.is_some() {
+            let _ = ov.set_bar(line.bar);
+        }
         if line.kind == ReplyKind::Status {
             let shape = Shape::Reply {
                 text: line.text.clone(),
@@ -201,7 +207,10 @@ impl Captions {
             shown.last = Some(line);
             return "caption updated".into();
         }
-        let (about, avoid) = anchor(&self.marks.recent(RECENT));
+        let recent = self.marks.recent_ids(RECENT);
+        let about_id = recent.first().map(|(id, _)| id.clone());
+        let rects: Vec<[i32; 4]> = recent.iter().map(|(_, r)| *r).collect();
+        let (about, avoid) = anchor(&rects);
         let ttl = skyclimb_overlay::reply::read_ms(&line.text);
         let shape = Shape::Reply {
             text: line.text.clone(),
@@ -216,6 +225,8 @@ impl Captions {
             Ok(id) => {
                 shown.reply = Some((id, line.text.clone()));
                 shown.last = Some(line);
+                // It goes with its mark, or with a change of the front window's page.
+                self.marks.bind_reply(ov, id, about_id, ttl);
                 format!("caption shown{}", if about.is_some() { " beside a mark" } else { "" })
             }
             Err(e) => format!("caption not shown: {e}"),
@@ -228,6 +239,7 @@ impl Captions {
             s.reply = None;
             s.status.clear();
         }
+        self.marks.unbind_reply();
         if let Some(ov) = ov {
             let _ = ov.clear(Clear::Group(REPLY_GROUP.into()));
             for t in 0..=9 {

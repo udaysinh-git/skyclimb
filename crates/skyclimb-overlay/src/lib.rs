@@ -36,6 +36,9 @@
 
 mod anim;
 mod annots;
+#[cfg(test)]
+mod close_shots;
+pub mod dismiss;
 mod draw;
 #[allow(unsafe_code)]
 mod dwtext;
@@ -616,6 +619,34 @@ impl Geom {
     }
 }
 
+/// Whether the user can take an annotation away with the small cross beside it, and with which
+/// others it goes. Annotations with the same set key form one group: one cross removes them all, and
+/// the host hears about it through [`Overlay::on_dismiss`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Dismiss {
+    /// The overlay decides (see [`dismiss::auto_set`]): a reply card (not a status line) gets a
+    /// cross and joins the marks it is about; marks in a group get one set per group name. Short
+    /// lived marks (a ttl of 3 s or less), hint tags, the grid and the engine's own groups
+    /// (approval, act, status, hints, grid, guide, preview) never get one.
+    #[default]
+    Auto,
+    /// Member of this set (a mark with its label, numbered steps with their arrows).
+    Set(String),
+    /// Never dismissable by the user.
+    Never,
+}
+
+/// What the user took away, reported to [`Overlay::on_dismiss`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Dismissed {
+    /// Set keys removed (see [`Dismiss`]).
+    pub sets: Vec<String>,
+    /// Every annotation removed with them.
+    pub ids: Vec<AnnotId>,
+    /// The user pressed "Clear all".
+    pub all: bool,
+}
+
 /// Options shared by every annotation.
 #[derive(Debug, Clone, Default)]
 pub struct AnnotOptions {
@@ -626,9 +657,21 @@ pub struct AnnotOptions {
     pub ttl_ms: Option<u32>,
     /// Appear this long after the call (a callout following its ring).
     pub delay_ms: Option<u32>,
+    /// Whether the user can dismiss it, and with which others.
+    pub dismiss: Dismiss,
 }
 
 impl AnnotOptions {
+    /// Dismissed together with every annotation given the same key.
+    pub fn dismiss_as(mut self, set: impl Into<String>) -> AnnotOptions {
+        self.dismiss = Dismiss::Set(set.into());
+        self
+    }
+    /// No cross: the user cannot dismiss it.
+    pub fn keep(mut self) -> AnnotOptions {
+        self.dismiss = Dismiss::Never;
+        self
+    }
     pub fn delay(mut self, ms: u32) -> AnnotOptions {
         self.delay_ms = Some(ms);
         self
@@ -663,6 +706,8 @@ pub struct AnnotInfo {
     pub id: AnnotId,
     pub kind: &'static str,
     pub group: Option<String>,
+    /// The dismiss set it belongs to, if the user can dismiss it.
+    pub set: Option<String>,
     /// Screen area its windows cover (union), if drawn.
     pub bounds: Option<Rect>,
     /// Layered windows it currently uses (spotlight panels included).
@@ -1213,6 +1258,40 @@ impl Overlay {
     /// Show or hide every annotation at once (the pointer is unaffected). Lifetimes keep running.
     pub fn set_visible(&self, on: bool) -> Result<()> {
         self.inner.send(Cmd::Visible(on))
+    }
+
+    /// Call `f` each time the user dismisses a group with its cross, or everything with "Clear all".
+    /// The annotations are already gone when it runs. It runs on a thread of its own, never the
+    /// overlay thread, so it may call any `Overlay` method. A new callback replaces the old one.
+    pub fn on_dismiss(&self, f: impl Fn(Dismissed) + Send + 'static) -> Result<()> {
+        let (tx, rx) = mpsc::channel::<Dismissed>();
+        std::thread::Builder::new()
+            .name("skyclimb-overlay-dismiss".into())
+            .spawn(move || {
+                // Ends when the overlay stops or the callback is replaced (the sender is dropped).
+                while let Ok(d) = rx.recv() {
+                    f(d);
+                }
+            })
+            .map_err(|e| Error::Start(e.to_string()))?;
+        let mut g = self.inner.shared.dismissed.lock().map_err(|_| Error::Closed)?;
+        *g = Some(tx);
+        Ok(())
+    }
+
+    /// Where the pop-up's bar is, so "Clear all" sits just above it. Reply cards placed above the bar
+    /// tell the overlay this too; this call is for a bar with no reply on screen. `None` forgets it
+    /// ("Clear all" then goes near the bottom centre of the monitor).
+    pub fn set_bar(&self, bar: Option<Rect>) -> Result<()> {
+        self.inner.send(Cmd::Bar(bar))
+    }
+
+    /// Remove a dismiss set as if the user had pressed its cross (reported to [`Overlay::on_dismiss`]
+    /// like one). Returns how many annotations went.
+    pub fn dismiss(&self, set: impl Into<String>) -> Result<usize> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.inner.send(Cmd::Dismiss { set: set.into(), reply })?;
+        rx.recv().map_err(|_| Error::Closed)
     }
 
     /// Stop the overlay thread and destroy its windows. Further calls on any clone return `Error::Closed`.

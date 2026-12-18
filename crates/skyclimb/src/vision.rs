@@ -217,6 +217,47 @@ pub fn capture_ref(s: &str) -> Option<u32> {
 
 static NEXT: AtomicU32 = AtomicU32::new(1);
 static KEPT: Mutex<Vec<Capture>> = Mutex::new(Vec::new());
+/// For display captures: the top-level windows on the display when it was pictured, front first,
+/// with their frames, so a mark drawn on the picture binds to the window it was drawn on.
+static UNDER: Mutex<Vec<(u32, Windows)>> = Mutex::new(Vec::new());
+/// Top-level windows, front first, with their frames.
+type Windows = Vec<(Hwnd, [i32; 4])>;
+
+/// Visible top-level windows overlapping `area`, front first, with their frames (skyclimb's own
+/// windows and click-through overlays left out).
+fn windows_on(area: [i32; 4]) -> Vec<(Hwnd, [i32; 4])> {
+    win32::top_level_windows()
+        .into_iter()
+        .filter(|&h| {
+            let i = win32::info(h);
+            i.visible && !i.cloaked && !win32::is_minimized(h)
+        })
+        .filter(|&h| !win32::is_click_through(h) && !win32::is_own_ui_window(h) && !NEVER_BIND.contains(&win32::class_name(h).as_str()))
+        .filter_map(|h| win32::frame_bounds(h).or_else(|| win32::window_rect(h)).map(|r| (h, r)))
+        .filter(|(_, r)| overlaps(*r, area))
+        .collect()
+}
+
+/// The desktop is no window to bind a mark to.
+const NEVER_BIND: &[&str] = &["Progman", "WorkerW"];
+
+/// Keeps the windows under capture `id` (the oldest go past KEEP).
+fn keep_under(id: u32, v: Vec<(Hwnd, [i32; 4])>) {
+    if let Ok(mut u) = UNDER.lock() {
+        u.push((id, v));
+        let n = u.len();
+        if n > KEEP {
+            u.drain(..n - KEEP);
+        }
+    }
+}
+
+/// The front window at screen point (x, y) among windows listed front first.
+fn under_in(v: &[(Hwnd, [i32; 4])], x: i32, y: i32) -> Option<crate::marks::Under> {
+    v.iter()
+        .find(|(_, r)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+        .map(|&(hwnd, frame)| crate::marks::Under { hwnd, frame })
+}
 
 /// Keeps a capture (the oldest go past KEEP) and returns it with its id.
 pub fn keep(mut c: Capture) -> Capture {
@@ -395,6 +436,7 @@ impl Engine {
         let mut pics = Vec::new();
         let mut caps_tokens = 0;
         for (i, r, b, masked) in shots {
+            let wins = windows_on(r);
             let (pic, bytes) = encode(&b, side, fmt, jpeg_ok);
             caps_tokens += tokens(pic.w, pic.h) as u64;
             let cap = keep(Capture {
@@ -407,6 +449,7 @@ impl Engine {
                 frame: [0; 4],
                 at: Instant::now(),
             });
+            keep_under(cap.id, wins);
             text.push_str(&format!("c{} d{} {}x{}\n", cap.id, i, cap.w, cap.h));
             if masked > 0 {
                 text.push_str(&format!("note: {masked} password field(s) masked\n"));
@@ -497,8 +540,19 @@ impl Engine {
 }
 
 /// Marks given in a picture's pixels, placed for `Marks::add`: relative to the window's frame when
-/// pictured (a window picture, so they follow it), else in screen pixels.
+/// pictured (a window picture, so they follow it), else in screen pixels with the window that was
+/// under them when the picture was taken (they follow that window and go with its page).
 pub fn place_marks(c: &Capture, marks: &[serde_json::Value]) -> Result<Vec<Spec>, String> {
+    let wins = UNDER
+        .lock()
+        .ok()
+        .and_then(|u| u.iter().find(|(id, _)| *id == c.id).map(|x| x.1.clone()))
+        .unwrap_or_default();
+    place_marks_over(c, marks, &wins)
+}
+
+/// `place_marks` with the windows under a display picture given.
+fn place_marks_over(c: &Capture, marks: &[serde_json::Value], wins: &[(Hwnd, [i32; 4])]) -> Result<Vec<Spec>, String> {
     let (dx, dy) = if c.hwnd != 0 { (c.frame[0], c.frame[1]) } else { (0, 0) };
     let mut out = Vec::new();
     for (i, v) in marks.iter().enumerate() {
@@ -515,6 +569,14 @@ pub fn place_marks(c: &Capture, marks: &[serde_json::Value]) -> Result<Vec<Spec>
             let (a, b) = (c.edge(fx as i64, fy as i64), c.edge(tx as i64, ty as i64));
             [a.0 - dx, a.1 - dy, b.0 - dx, b.1 - dy]
         });
+        if let OnArg::Screen(s) = sp.on {
+            // An arrow belongs to the window under its head.
+            let (x, y) = match sp.line {
+                Some([.., tx, ty]) => (tx, ty),
+                None => ((s[0] + s[2]) / 2, (s[1] + s[3]) / 2),
+            };
+            sp.under = under_in(wins, x, y);
+        }
         out.push(sp);
     }
     Ok(out)
@@ -769,6 +831,33 @@ mod tests {
         ] {
             assert!(place_marks(&c, std::slice::from_ref(&bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn display_picture_marks_bind_to_the_window_under_them() {
+        use serde_json::json;
+        let c = cap([0, 0, 1920, 1080], 1920, 1080);
+        // Front first: a small window over a large one.
+        let wins = [(11, [100, 100, 500, 400]), (22, [0, 0, 1920, 1040])];
+        let v = place_marks_over(
+            &c,
+            &[
+                json!({"kind":"circle","on":[200,200,20,20]}),
+                json!({"kind":"box","on":[800,600,40,40]}),
+                json!({"kind":"box","on":[10,1050,20,20]}),
+                json!({"kind":"arrow","from":[900,900],"to":[300,300]}),
+            ],
+            &wins,
+        )
+        .unwrap();
+        let u = |i: usize| v[i].under.map(|u| u.hwnd);
+        assert_eq!((u(0), u(1), u(2), u(3)), (Some(11), Some(22), None, Some(11)));
+        assert_eq!(v[0].under.unwrap().frame, [100, 100, 500, 400]);
+        // A window picture needs none: its marks are relative to its frame already.
+        let mut w = cap([100, 50, 900, 650], 800, 600);
+        (w.hwnd, w.frame) = (42, [100, 50, 900, 650]);
+        let v = place_marks_over(&w, &[json!({"kind":"box","on":[10,20,30,40]})], &wins).unwrap();
+        assert_eq!(v[0].under, None);
     }
 
     #[test]

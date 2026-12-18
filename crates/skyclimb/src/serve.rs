@@ -848,6 +848,8 @@ impl Control {
             // is kept (a paste they asked for runs without a question at "Only the dangerous ones").
             ("request", Some(_)) => {
                 approve::set_request_words(&pipe_text(rest));
+                // A new command: what was drawn for the last one goes.
+                self.captions.clear_screen();
                 "request noted".into()
             }
             ("guide", Some("subscribe")) => format!("{}{{\"event\":\"subscribed\",\"wall\":{}}}", crate::sys::pipe::SUBSCRIBE, crate::paths::wall_ms()),

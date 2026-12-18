@@ -14,15 +14,15 @@ fn dir() -> PathBuf {
 }
 
 /// A made-up app window with a toolbar of buttons; returns the Export button and the window.
-struct Fake {
-    export: Rect,
-    save: Rect,
-    print: Rect,
-    corner: Rect,
-    bar: Rect,
+pub(crate) struct Fake {
+    pub(crate) export: Rect,
+    pub(crate) save: Rect,
+    pub(crate) print: Rect,
+    pub(crate) corner: Rect,
+    pub(crate) bar: Rect,
 }
 
-fn screen(b: &mut Board, s: f64, light: bool, w: i32, h: i32) -> Fake {
+pub(crate) fn screen(b: &mut Board, s: f64, light: bool, w: i32, h: i32) -> Fake {
     let px = |v: f64| (v * s).round() as i32;
     let (win, chrome, ink, btn) = if light {
         (0xFFFFFF, 0xF3F3F3, 0x1B1B1F, 0xE6E6EA)

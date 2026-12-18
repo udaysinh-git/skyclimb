@@ -478,6 +478,7 @@ fn annotate(ov: &Overlay, e: Ext) -> Result<Reply, String> {
         color: parse_opt(&e.color)?,
         ttl_ms: e.ttl_ms,
         delay_ms: None,
+        dismiss: Default::default(),
     };
     let id = ov.annotate(shape, opts).map_err(err)?;
     Ok(Reply::Value(json!({"cmd": e.cmd, "ok": true, "id": id})))

@@ -33,6 +33,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[path = "check_bind.rs"]
+mod bind;
 #[path = "check_extras.rs"]
 mod extras;
 #[path = "check_features.rs"]
@@ -536,6 +538,9 @@ pub fn run(o: Opts) -> Result<(), String> {
         }
         if first && want("safety") {
             flows.push(("safety", safety::run(&exe)));
+        }
+        if first && want("bind") {
+            flows.push(("bind", bind::run(&exe)));
         }
         if first && o.notepad {
             let worker = Worker::spawn(2000, 5000)?;

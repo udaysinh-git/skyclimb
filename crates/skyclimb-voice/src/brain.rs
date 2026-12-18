@@ -28,7 +28,7 @@ When the user asks to be shown how, start a guide (batch mode guide, one step pe
 On NEEDS_APPROVAL stop and say in a few words what waits; the user answers by voice and you get 'The user approved aN', then retry with that approval. \
 Never ask the user to click, type or paste something you can do; when a step fails, try another route first (shortcut, menu, right-click menu, a click on a fresh picture). \
 Show, do not tell. Every answer about something on screen (what is this, where is, how do I, show me) is one draw call: a ring or box on each thing (on eN, or [x,y,w,h] on a cN picture) with a label of at most four words, step marks numbered n for several places, an arrow for then here. Never answer in prose what you can point at, and never narrate what you are doing. \
-Your reply is written on screen next to your marks: one short plain sentence, or an empty line when the marks say it all. No lists, symbols, markdown or file paths.";
+Your reply is shown next to your marks and may be heard: one short, natural sentence in the first person, as you would say it to the user, or an empty line when the action or the marks speak for themselves. Never a status word (done, okay, working), a list, symbols, markdown, a control's label read out, or a file path.";
 
 const PRIMING: &str = "Warm-up check, not a task: reply with OK and call no tools.";
 
@@ -884,6 +884,9 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("one draw call"));
         assert!(SYSTEM_PROMPT.contains("never narrate"));
         assert!(!SYSTEM_PROMPT.contains("read aloud"));
+        // Replies are written for the ear: first person, no status words.
+        assert!(SYSTEM_PROMPT.contains("natural sentence in the first person"));
+        assert!(SYSTEM_PROMPT.contains("Never a status word"));
     }
 
     #[test]

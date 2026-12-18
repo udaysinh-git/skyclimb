@@ -47,8 +47,32 @@ const TAIL: Duration = Duration::from_millis(150);
 const KEEP_MS: usize = 200;
 const FRAME: usize = 160;
 const BARGE_FRAMES: u32 = 3;
-/// A task that took longer than this gets a spoken "Done".
-pub const DONE_AFTER: Duration = Duration::from_secs(2);
+/// Words that only report a state. Status is shown (the status line, the tick, the cross) and
+/// never said: a line that is nothing but one of these is dropped, whatever path it came by.
+const STATUS_WORDS: &[&str] = &[
+    "queued",
+    "done",
+    "working",
+    "stopped",
+    "noted",
+    "okay",
+    "ok",
+    "ready",
+    "resuming",
+    "cancelled",
+    "canceled",
+    "finished",
+    "sent",
+    "typed",
+    "listening",
+    "thinking",
+];
+
+/// The line is only a status word ("Done.", "Queued", "okay!"), so it is never spoken.
+pub fn status_only(text: &str) -> bool {
+    let t = text.trim().trim_end_matches(['.', '!', ',']).trim().to_ascii_lowercase();
+    t.is_empty() || STATUS_WORDS.contains(&t.as_str())
+}
 
 pub struct Voice {
     speaker: Option<Speaker>,
@@ -110,7 +134,7 @@ impl VoiceChoice {
                 let (model, voice) = rest.split_once('/').unwrap_or((rest, ""));
                 let mut n = NeuralOptions::new(model);
                 n.voice = (!voice.is_empty()).then(|| voice.to_string());
-                n.phrases.extend(["Okay.", "Which one?", "Shall I go ahead?"].map(String::from));
+                n.phrases.extend(["Which one?", "Shall I go ahead?"].map(String::from));
                 o.max_chars = 600;
                 o.backend = Backend::Neural(n);
             }
@@ -354,7 +378,7 @@ impl Voice {
     }
 
     fn say(&mut self, text: &str, p: Priority) -> Option<Utterance> {
-        if self.quiet && p != Priority::Urgent {
+        if (self.quiet && p != Priority::Urgent) || status_only(text) {
             return None;
         }
         if self.exclusive && p != Priority::Urgent {
@@ -384,17 +408,6 @@ impl Voice {
             return None;
         }
         self.say(text, Priority::Normal)
-    }
-
-    /// A finished task: "Done" when it took a while or showed nothing.
-    pub fn done(&mut self, took: Duration, visible: bool) {
-        match self.verbosity {
-            Verbosity::Off => {}
-            Verbosity::Brief if took < DONE_AFTER && visible => {}
-            _ => {
-                self.say("Done", Priority::Normal);
-            }
-        }
     }
 
     /// Approval questions are always spoken (unless speech is off), ahead of anything queued.
@@ -507,6 +520,26 @@ impl Voice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_words_are_never_said() {
+        for t in ["Done", "Done.", "queued", "Working", "Stopped.", "noted", "Okay.", "OK!", "  "] {
+            assert!(status_only(t), "{t}");
+        }
+        for t in ["Done with the first part, now the second.", "I opened the folder.", "Which one?"] {
+            assert!(!status_only(t), "{t}");
+        }
+        // Every fixed line the pop-up can say is a sentence, never a bare status word.
+        for src in [include_str!("app.rs"), include_str!("speech.rs")] {
+            for call in [".note(\"", ".error(\"", ".guide(\"", ".ask(\"", "self.say(\""] {
+                for part in src.split(call).skip(1) {
+                    let line = part.split('"').next().unwrap_or("");
+                    assert!(!status_only(line), "spoken status word: {line}");
+                    assert!(line.contains(' ') || line.ends_with('?'), "not a sentence: {line}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn short_sentences() {

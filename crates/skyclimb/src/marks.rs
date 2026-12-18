@@ -1,25 +1,44 @@
 //! `draw`: marks on screen to show the user things (boxes, rings, arrows, numbered steps, labels,
 //! notes, a spotlight), mapped onto skyclimb-overlay's annotation layer.
 //!
-//! A mark anchored to a ref follows its element. A tracker thread, alive only while anchored marks
-//! exist, checks each tracked window's frame every 33 ms (one Win32 call per window) and slides the
-//! marks when the window moves; every 400 ms it re-reads the anchored elements through the engine's UIA
-//! link when no tool call is using it (a tool call never waits for the tracker beyond one short read),
-//! so an element that moved inside its window is followed, one scrolled out of view or a minimised or covered window hides its marks, and an element that is gone removes its mark (the next
-//! tool result says `mark m3 gone`). `life: "step"` marks also watch for the user doing the step: focus
-//! landing on the element, or its value, toggle, selection or expansion changing.
+//! Every mark is bound to what it was drawn on (see `bind`), and a tracker thread, alive only while
+//! bound marks or a reply card bound to a window exist, keeps it there. The tracker waits on window
+//! events (`sys::winevent::Hooks`, hooked only for the processes of windows that have marks) and does
+//! nothing while nothing moves:
+//!
+//! - A mark on a ref follows its element. A window move slides it at once; a scroll, a layout change
+//!   or a focus change in its window re-reads the element through the engine's UIA link when no tool
+//!   call is using it (a tool call never waits for the tracker beyond one short read), so it follows,
+//!   hides while scrolled out of view (a chevron shows where it went) or covered, and goes when the
+//!   element, its window or its page (address bar, tab) goes or the window is minimised (the next tool
+//!   result says `mark m3 gone (...)`). `life: "step"` marks also watch for the user doing the step:
+//!   focus landing on the element, or its value, toggle, selection or expansion changing.
+//! - A mark by picture or window pixels is bound to the window that was under it when the picture was
+//!   taken, and to its title (the page or document). It moves with the window, and goes when the title,
+//!   the address bar or the selected tab changes, the window scrolls under it, is resized, minimised,
+//!   closed, or covered at that point. While such marks exist and the overlay is kept out of captures,
+//!   the pixels under them are compared every PIXEL_TICK, for content that changes without an event.
+//! - A reply card goes with the mark it is about, and a card about no mark goes when the window it
+//!   answered about changes page or another window comes to the front.
 //!
 //! Marks are never drawn on password fields, and text that asks for a password or a code is refused.
 //!
 //! Marks on a picture (`draw` on `cN`, see `vision`) come here in screen pixels: on a window picture
-//! they are relative to the window's frame and follow it; on a display picture they stay where they
-//! are drawn. They default to `hold`: until cleared, replaced, or HOLD_MS.
+//! they are relative to the window's frame; on a display picture `Spec::under` names the window that
+//! was under them. They default to `hold`: until cleared, replaced, or HOLD_MS.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Binding records and the decisions made on window events.
+#[path = "bind.rs"]
+pub mod bind;
+
+use crate::sys::winevent::{self, Msg};
 
 use serde_json::Value;
 use skyclimb_overlay::{
@@ -36,9 +55,14 @@ pub const MAX_MARKS: usize = 12;
 pub const MAX_PINNED: usize = 4;
 const GROUP: &str = "marks";
 const FLASH_MS: u32 = 2500;
-const FRAME_TICK: Duration = Duration::from_millis(33);
-const UIA_TICK: Duration = Duration::from_millis(400);
-const STEP_TICK: Duration = Duration::from_millis(150);
+/// Windows of processes that could not be hooked are looked at this often.
+const POLL_TICK: Duration = Duration::from_millis(400);
+/// Pixels under picture marks are compared this often.
+const PIXEL_TICK: Duration = Duration::from_millis(400);
+/// The pop-up's end of speech is looked for this often while explain marks are up.
+const EXPLAIN_TICK: Duration = Duration::from_millis(250);
+/// A tool call holds the UIA link: try the element reads again this much later.
+const LINK_RETRY: Duration = Duration::from_millis(50);
 /// How long a `hold` mark (the default on a picture) stays.
 pub const HOLD_MS: u32 = 90_000;
 
@@ -171,6 +195,15 @@ pub struct Spec {
     pub links: Vec<(u64, String)>,
     /// An arrow from a point to a point: from x, y, to x, y, in the same pixels as `on`.
     pub line: Option<[i32; 4]>,
+    /// On a display picture: the window that was under the mark when the picture was taken.
+    pub under: Option<Under>,
+}
+
+/// A window under a display picture's mark at capture time, with its frame then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Under {
+    pub hwnd: Hwnd,
+    pub frame: [i32; 4],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -341,12 +374,15 @@ pub fn parse_in(v: &Value, picture: bool) -> Result<Spec, String> {
         life,
         links,
         line,
+        under: None,
     })
 }
 
 /// One live mark.
 struct Live {
     id: String,
+    /// The overlay's dismiss set: the mark's id, or one shared by steps and arrows drawn together.
+    set: String,
     kind: Kind,
     text: Option<String>,
     n: u32,
@@ -381,6 +417,14 @@ struct Live {
     line: Option<[i32; 4]>,
     /// Hold marks: when they go.
     until: Option<Instant>,
+    /// The window's process, and the process drawing the content under the mark when it differs (a
+    /// packaged app's frame and its content): both are hooked, and neither counts as covering it.
+    pid: u32,
+    pids: Vec<u32>,
+    /// The window's title when drawn (its page or document).
+    title: String,
+    /// Picture marks: the pixels under the mark when drawn (or after it last moved).
+    sig: Option<bind::Sig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -441,17 +485,146 @@ struct State {
     marks: Vec<Live>,
     ov: Option<Overlay>,
     tracker: bool,
+    /// The overlay reports the user's crosses to `on_dismissed`.
+    dismiss_hooked: bool,
     /// Keys the agent knows as refs, per window, so step notes can name `e9`.
     refs: HashMap<(Hwnd, Key), u64>,
     /// Focused element per window last seen by the step watch.
     focus: HashMap<Hwnd, Key>,
     /// The agent is acting (or just did): changes now are not the user doing a step.
     busy_until: Option<Instant>,
+    /// The running tracker's queue.
+    wake: Option<Sender<Msg>>,
+    /// What a tracker needs, set by the engine's `Marks`.
+    ctx: Option<Ctx>,
+    /// The reply card on screen and what it is bound to.
+    reply: Option<Reply>,
+}
+
+/// What the tracker thread needs from the engine.
+#[derive(Clone)]
+struct Ctx {
+    notes: Arc<Mutex<Vec<String>>>,
+    link: link::Shared,
+    spoke: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// A reply card: the mark it is about, else the window it answered about (0: none) and that window's
+/// title then, and when it fades.
+struct Reply {
+    card: AnnotId,
+    about: Option<String>,
+    hwnd: Hwnd,
+    pid: u32,
+    title: String,
+    until: Instant,
+    /// Where the mark it is about was when last seen.
+    at: Option<[i32; 4]>,
+}
+
+/// Sends the tracker a message, if one runs.
+fn poke(s: &State, m: Msg) {
+    if let Some(w) = &s.wake {
+        let _ = w.send(m);
+    }
+}
+
+/// Starts the tracker when something needs it and none runs.
+fn ensure_tracker(state: &Arc<Mutex<State>>, s: &mut State) {
+    let needed = s.marks.iter().any(|m| m.on.anchored()) || s.reply.is_some();
+    if s.tracker || !needed {
+        return;
+    }
+    let Some(ctx) = s.ctx.clone() else { return };
+    let (tx, rx) = channel::<Msg>();
+    let st = state.clone();
+    let tx2 = tx.clone();
+    if thread::Builder::new()
+        .name("skyclimb-marks".into())
+        .spawn(move || track(st, ctx, tx2, rx))
+        .is_ok()
+    {
+        s.tracker = true;
+        s.wake = Some(tx);
+    }
+}
+
+/// After marks went: the card about one of them goes too, and the tracker looks again.
+fn settle(s: &mut State) {
+    follow_reply(s);
+    poke(s, Msg::Wake);
+}
+
+/// Takes the reply card away.
+fn drop_reply(s: &mut State) {
+    if let Some(r) = s.reply.take()
+        && let Some(ov) = &s.ov
+    {
+        let _ = ov.clear(Clear::Id(r.card));
+    }
+}
+
+/// Every drawing of a mark (and its chevron) carries the mark's dismiss set, so the user's cross
+/// takes the whole mark; a flash is gone before anyone could press one.
+fn dismiss_opts(m: &Live, o: AnnotOptions) -> AnnotOptions {
+    if m.life == Life::Flash {
+        o.keep()
+    } else {
+        o.dismiss_as(m.set.clone())
+    }
+}
+
+/// The dismiss set of each mark drawn in one call: its own id, except that the numbered steps and
+/// the arrows drawn together share one set (one cross takes the walk-through). Pure, so it is tested.
+pub fn sets(marks: &[(String, Kind, Life)], shared: &str) -> Vec<String> {
+    let walk = |k: Kind, l: Life| k == Kind::Step || l == Life::Step || k == Kind::Arrow;
+    let together = marks.iter().filter(|(_, k, l)| walk(*k, *l)).count() > 1;
+    marks
+        .iter()
+        .map(|(id, k, l)| if together && walk(*k, *l) { shared.to_string() } else { id.clone() })
+        .collect()
+}
+
+/// The marks the user took away: every one with "Clear all", else those whose set was dismissed.
+pub fn dismissed(marks: &[(String, String)], sets: &[String], all: bool) -> Vec<String> {
+    marks
+        .iter()
+        .filter(|(_, set)| all || sets.contains(set))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// The user pressed a cross (or "Clear all"): the marks are already off screen, so they leave the
+/// list (with their bindings, and the hooks with the tracker) without another overlay call.
+fn on_dismissed(state: &std::sync::Weak<Mutex<State>>, notes: &Arc<Mutex<Vec<String>>>, d: skyclimb_overlay::Dismissed) {
+    let Some(state) = state.upgrade() else { return };
+    let Ok(mut s) = state.lock() else { return };
+    let pairs: Vec<(String, String)> = s.marks.iter().map(|m| (m.id.clone(), m.set.clone())).collect();
+    let gone = dismissed(&pairs, &d.sets, d.all);
+    s.marks.retain(|m| !gone.contains(&m.id));
+    if d.all
+        || s.reply
+            .as_ref()
+            .is_some_and(|r| d.ids.contains(&r.card) || r.about.as_ref().is_some_and(|a| gone.contains(a)))
+    {
+        s.reply = None;
+    }
+    poke(&s, Msg::Wake);
+    drop(s);
+    if !gone.is_empty() {
+        note(
+            notes,
+            format!("The user dismissed {}; do not redraw unless asked.", gone.join(", ")),
+        );
+    }
 }
 
 fn paint(ov: &Overlay, m: &Live) -> Vec<(AnnotId, Place)> {
     let mut out = Vec::new();
-    let mut opts = AnnotOptions::group(GROUP).color(if m.life == Life::Step && m.done { Color::Neutral } else { m.tone });
+    let mut opts = dismiss_opts(
+        m,
+        AnnotOptions::group(GROUP).color(if m.life == Life::Step && m.done { Color::Neutral } else { m.tone }),
+    );
     if m.life == Life::Flash {
         opts = opts.ttl(FLASH_MS.saturating_sub(m.born.elapsed().as_millis() as u32).max(200));
     }
@@ -652,7 +825,7 @@ fn chevron(ov: Option<&Overlay>, m: &mut Live, cont: [i32; 4], el: [i32; 4], sho
     unchevron(ov, m);
     m.chev_at = Some(at);
     let Some(ov) = ov.filter(|_| show) else { return };
-    let opts = AnnotOptions::group(GROUP).color(m.tone);
+    let opts = dismiss_opts(m, AnnotOptions::group(GROUP).color(m.tone));
     for (a, b) in chevron_lines(at.0, at.1, at.2) {
         if let Ok(id) = ov.line(a, b, opts.clone()) {
             m.chev.push(id);
@@ -763,6 +936,7 @@ impl Marks {
     pub fn end_turn(&mut self) {
         if let Ok(mut s) = self.state.lock() {
             let ov = s.ov.clone();
+            let before = s.marks.len();
             s.marks.retain_mut(|m| {
                 // Explain marks fade on their own clock (speech), not at the next call.
                 if m.life == Life::Turn && m.kind != Kind::Explain {
@@ -772,10 +946,14 @@ impl Marks {
                     true
                 }
             });
+            if s.marks.len() != before {
+                settle(&mut s);
+            }
         }
     }
 
     /// While the agent acts, and for a moment after, the step watch takes changes as the agent's.
+    /// When it is done, the marked elements are read again (its action may have moved them).
     pub fn busy(&self, on: bool) {
         if let Ok(mut s) = self.state.lock() {
             s.busy_until = Some(if on {
@@ -783,6 +961,17 @@ impl Marks {
             } else {
                 Instant::now() + Duration::from_millis(500)
             });
+            if !on {
+                poke(&s, Msg::Acted);
+            }
+        }
+    }
+
+    fn ctx(&self) -> Ctx {
+        Ctx {
+            notes: self.notes.clone(),
+            link: self.link.clone(),
+            spoke: self.spoke.clone(),
         }
     }
 
@@ -793,6 +982,9 @@ impl Marks {
 
     /// What the reply captions read without the engine lock.
     pub fn view(&self) -> View {
+        if let Ok(mut s) = self.state.lock() {
+            s.ctx = Some(self.ctx());
+        }
         View(self.state.clone())
     }
 
@@ -800,6 +992,8 @@ impl Marks {
     pub fn forget(&mut self) {
         if let Ok(mut s) = self.state.lock() {
             s.marks.clear();
+            s.reply = None;
+            poke(&s, Msg::Wake);
         }
     }
 
@@ -855,6 +1049,7 @@ impl Marks {
         let mut s = self.state.lock().map_err(|_| "marks state poisoned")?;
         prune(&mut s);
         s.ov = Some(ov.clone());
+        s.ctx = Some(self.ctx());
         for (k, r) in refs {
             s.refs.insert((hwnd, k), r);
         }
@@ -916,11 +1111,36 @@ impl Marks {
         let mut out = String::new();
         let mut step_n = s.marks.iter().filter(|m| m.life == Life::Step).count() as u32;
         let spoke0 = self.spoke.load(std::sync::atomic::Ordering::SeqCst);
-        for (sp, res) in specs {
-            self.next += 1;
-            let id = sp.id.clone().unwrap_or_else(|| format!("m{}", self.next));
+        let pixels_ok = ov.capture_excluded();
+        // Ids first: steps and arrows drawn together share one dismiss set.
+        let ids: Vec<(String, Kind, Life)> = specs
+            .iter()
+            .map(|(sp, _)| {
+                self.next += 1;
+                (sp.id.clone().unwrap_or_else(|| format!("m{}", self.next)), sp.kind, sp.life)
+            })
+            .collect();
+        let call_sets = sets(&ids, &format!("steps-{}", self.next));
+        if !s.dismiss_hooked {
+            let (weak, notes) = (Arc::downgrade(&self.state), self.notes.clone());
+            s.dismiss_hooked = ov.on_dismiss(move |d| on_dismissed(&weak, &notes, d)).is_ok();
+        }
+        for ((mut sp, res), ((id, ..), set)) in specs.into_iter().zip(ids.into_iter().zip(call_sets)) {
             let mut segs = Vec::new();
             let mut links = Vec::new();
+            // A display picture's mark: bound to the window that was under it, relative to its frame.
+            let (mut mh, mut frame) = (hwnd, frame);
+            if let (OnArg::Screen(rc), Some(u)) = (&sp.on, sp.under)
+                && win32::is_window(u.hwnd)
+                && !win32::is_minimized(u.hwnd)
+                && let Some(now) = win32::frame_bounds(u.hwnd).or_else(|| win32::window_rect(u.hwnd))
+            {
+                sp.on = OnArg::Rect(offset(*rc, -u.frame[0], -u.frame[1]));
+                sp.line = sp
+                    .line
+                    .map(|[a, b, c, d]| [a - u.frame[0], b - u.frame[1], c - u.frame[0], d - u.frame[1]]);
+                (mh, frame) = (u.hwnd, now);
+            }
             let (on, rel, label, baseline, hidden) = match (&sp.on, res) {
                 (OnArg::Ref(_), Some(r)) => {
                     links = r
@@ -955,6 +1175,7 @@ impl Marks {
             };
             let mut m = Live {
                 id: id.clone(),
+                set,
                 kind: if sp.life == Life::Step { Kind::Step } else { sp.kind },
                 // An underline's text is the phrase it marks, not a label.
                 text: if sp.kind == Kind::Underline { None } else { sp.text },
@@ -980,7 +1201,26 @@ impl Marks {
                 spoke0,
                 line: sp.line,
                 until: (sp.life == Life::Hold).then(|| Instant::now() + Duration::from_millis(HOLD_MS as u64)),
+                pid: 0,
+                pids: Vec::new(),
+                title: String::new(),
+                sig: None,
             };
+            m.hwnd = mh;
+            if m.on.anchored() {
+                m.pid = win32::window_pid(mh);
+                m.title = win32::stored_title(mh);
+                // The process drawing what is under the mark (a packaged app's content), hooked too.
+                let r = m.screen();
+                let child = winevent::window_at((r[0] + r[2]) / 2, (r[1] + r[3]) / 2);
+                let inner = win32::window_pid(child);
+                if child != 0 && inner != 0 && inner != m.pid && inner != std::process::id() && win32::root_of(child) == mh {
+                    m.pids.push(inner);
+                }
+                if matches!(m.on, On::Rel(_)) && pixels_ok {
+                    m.sig = signature_at(m.screen());
+                }
+            }
             if m.hidden.is_none() {
                 m.annots = paint(&ov, &m);
             }
@@ -994,16 +1234,17 @@ impl Marks {
             out.push('\n');
             s.marks.push(m);
         }
-        let anchored = s.marks.iter().any(|m| m.on.anchored());
-        if anchored && !s.tracker {
-            s.tracker = true;
-            let (st, notes, mode, spoke) = (self.state.clone(), self.notes.clone(), self.link.clone(), self.spoke.clone());
-            let _ = thread::Builder::new()
-                .name("skyclimb-marks".into())
-                .spawn(move || track(st, notes, mode, spoke));
-        }
+        ensure_tracker(&self.state, &mut s);
+        // New windows to hook, and a first look at what covers the new marks.
+        poke(&s, Msg::Acted);
         Ok(out)
     }
+}
+
+/// The pixels around a picture mark as a signature (the overlay is kept out of the capture).
+fn signature_at(r: [i32; 4]) -> Option<bind::Sig> {
+    let b = crate::sys::capture::screen(bind::sig_area(r)).ok()?;
+    bind::signature(&b.px, b.w as usize, b.h as usize)
 }
 
 fn clear_in(state: &Arc<Mutex<State>>, ids: Option<&[String]>) -> usize {
@@ -1019,6 +1260,7 @@ fn clear_in(state: &Arc<Mutex<State>>, ids: Option<&[String]>) -> usize {
             true
         }
     });
+    settle(&mut s);
     before - s.marks.len()
 }
 
@@ -1028,21 +1270,60 @@ fn clear_in(state: &Arc<Mutex<State>>, ids: Option<&[String]>) -> usize {
 pub struct View(Arc<Mutex<State>>);
 
 impl View {
-    /// Screen rects of the visible marks drawn in the last `within`, in the order they were drawn.
-    /// Captions and pinned marks are left out.
-    pub fn recent(&self, within: Duration) -> Vec<[i32; 4]> {
+    /// Ids and screen rects of the visible marks drawn in the last `within`, in the order they were
+    /// drawn. Captions and pinned marks are left out.
+    pub fn recent_ids(&self, within: Duration) -> Vec<(String, [i32; 4])> {
         let Ok(s) = self.0.lock() else { return Vec::new() };
         s.marks
             .iter()
             .filter(|m| m.hidden.is_none() && m.life != Life::Pin && !matches!(m.on, On::Caption) && m.born.elapsed() <= within)
-            .map(|m| m.screen())
-            .filter(|r| r[2] > r[0] && r[3] > r[1])
+            .map(|m| (m.id.clone(), m.screen()))
+            .filter(|(_, r)| r[2] > r[0] && r[3] > r[1])
             .collect()
     }
 
     /// Takes every mark away ("clear the screen"). Returns how many went.
     pub fn clear_all(&self) -> usize {
         clear_in(&self.0, None)
+    }
+
+    /// Binds the reply card `card` on `ov` to mark `about` (it goes with the mark and follows it), or
+    /// with no mark to the front window and its page; it fades after `ttl_ms` in any case.
+    pub fn bind_reply(&self, ov: &Overlay, card: AnnotId, about: Option<String>, ttl_ms: u32) {
+        let Ok(mut s) = self.0.lock() else { return };
+        if s.ov.is_none() {
+            s.ov = Some(ov.clone());
+        }
+        let fg = win32::foreground();
+        let hwnd = if about.is_none() && fg != 0 && !win32::is_own_ui_window(fg) && win32::window_pid(fg) != std::process::id() {
+            fg
+        } else {
+            0
+        };
+        let at = about
+            .as_ref()
+            .and_then(|id| s.marks.iter().find(|m| &m.id == id))
+            .map(|m| m.screen());
+        s.reply = Some(Reply {
+            card,
+            about,
+            at,
+            hwnd,
+            pid: if hwnd != 0 { win32::window_pid(hwnd) } else { 0 },
+            title: if hwnd != 0 { win32::stored_title(hwnd) } else { String::new() },
+            until: Instant::now() + Duration::from_millis(ttl_ms as u64),
+        });
+        let st = self.0.clone();
+        ensure_tracker(&st, &mut s);
+        poke(&s, Msg::Wake);
+    }
+
+    /// The reply card was taken away by its owner.
+    pub fn unbind_reply(&self) {
+        if let Ok(mut s) = self.0.lock() {
+            s.reply = None;
+            poke(&s, Msg::Wake);
+        }
     }
 }
 
@@ -1065,279 +1346,612 @@ fn note(notes: &Arc<Mutex<Vec<String>>>, s: String) {
     }
 }
 
-/// Is the element's centre covered by another app's window? Our own overlay never counts.
-fn covered(hwnd: Hwnd, r: [i32; 4]) -> bool {
+/// What is at the centre of `r` for mark `m`: its own window or app (or skyclimb's overlay or pop-up,
+/// or nothing) is fine; anything else covers it.
+fn front_at(m: &Live, r: [i32; 4]) -> bind::Event {
     let (cx, cy) = ((r[0] + r[2]) / 2, (r[1] + r[3]) / 2);
     let top = win32::root_window_at_physical(cx, cy);
-    if top == 0 || top == hwnd {
-        return false;
-    }
-    let pid = win32::window_pid(top);
-    pid != std::process::id() && pid != win32::window_pid(hwnd)
+    let ours = top == 0 || top == m.hwnd || {
+        let pid = win32::window_pid(top);
+        pid == m.pid || m.pids.contains(&pid) || pid == std::process::id() || win32::is_click_through(top) || win32::is_own_ui_window(top)
+    };
+    bind::Event::Front { top, ours }
 }
 
-/// The tracker: runs while anchored marks exist, then exits.
-fn track(state: Arc<Mutex<State>>, notes: Arc<Mutex<Vec<String>>>, link: link::Shared, spoke: Arc<std::sync::atomic::AtomicU64>) {
-    let mut last_uia = Instant::now() - UIA_TICK;
-    let mut last_step = Instant::now();
-    loop {
-        thread::sleep(FRAME_TICK);
-        let Ok(mut s) = state.lock() else { return };
-        let ov = s.ov.clone();
-        // Flash marks end with their ttl, hold marks with theirs.
-        s.marks
-            .retain(|m| m.life != Life::Flash || m.born.elapsed() < Duration::from_millis(FLASH_MS as u64));
-        prune(&mut s);
-        // Explain marks: 8 s, or 4 s after the pop-up stops speaking, whichever comes first.
-        let spoken = spoke.load(std::sync::atomic::Ordering::SeqCst);
-        let ov0 = s.ov.clone();
-        s.marks.retain_mut(|m| {
-            if m.kind != Kind::Explain {
-                return true;
+/// The mark's binding, when it has one (captions and display marks with no window have none).
+fn binding(m: &Live) -> Option<bind::Binding> {
+    let anchor = match m.on {
+        On::El(..) => bind::Anchor::Element,
+        On::Rel(_) => bind::Anchor::Picture,
+        _ => return None,
+    };
+    Some(bind::Binding {
+        anchor,
+        hwnd: m.hwnd,
+        frame: m.frame,
+        rel: m.rel,
+        title: m.title.clone(),
+        hidden: m.hidden,
+    })
+}
+
+/// Applies `events` to one mark and carries out what they decide. False: the mark went (its
+/// annotations are cleared and `msgs` says why). Element reads asked for go into `checks`.
+fn feed(ov: Option<&Overlay>, m: &mut Live, events: &[bind::Event], msgs: &mut Vec<String>, checks: &mut HashMap<Hwnd, bool>) -> bool {
+    let Some(mut b) = binding(m) else { return true };
+    for e in events {
+        let d = bind::apply(&mut b, e);
+        m.frame = b.frame;
+        m.rel = b.rel;
+        m.title.clone_from(&b.title);
+        m.hidden = b.hidden;
+        match d {
+            bind::Decision::Keep => {}
+            bind::Decision::Check => {
+                checks.entry(m.hwnd).or_insert(false);
             }
-            if spoken != m.spoke0 {
-                m.spoke0 = spoken;
-                let soon = Instant::now() + Duration::from_millis(EXPLAIN_AFTER_SPEECH_MS);
-                m.expire = Some(m.expire.map_or(soon, |e| e.min(soon)));
-            }
-            if m.expire.is_some_and(|e| Instant::now() >= e) {
-                unpaint(ov0.as_ref(), m);
-                return false;
-            }
-            true
-        });
-        if !s.marks.iter().any(|m| m.on.anchored()) {
-            s.tracker = false;
-            return;
-        }
-        // Window gone, minimised or moved.
-        let mut gone: Vec<String> = Vec::new();
-        for m in s.marks.iter_mut().filter(|m| m.on.anchored()) {
-            if !win32::is_window(m.hwnd) {
-                unpaint(ov.as_ref(), m);
-                gone.push(format!("mark {} gone (window closed)", m.id));
-                continue;
-            }
-            let min = win32::is_minimized(m.hwnd);
-            let frame = win32::frame_bounds(m.hwnd)
-                .or_else(|| win32::window_rect(m.hwnd))
-                .unwrap_or(m.frame);
-            if frame != m.frame && !min {
-                m.frame = frame;
+            bind::Decision::Move(_) => {
                 if m.hidden.is_none() {
-                    move_to(ov.as_ref(), m);
+                    move_to(ov, m);
                 }
+                m.sig = None;
             }
-            let want_hidden = if min {
-                Some("minimized")
-            } else if m.hidden == Some("offscreen") {
-                Some("offscreen")
-            } else if covered(m.hwnd, m.screen()) {
-                Some("covered")
-            } else {
-                None
-            };
-            if want_hidden != m.hidden {
-                if want_hidden.is_some() {
-                    unpaint(ov.as_ref(), m);
-                } else if let Some(o) = &ov {
+            bind::Decision::Hide(_) => unpaint(ov, m),
+            bind::Decision::Show(_) => {
+                unpaint(ov, m);
+                if let Some(o) = ov {
                     m.annots = paint(o, m);
                 }
-                m.hidden = want_hidden;
+                m.sig = None;
+            }
+            bind::Decision::Remove(why) => {
+                unpaint(ov, m);
+                msgs.push(format!("mark {} gone ({why})", m.id));
+                return false;
             }
         }
-        s.marks.retain(|m| !m.on.anchored() || win32::is_window(m.hwnd));
-        for g in gone {
-            note(&notes, g);
+    }
+    true
+}
+
+/// A reply card about a mark follows it, and goes when it hides or goes.
+fn follow_reply(s: &mut State) {
+    let Some(id) = s.reply.as_ref().and_then(|r| r.about.clone()) else {
+        return;
+    };
+    let at = match s.marks.iter().find(|m| m.id == id) {
+        Some(m) if m.hidden.is_none() => m.screen(),
+        _ => return drop_reply(s),
+    };
+    if let Some(r) = s.reply.as_mut()
+        && r.at != Some(at)
+    {
+        r.at = Some(at);
+        if let (Some(ov), Some(rc)) = (&s.ov, rect(at)) {
+            let _ = ov.update(r.card, Geom::Rect(rc));
         }
-        // Elements: followed, hidden when scrolled away, removed when gone.
-        let steps = s.marks.iter().any(|m| m.life == Life::Step && !m.done);
-        let due_uia = last_uia.elapsed() >= UIA_TICK;
-        let due_step = steps && last_step.elapsed() >= STEP_TICK;
-        if !(due_uia || due_step) {
-            continue;
+    }
+}
+
+/// Lifetimes: flash, hold and explain marks, and the reply card. Returns the next deadline.
+fn expire(s: &mut State, spoken: u64) -> Option<Instant> {
+    let now = Instant::now();
+    let flash = Duration::from_millis(FLASH_MS as u64);
+    // Flash marks end with their ttl, hold marks with theirs.
+    s.marks.retain(|m| m.life != Life::Flash || m.born.elapsed() < flash);
+    prune(s);
+    // Explain marks: 8 s, or 4 s after the pop-up stops speaking, whichever comes first.
+    let ov0 = s.ov.clone();
+    s.marks.retain_mut(|m| {
+        if m.kind != Kind::Explain {
+            return true;
         }
+        if spoken != m.spoke0 {
+            m.spoke0 = spoken;
+            let soon = now + Duration::from_millis(EXPLAIN_AFTER_SPEECH_MS);
+            m.expire = Some(m.expire.map_or(soon, |e| e.min(soon)));
+        }
+        if bind::expired(m.expire, now) {
+            unpaint(ov0.as_ref(), m);
+            return false;
+        }
+        true
+    });
+    // The overlay fades the card on its own.
+    if s.reply.as_ref().is_some_and(|r| bind::expired(Some(r.until), now)) {
+        s.reply = None;
+    }
+    follow_reply(s);
+    let explain = s.marks.iter().any(|m| m.kind == Kind::Explain);
+    bind::earliest(
+        s.marks
+            .iter()
+            .map(|m| if m.life == Life::Flash { Some(m.born + flash) } else { m.until })
+            .chain(s.marks.iter().map(|m| m.expire))
+            .chain([s.reply.as_ref().map(|r| r.until), explain.then(|| now + EXPLAIN_TICK)]),
+    )
+}
+
+/// One window's burst of events, applied to its marks and the reply card.
+fn window_events(s: &mut State, h: Hwnd, p: &bind::Pending, msgs: &mut Vec<String>, checks: &mut HashMap<Hwnd, bool>) {
+    use bind::Event as E;
+    let ov = s.ov.clone();
+    let mut evs = Vec::new();
+    if p.flags.closed || !win32::is_window(h) {
+        evs.push(E::Closed(h));
+    } else if p.flags.min || win32::is_minimized(h) {
+        evs.push(E::Minimized(h));
+    } else {
+        if (p.flags.frame || p.flags.front)
+            && let Some(f) = win32::frame_bounds(h).or_else(|| win32::window_rect(h))
+        {
+            evs.push(E::Frame(h, f));
+        }
+        if p.flags.title {
+            evs.push(E::Title(h, win32::stored_title(h)));
+        }
+        if p.flags.page {
+            evs.push(E::Page(h));
+        }
+        if p.flags.scroll {
+            if p.whole || p.areas.is_empty() {
+                evs.push(E::Scrolled(h, None));
+            }
+            evs.extend(p.areas.iter().map(|a| E::Scrolled(h, Some(*a))));
+        }
+    }
+    // What is in front may have changed: after a move, or when the window came up.
+    let cover = p.flags.front || p.flags.frame;
+    s.marks.retain_mut(|m| {
+        if m.hwnd != h || !m.on.anchored() {
+            return true;
+        }
+        if !feed(ov.as_ref(), m, &evs, msgs, checks) {
+            return false;
+        }
+        if cover && m.hidden.is_none_or(|w| w == "covered") {
+            let e = front_at(m, m.screen());
+            return feed(ov.as_ref(), m, &[e], msgs, checks);
+        }
+        true
+    });
+    if p.flags.check {
+        let f = checks.entry(h).or_insert(false);
+        *f |= p.flags.focus;
+    }
+    // A card about no mark goes when the window it answered about changes page or goes.
+    if let Some(r) = &s.reply
+        && r.about.is_none()
+        && r.hwnd == h
+    {
+        let gone = evs.iter().any(|e| matches!(e, E::Closed(_) | E::Minimized(_) | E::Page(_)))
+            || evs.iter().any(|e| matches!(e, E::Title(_, t) if *t != r.title));
+        if gone {
+            drop_reply(s);
+        }
+    }
+}
+
+/// The foreground changed: what covers each mark, and whether the card's window is still in front.
+fn fronts(s: &mut State, msgs: &mut Vec<String>, checks: &mut HashMap<Hwnd, bool>) {
+    use bind::Event as E;
+    let ov = s.ov.clone();
+    s.marks.retain_mut(|m| {
+        if !m.on.anchored() {
+            return true;
+        }
+        let h = m.hwnd;
+        let e = if !win32::is_window(h) {
+            E::Closed(h)
+        } else if win32::is_minimized(h) {
+            E::Minimized(h)
+        } else if m.hidden.is_none_or(|w| w == "covered") {
+            front_at(m, m.screen())
+        } else {
+            return true;
+        };
+        feed(ov.as_ref(), m, &[e], msgs, checks)
+    });
+    if let Some(r) = &s.reply
+        && r.about.is_none()
+        && r.hwnd != 0
+    {
+        let fg = win32::foreground();
+        let other = fg != 0
+            && fg != r.hwnd
+            && win32::window_pid(fg) != r.pid
+            && win32::window_pid(fg) != std::process::id()
+            && !win32::is_own_ui_window(fg);
+        if other || !win32::is_window(r.hwnd) || win32::is_minimized(r.hwnd) {
+            drop_reply(s);
+        }
+    }
+}
+
+/// The tracker is done: the next mark starts a new one.
+fn stop(state: &Arc<Mutex<State>>) {
+    if let Ok(mut s) = state.lock() {
+        s.tracker = false;
+        s.wake = None;
+    }
+}
+
+/// The tracker: runs while bound marks or a bound reply card exist, then exits (its hooks go with it).
+/// It sleeps until a window event, an expiry, or (only while there are picture marks, windows whose
+/// process could not be hooked, explain marks or element reads waiting for the UIA link) a short tick.
+fn track(state: Arc<Mutex<State>>, ctx: Ctx, tx: Sender<Msg>, rx: Receiver<Msg>) {
+    let hooks = winevent::Hooks::start(tx);
+    let mut co = bind::Coalesce::default();
+    // Windows whose elements are to be read, and whether focus moved in them.
+    let mut checks: HashMap<Hwnd, bool> = HashMap::new();
+    let mut retry: Option<Instant> = None;
+    let mut front_all = false;
+    let mut last_pixels = Instant::now();
+    let mut last_poll = Instant::now();
+    loop {
+        let (windows, polled, pictures, next) = {
+            let Ok(mut s) = state.lock() else { return };
+            let next = expire(&mut s, ctx.spoke.load(std::sync::atomic::Ordering::SeqCst));
+            if !(s.marks.iter().any(|m| m.on.anchored()) || s.reply.is_some()) {
+                s.tracker = false;
+                s.wake = None;
+                // Dropping the hooks removes every subscription.
+                return;
+            }
+            let mut windows: HashMap<Hwnd, Vec<u32>> = HashMap::new();
+            for m in s.marks.iter().filter(|m| m.on.anchored()) {
+                let e = windows.entry(m.hwnd).or_default();
+                e.push(m.pid);
+                e.extend(&m.pids);
+            }
+            if let Some(r) = s.reply.as_ref().filter(|r| r.hwnd != 0) {
+                windows.entry(r.hwnd).or_default().push(r.pid);
+            }
+            let mut roots: Vec<Hwnd> = s.marks.iter().filter(|m| matches!(m.on, On::Rel(_))).map(|m| m.hwnd).collect();
+            if let Some(r) = s.reply.as_ref().filter(|r| r.hwnd != 0 && r.about.is_none()) {
+                roots.push(r.hwnd);
+            }
+            roots.sort_unstable();
+            roots.dedup();
+            let pids = bind::wanted(windows.values().flatten().copied());
+            let failed = match &hooks {
+                Some(hk) => {
+                    let f = hk.failed();
+                    hk.set(pids, roots);
+                    f
+                }
+                None => pids,
+            };
+            let polled: Vec<Hwnd> = windows
+                .iter()
+                .filter(|(_, ps)| ps.iter().any(|p| failed.contains(p)))
+                .map(|(h, _)| *h)
+                .collect();
+            let pictures = s.ov.as_ref().is_some_and(|o| o.capture_excluded())
+                && s.marks.iter().any(|m| matches!(m.on, On::Rel(_)) && m.hidden.is_none());
+            (windows.into_keys().collect::<HashSet<Hwnd>>(), polled, pictures, next)
+        };
+        co.retain(|h| windows.contains(&h));
+        checks.retain(|h, _| windows.contains(h));
+        let now = Instant::now();
+        let deadline = bind::earliest([
+            co.due_at(),
+            next,
+            (!checks.is_empty()).then(|| retry.unwrap_or(now)),
+            pictures.then(|| last_pixels + PIXEL_TICK),
+            (!polled.is_empty()).then(|| last_poll + POLL_TICK),
+        ]);
+        // Nothing runs while nothing moves.
+        let first = match deadline {
+            Some(d) => match rx.recv_timeout(d.saturating_duration_since(now)) {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return stop(&state),
+            },
+            None => match rx.recv() {
+                Ok(m) => Some(m),
+                Err(_) => return stop(&state),
+            },
+        };
+        let now = Instant::now();
+        let all = bind::Flags {
+            frame: true,
+            check: true,
+            front: true,
+            title: true,
+            ..bind::Flags::default()
+        };
+        for msg in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+            match msg {
+                Msg::Wake => {}
+                // After the agent acted (or marks were added): a fresh look at every bound window.
+                Msg::Acted => {
+                    for &h in &windows {
+                        co.push(h, all, None, now);
+                    }
+                }
+                Msg::Event(raw) if raw.event == bind::EVENT_SYSTEM_FOREGROUND => front_all = true,
+                Msg::Event(raw) if raw.hwnd != 0 => {
+                    // A destroyed window has no root any more.
+                    let root = match win32::root_of(raw.hwnd) {
+                        0 => raw.hwnd,
+                        r => r,
+                    };
+                    if !windows.contains(&root) {
+                        continue;
+                    }
+                    let f = bind::classify(raw.event, raw.obj, raw.hwnd == root, raw.page);
+                    let area = if f.scroll && raw.hwnd != root {
+                        win32::window_rect(raw.hwnd)
+                    } else {
+                        None
+                    };
+                    co.push(root, f, area, now);
+                }
+                Msg::Event(_) => {}
+            }
+        }
+        if !polled.is_empty() && now >= last_poll + POLL_TICK {
+            last_poll = now;
+            for &h in &polled {
+                co.push(h, all, None, now);
+            }
+        }
+        let due = co.take(now);
+        if !due.is_empty() || front_all {
+            let Ok(mut s) = state.lock() else { return };
+            let mut msgs = Vec::new();
+            for (h, p) in &due {
+                window_events(&mut s, *h, p, &mut msgs, &mut checks);
+            }
+            if front_all {
+                front_all = false;
+                fronts(&mut s, &mut msgs, &mut checks);
+            }
+            follow_reply(&mut s);
+            drop(s);
+            for m in msgs {
+                note(&ctx.notes, m);
+            }
+        }
+        if pictures && now >= last_pixels + PIXEL_TICK {
+            last_pixels = now;
+            pixel_check(&state, &ctx.notes);
+        }
+        if !checks.is_empty() && retry.is_none_or(|r| now >= r) {
+            if check_elements(&state, &ctx, &checks) {
+                checks.clear();
+                retry = None;
+            } else {
+                retry = Some(Instant::now() + LINK_RETRY);
+            }
+        }
+    }
+}
+
+/// Picture marks whose pixels changed a lot (content that changed without an event) go.
+fn pixel_check(state: &Arc<Mutex<State>>, notes: &Arc<Mutex<Vec<String>>>) {
+    let items: Vec<(String, [i32; 4])> = match state.lock() {
+        Ok(s) => s
+            .marks
+            .iter()
+            .filter(|m| matches!(m.on, On::Rel(_)) && m.hidden.is_none())
+            .map(|m| (m.id.clone(), m.screen()))
+            .collect(),
+        Err(_) => return,
+    };
+    let sigs: Vec<(String, [i32; 4], bind::Sig)> = items
+        .into_iter()
+        .filter_map(|(id, r)| signature_at(r).map(|g| (id, r, g)))
+        .collect();
+    let Ok(mut s) = state.lock() else { return };
+    let ov = s.ov.clone();
+    let mut msgs = Vec::new();
+    let mut unused = HashMap::new();
+    s.marks.retain_mut(|m| {
+        let Some((_, r, g)) = sigs.iter().find(|x| x.0 == m.id) else {
+            return true;
+        };
+        // It moved while the pixels were read: the next tick.
+        if m.screen() != *r {
+            return true;
+        }
+        match m.sig {
+            None => {
+                m.sig = Some(*g);
+                true
+            }
+            Some(old) if bind::differs(&old, g) => feed(ov.as_ref(), m, &[bind::Event::Pixels], &mut msgs, &mut unused),
+            Some(_) => true,
+        }
+    });
+    follow_reply(&mut s);
+    drop(s);
+    for m in msgs {
+        note(notes, m);
+    }
+}
+
+/// Reads the marked elements of the windows in `checks` (and where focus went, for step marks) and
+/// moves, hides, shows or removes their marks. False when a tool call holds the UIA link.
+fn check_elements(state: &Arc<Mutex<State>>, ctx: &Ctx, checks: &HashMap<Hwnd, bool>) -> bool {
+    let (targets, hs) = {
+        let Ok(s) = state.lock() else { return true };
         let targets: Vec<(String, Hwnd, Key, Option<Key>)> = s
             .marks
             .iter()
+            .filter(|m| checks.contains_key(&m.hwnd))
             .filter_map(|m| match &m.on {
-                On::El(_, k) if due_uia || (m.life == Life::Step && !m.done) => Some((m.id.clone(), m.hwnd, k.clone(), m.ckey.clone())),
+                On::El(_, k) => Some((m.id.clone(), m.hwnd, k.clone(), m.ckey.clone())),
                 _ => None,
             })
             .collect();
-        // Windows to watch for focus, for the step watch (from full reads only, when there are steps).
-        let hs: Vec<Hwnd> = if steps {
-            let mut v: Vec<Hwnd> = s.marks.iter().filter(|m| m.life == Life::Step && !m.done).map(|m| m.hwnd).collect();
-            v.dedup();
-            v
-        } else {
-            Vec::new()
-        };
-        drop(s);
-        // A tool call is using UI Automation: try again on the next tick.
-        let mut guard = match link.try_lock() {
-            Ok(g) => g,
-            Err(_) => continue,
-        };
-        let w: &mut Link = &mut guard;
-        if due_uia {
-            last_uia = Instant::now();
-        }
-        if due_step {
-            last_step = Instant::now();
-        }
-        let mut fresh: Vec<FreshMark> = Vec::new();
-        let mut read_windows: HashMap<Hwnd, Option<Vec<Node>>> = HashMap::new();
-        for (i, h, k, ck) in targets {
-            let f = crate::act::refresh(w, h, &k);
-            let r = match f {
-                Fresh::Node(n) => Ok(n),
-                Fresh::Gone => Err(true),
-                Fresh::NotCached | Fresh::Error(_) => {
-                    // Not remembered by the worker (it restarted, or never read it): one full read, then look it up.
-                    let nodes = read_windows.entry(h).or_insert_with(|| {
-                        crate::act::read(w, h, crate::act::surfaces(h, win32::window_pid(h), None))
-                            .ok()
-                            .filter(|a| !a.partial)
-                            .map(|a| a.nodes)
-                    });
-                    match nodes {
-                        Some(ns) => crate::act::find(ns, &k).cloned().ok_or(true),
-                        None => Err(false),
-                    }
+        // Windows to read focus in, for the step watch: focus moved there and a step is undone.
+        let mut hs: Vec<Hwnd> = s
+            .marks
+            .iter()
+            .filter(|m| m.life == Life::Step && !m.done && checks.get(&m.hwnd) == Some(&true))
+            .map(|m| m.hwnd)
+            .collect();
+        hs.sort_unstable();
+        hs.dedup();
+        (targets, hs)
+    };
+    if targets.is_empty() && hs.is_empty() {
+        return true;
+    }
+    // A tool call is using UI Automation: try again shortly.
+    let mut guard = match ctx.link.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+        Err(_) => return true,
+    };
+    let w: &mut Link = &mut guard;
+    let mut fresh: Vec<FreshMark> = Vec::new();
+    let mut read_windows: HashMap<Hwnd, Option<Vec<Node>>> = HashMap::new();
+    for (i, h, k, ck) in targets {
+        let f = crate::act::refresh(w, h, &k);
+        let r = match f {
+            Fresh::Node(n) => Ok(n),
+            Fresh::Gone => Err(true),
+            Fresh::NotCached | Fresh::Error(_) => {
+                // Not remembered by the worker (it restarted, or never read it): one full read, then look it up.
+                let nodes = read_windows.entry(h).or_insert_with(|| {
+                    crate::act::read(w, h, crate::act::surfaces(h, win32::window_pid(h), None))
+                        .ok()
+                        .filter(|a| !a.partial)
+                        .map(|a| a.nodes)
+                });
+                match nodes {
+                    Some(ns) => crate::act::find(ns, &k).cloned().ok_or(true),
+                    None => Err(false),
                 }
-            };
-            // Scrolled out of view: where its scroll container is, for the chevron.
-            let cont = match &r {
-                Ok(n) if n.offscreen || n.rect[2] <= n.rect[0] => container(w, h, &k, ck.as_ref(), &mut read_windows),
-                _ => None,
-            };
-            fresh.push((i, r, cont));
-        }
-        // Focus per window, for the step watch (from full reads only, when there are steps).
-        let mut focus_now: HashMap<Hwnd, (Key, String)> = HashMap::new();
+            }
+        };
+        // Scrolled out of view: where its scroll container is, for the chevron.
+        let cont = match &r {
+            Ok(n) if n.offscreen || n.rect[2] <= n.rect[0] => container(w, h, &k, ck.as_ref(), &mut read_windows),
+            _ => None,
+        };
+        fresh.push((i, r, cont));
+    }
+    // Focus per window, for the step watch.
+    let mut focus_now: HashMap<Hwnd, (Key, String)> = HashMap::new();
+    for h in hs {
+        if let Ok(a) = crate::act::read(w, h, crate::act::surfaces(h, win32::window_pid(h), None))
+            && let Some(n) = a.nodes.iter().find(|n| n.focused && !n.runtime_id.is_empty())
         {
-            for h in hs {
-                if let Ok(a) = crate::act::read(w, h, crate::act::surfaces(h, win32::window_pid(h), None))
-                    && let Some(n) = a.nodes.iter().find(|n| n.focused && !n.runtime_id.is_empty())
-                {
-                    focus_now.insert(
-                        h,
-                        (
-                            (n.runtime_id.clone(), n.control_type),
-                            format!("{} {}", role(n.control_type), quote(&n.name)),
-                        ),
-                    );
-                }
-            }
-        }
-        drop(guard);
-        let Ok(mut s) = state.lock() else { return };
-        let ov = s.ov.clone();
-        let agent = s.busy_until.is_some_and(|t| Instant::now() < t);
-        let mut removed: Vec<String> = Vec::new();
-        let mut msgs: Vec<String> = Vec::new();
-        for (id, r, cont) in fresh {
-            let Some(m) = s.marks.iter_mut().find(|m| m.id == id) else {
-                continue;
-            };
-            match r {
-                Ok(n) => {
-                    let rel = offset(n.rect, -m.frame[0], -m.frame[1]);
-                    let off = n.offscreen || n.rect[2] <= n.rect[0];
-                    // Scrolled away wins over covered: the chevron says where it went.
-                    if off && matches!(m.hidden, None | Some("covered")) {
-                        unpaint(ov.as_ref(), m);
-                        m.hidden = Some("offscreen");
-                    } else if !off && m.hidden == Some("offscreen") {
-                        m.hidden = None;
-                        m.rel = rel;
-                        unchevron(ov.as_ref(), m);
-                        if let Some(o) = &ov {
-                            m.annots = paint(o, m);
-                        }
-                    } else if !off && rel != m.rel {
-                        m.rel = rel;
-                        if m.hidden.is_none() {
-                            move_to(ov.as_ref(), m);
-                        }
-                    }
-                    if off
-                        && m.hidden == Some("offscreen")
-                        && let Some((ck, cr)) = cont
-                    {
-                        m.ckey = Some(ck);
-                        let el = if n.rect[2] > n.rect[0] && n.rect[3] > n.rect[1] {
-                            n.rect
-                        } else {
-                            m.screen()
-                        };
-                        // Drawn only where the container can be seen.
-                        let show = !covered(m.hwnd, cr);
-                        chevron(ov.as_ref(), m, cr, el, show);
-                    }
-                    if m.life == Life::Step
-                        && !m.done
-                        && let Some(b) = &m.baseline
-                    {
-                        let now = seen(&n);
-                        let acted = (now.focused && !b.focused)
-                            || now.value != b.value
-                            || now.toggle != b.toggle
-                            || now.selected != b.selected
-                            || now.expand != b.expand;
-                        if acted && agent {
-                            m.baseline = Some(now);
-                        } else if acted {
-                            m.done = true;
-                            msgs.push(format!("step {} done by user", m.n));
-                            unpaint(ov.as_ref(), m);
-                            if let Some(o) = &ov {
-                                m.annots = paint(o, m);
-                            }
-                        }
-                    }
-                }
-                Err(true) => {
-                    unpaint(ov.as_ref(), m);
-                    msgs.push(format!("mark {} gone", m.id));
-                    removed.push(id);
-                }
-                Err(false) => {}
-            }
-        }
-        // Focus that landed somewhere other than the next step.
-        for (h, (k, label)) in focus_now {
-            let prev = s.focus.insert(h, k.clone());
-            if prev.as_ref() == Some(&k) || prev.is_none() || agent {
-                continue;
-            }
-            let next = s
-                .marks
-                .iter()
-                .filter(|m| m.hwnd == h && m.life == Life::Step && !m.done)
-                .min_by_key(|m| m.n);
-            if let Some(m) = next
-                && !matches!(&m.on, On::El(_, mk) if *mk == k)
-                && !s
-                    .marks
-                    .iter()
-                    .any(|x| matches!(&x.on, On::El(_, xk) if *xk == k) && x.life == Life::Step)
-            {
-                let who = s.refs.get(&(h, k.clone())).map(|r| format!("e{r}")).unwrap_or(label);
-                let want = match &m.on {
-                    On::El(r, _) => format!("e{r}"),
-                    _ => m.label.clone(),
-                };
-                msgs.push(format!("user clicked {who}, not step {} ({want})", m.n));
-            }
-        }
-        s.marks.retain(|m| !removed.contains(&m.id));
-        drop(s);
-        for m in msgs {
-            note(&notes, m);
+            focus_now.insert(
+                h,
+                (
+                    (n.runtime_id.clone(), n.control_type),
+                    format!("{} {}", role(n.control_type), quote(&n.name)),
+                ),
+            );
         }
     }
+    drop(guard);
+    let Ok(mut s) = state.lock() else { return true };
+    let ov = s.ov.clone();
+    let agent = s.busy_until.is_some_and(|t| Instant::now() < t);
+    let mut removed: Vec<String> = Vec::new();
+    let mut msgs: Vec<String> = Vec::new();
+    let mut unused = HashMap::new();
+    for (id, r, cont) in fresh {
+        let Some(m) = s.marks.iter_mut().find(|m| m.id == id) else {
+            continue;
+        };
+        let ev = match &r {
+            Ok(n) => bind::Event::Element {
+                rect: n.rect,
+                offscreen: n.offscreen,
+            },
+            Err(true) => bind::Event::ElementGone,
+            Err(false) => continue,
+        };
+        if !feed(ov.as_ref(), m, &[ev], &mut msgs, &mut unused) {
+            removed.push(id);
+            continue;
+        }
+        let Ok(n) = r else { continue };
+        // Moved or back in view: covered there?
+        if m.hidden.is_none_or(|w| w == "covered") {
+            let e = front_at(m, m.screen());
+            if !feed(ov.as_ref(), m, &[e], &mut msgs, &mut unused) {
+                removed.push(id);
+                continue;
+            }
+        }
+        if m.hidden == Some("offscreen")
+            && let Some((ck, cr)) = cont
+        {
+            m.ckey = Some(ck);
+            let el = if n.rect[2] > n.rect[0] && n.rect[3] > n.rect[1] {
+                n.rect
+            } else {
+                m.screen()
+            };
+            // Drawn only where the container can be seen.
+            let show = matches!(front_at(m, cr), bind::Event::Front { ours: true, .. });
+            chevron(ov.as_ref(), m, cr, el, show);
+        }
+        if m.life == Life::Step
+            && !m.done
+            && let Some(b) = &m.baseline
+        {
+            let now = seen(&n);
+            let acted = (now.focused && !b.focused)
+                || now.value != b.value
+                || now.toggle != b.toggle
+                || now.selected != b.selected
+                || now.expand != b.expand;
+            if acted && agent {
+                m.baseline = Some(now);
+            } else if acted {
+                m.done = true;
+                msgs.push(format!("step {} done by user", m.n));
+                if m.hidden.is_none() {
+                    unpaint(ov.as_ref(), m);
+                    if let Some(o) = &ov {
+                        m.annots = paint(o, m);
+                    }
+                }
+            }
+        }
+    }
+    s.marks.retain(|m| !removed.contains(&m.id));
+    // Focus that landed somewhere other than the next step.
+    for (h, (k, label)) in focus_now {
+        let prev = s.focus.insert(h, k.clone());
+        if prev.as_ref() == Some(&k) || prev.is_none() || agent {
+            continue;
+        }
+        let next = s
+            .marks
+            .iter()
+            .filter(|m| m.hwnd == h && m.life == Life::Step && !m.done)
+            .min_by_key(|m| m.n);
+        if let Some(m) = next
+            && !matches!(&m.on, On::El(_, mk) if *mk == k)
+            && !s
+                .marks
+                .iter()
+                .any(|x| matches!(&x.on, On::El(_, xk) if *xk == k) && x.life == Life::Step)
+        {
+            let who = s.refs.get(&(h, k.clone())).map(|r| format!("e{r}")).unwrap_or(label);
+            let want = match &m.on {
+                On::El(r, _) => format!("e{r}"),
+                _ => m.label.clone(),
+            };
+            msgs.push(format!("user clicked {who}, not step {} ({want})", m.n));
+        }
+    }
+    follow_reply(&mut s);
+    drop(s);
+    for m in msgs {
+        note(&ctx.notes, m);
+    }
+    true
 }
 
 /// One mark's re-read: its id, the element (Err(true): gone), and its scroll container when out of view.
@@ -1447,6 +2061,106 @@ mod tests {
         ] {
             assert!(parse(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn steps_and_arrows_drawn_together_share_a_dismiss_set() {
+        let m = |id: &str, k: Kind, l: Life| (id.to_string(), k, l);
+        let got = sets(
+            &[
+                m("m1", Kind::Step, Life::Step),
+                m("m2", Kind::Arrow, Life::Turn),
+                m("m3", Kind::Ring, Life::Turn),
+                m("m4", Kind::Box, Life::Step),
+            ],
+            "steps-4",
+        );
+        assert_eq!(got, vec!["steps-4", "steps-4", "m3", "steps-4"]);
+        // A lone arrow keeps its own id.
+        assert_eq!(
+            sets(&[m("a", Kind::Arrow, Life::Turn), m("b", Kind::Ring, Life::Turn)], "s"),
+            vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn dismissed_sets_name_their_marks() {
+        let marks = vec![
+            ("m1".to_string(), "steps-2".to_string()),
+            ("m2".to_string(), "steps-2".to_string()),
+            ("m3".to_string(), "m3".to_string()),
+        ];
+        assert_eq!(dismissed(&marks, &["steps-2".into()], false), vec!["m1", "m2"]);
+        assert_eq!(dismissed(&marks, &["other".into()], false), Vec::<String>::new());
+        assert_eq!(dismissed(&marks, &[], true).len(), 3);
+    }
+
+    #[test]
+    fn dismissing_drops_marks_and_bindings_and_says_so() {
+        let state = Arc::new(Mutex::new(State::default()));
+        let notes: Arc<Mutex<Vec<String>>> = Arc::default();
+        let live = |id: &str, set: &str| Live {
+            id: id.into(),
+            set: set.into(),
+            kind: Kind::Ring,
+            text: None,
+            n: 1,
+            tone: Color::Accent,
+            life: Life::Pin,
+            hwnd: 7,
+            on: On::Rel([0, 0, 10, 10]),
+            rel: [0, 0, 10, 10],
+            frame: [0; 4],
+            annots: Vec::new(),
+            segs: Vec::new(),
+            chev: Vec::new(),
+            chev_at: None,
+            ckey: None,
+            hidden: None,
+            born: Instant::now(),
+            baseline: None,
+            done: false,
+            label: String::new(),
+            links: Vec::new(),
+            expire: None,
+            spoke0: 0,
+            line: None,
+            until: None,
+            pid: 1,
+            pids: Vec::new(),
+            title: String::new(),
+            sig: None,
+        };
+        {
+            let mut s = state.lock().unwrap();
+            s.marks = vec![live("m1", "m1"), live("m2", "m2")];
+        }
+        let d = skyclimb_overlay::Dismissed {
+            sets: vec!["m1".into()],
+            ids: Vec::new(),
+            all: false,
+        };
+        on_dismissed(&Arc::downgrade(&state), &notes, d);
+        let s = state.lock().unwrap();
+        assert_eq!(s.marks.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["m2"]);
+        // The windows still bound are those of the marks left; none once all are gone.
+        assert_eq!(bind::wanted(s.marks.iter().map(|m| m.pid)), vec![1]);
+        drop(s);
+        assert_eq!(
+            notes.lock().unwrap().as_slice(),
+            ["The user dismissed m1; do not redraw unless asked."]
+        );
+        on_dismissed(
+            &Arc::downgrade(&state),
+            &notes,
+            skyclimb_overlay::Dismissed {
+                all: true,
+                ..Default::default()
+            },
+        );
+        let s = state.lock().unwrap();
+        assert!(s.marks.is_empty() && s.reply.is_none());
+        assert!(bind::wanted(s.marks.iter().map(|m| m.pid)).is_empty());
     }
 
     #[test]

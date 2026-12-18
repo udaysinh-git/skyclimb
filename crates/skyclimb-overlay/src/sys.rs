@@ -1,9 +1,15 @@
 //! The only place in the crate that calls Win32. Everything outside this module is safe Rust.
 //!
 //! Nothing here sends input, reads other windows, or activates a window. The overlay windows are
-//! layered, click-through, topmost tool windows that are shown with `SW_SHOWNA`.
+//! layered, click-through, topmost tool windows that are shown with `SW_SHOWNA`. The one exception to
+//! click-through is the small close buttons (`Surface::new_button`): they take clicks but never
+//! activate (`WS_EX_NOACTIVATE`, `MA_NOACTIVATE`), and they act only on real device input. The
+//! pointer is followed for them by an observe-only low-level mouse hook on a thread of its own
+//! ([`PointerWatch`]), which never blocks or changes any input.
 
-use std::sync::OnceLock;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{COLORREF, CloseHandle, FILETIME, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -304,6 +310,14 @@ pub fn wake(hwnd: isize) {
 
 // ---------------------------------------------------------------- layered windows
 
+/// Counts windows brought on screen: a window shown after the close buttons lands above them, so they
+/// are lifted again when this changes.
+static SHOWN: AtomicU64 = AtomicU64::new(0);
+
+pub fn shown_count() -> u64 {
+    SHOWN.load(Ordering::Relaxed)
+}
+
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         // Belt and braces with WS_EX_TRANSPARENT: never be the target of a click or a hover.
@@ -332,6 +346,209 @@ fn register_class() -> bool {
     })
 }
 
+// ---------------------------------------------------------------- close buttons
+
+/// Starts with `SkyclimbOverlay` on purpose: the engine's own-window fence matches that prefix.
+const BUTTON_CLASS: PCWSTR = w!("SkyclimbOverlayButton");
+
+thread_local! {
+    /// Presses and releases on this thread's close buttons, from real input only, until the overlay
+    /// loop takes them.
+    static BUTTON_EVENTS: RefCell<Vec<crate::dismiss::ButtonEvent>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The close button presses since the last call (overlay thread only).
+pub fn take_button_events() -> Vec<crate::dismiss::ButtonEvent> {
+    BUTTON_EVENTS.with(|e| std::mem::take(&mut *e.borrow_mut()))
+}
+
+fn push_button_event(e: crate::dismiss::ButtonEvent) {
+    BUTTON_EVENTS.with(|v| v.borrow_mut().push(e));
+}
+
+/// The mouse message being handled came from a device, not from SendInput or a posted message, and
+/// does not carry skyclimb's injection signature. Must be called while handling the message.
+fn real_input() -> bool {
+    use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMO_HARDWARE, INPUT_MESSAGE_SOURCE};
+    use windows::Win32::UI::WindowsAndMessaging::GetMessageExtraInfo;
+    let mut src = INPUT_MESSAGE_SOURCE::default();
+    // SAFETY: fills a plain struct about the message this thread is handling.
+    let ok = unsafe { GetCurrentInputMessageSource(&mut src) }.is_ok();
+    // SAFETY: reads this thread's last input message's extra info.
+    let extra = unsafe { GetMessageExtraInfo() }.0 as usize;
+    crate::dismiss::real_click(ok && src.originId == IMO_HARDWARE, extra)
+}
+
+unsafe extern "system" fn button_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use crate::dismiss::ButtonEvent;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDC_HAND, LoadCursorW, SetCursor, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    };
+    let id = h.0 as isize;
+    match msg {
+        // Never activate: the app the user is in keeps focus and stays in front.
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            unsafe {
+                if let Ok(c) = LoadCursorW(None, IDC_HAND) {
+                    SetCursor(Some(c));
+                }
+            }
+            LRESULT(1)
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            // Injected presses (the agent's own clicks included) are swallowed and do nothing.
+            if real_input() {
+                push_button_event(ButtonEvent::Press(id));
+                unsafe {
+                    SetCapture(h);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP => {
+            if real_input() {
+                // Client coordinates, signed.
+                let (x, y) = ((lp.0 & 0xffff) as u16 as i16 as i32, ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32);
+                let mut rc = RECT::default();
+                let inside = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(h, &mut rc) }.is_ok()
+                    && x >= rc.left
+                    && x < rc.right
+                    && y >= rc.top
+                    && y < rc.bottom;
+                push_button_event(ButtonEvent::Release { hwnd: id, inside });
+            }
+            unsafe {
+                if GetCapture() == h {
+                    let _ = ReleaseCapture();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            push_button_event(ButtonEvent::Cancel(id));
+            LRESULT(0)
+        }
+        WM_DPICHANGED | WM_WAKE => LRESULT(0),
+        _ => unsafe { DefWindowProcW(h, msg, wp, lp) },
+    }
+}
+
+fn register_button_class() -> bool {
+    static REGISTERED: OnceLock<bool> = OnceLock::new();
+    *REGISTERED.get_or_init(|| unsafe {
+        let Ok(module) = GetModuleHandleW(PCWSTR::null()) else {
+            return false;
+        };
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(button_proc),
+            hInstance: module.into(),
+            lpszClassName: BUTTON_CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc) != 0
+    })
+}
+
+// ---------------------------------------------------------------- following the pointer
+
+/// Zones the pointer watch reports crossings of, and the window it wakes.
+static WATCH: Mutex<Option<(crate::dismiss::Zones, isize)>> = Mutex::new(None);
+
+/// An observe-only `WH_MOUSE_LL` hook on a thread of its own, installed while something can be
+/// dismissed. It never blocks or changes input (it always calls the next hook). Real pointer moves
+/// update the last position; the overlay thread is woken only when the pointer crosses into or out
+/// of a zone (near a group, over a button), so a still or far pointer costs the overlay nothing.
+/// Injected moves (`LLMHF_INJECTED`, skyclimb's signature) are ignored.
+pub struct PointerWatch {
+    tid: u32,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+unsafe extern "system" fn ll_mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, MSLLHOOKSTRUCT};
+    if code >= 0 && lp.0 != 0 {
+        // SAFETY: for HC_ACTION, lParam points to an MSLLHOOKSTRUCT for the duration of the call.
+        let info = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };
+        if !crate::dismiss::hook_injected(info.flags, info.dwExtraInfo)
+            // Never wait here: a busy lock skips one sample.
+            && let Ok(mut g) = WATCH.try_lock()
+            && let Some((zones, wake_hwnd)) = g.as_mut()
+            && zones.moved((info.pt.x, info.pt.y))
+        {
+            wake(*wake_hwnd);
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
+impl PointerWatch {
+    /// Install the hook; `wake_hwnd` is posted to when the pointer crosses a zone edge.
+    pub fn start(wake_hwnd: isize) -> Option<PointerWatch> {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL};
+        if let Ok(mut g) = WATCH.lock() {
+            *g = Some((crate::dismiss::Zones::default(), wake_hwnd));
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let join = std::thread::Builder::new()
+            .name("skyclimb-overlay-pointer".into())
+            .spawn(move || unsafe {
+                let module = GetModuleHandleW(PCWSTR::null()).ok();
+                let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse), module.map(|m| m.into()), 0);
+                let ok = hook.is_ok();
+                let _ = tx.send(ok.then(|| GetCurrentThreadId()));
+                let Ok(hook) = hook else { return };
+                let mut msg = MSG::default();
+                // WM_QUIT (from `Drop`) ends the loop.
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    DispatchMessageW(&msg);
+                }
+                let _ = UnhookWindowsHookEx(hook);
+            })
+            .ok()?;
+        match rx.recv() {
+            Ok(Some(tid)) => Some(PointerWatch { tid, join: Some(join) }),
+            _ => {
+                let _ = join.join();
+                None
+            }
+        }
+    }
+
+    /// Replace the zones; the pointer's place in them is worked out from its last position.
+    pub fn set_zones(&self, zones: Vec<crate::draw::IRect>) {
+        if let Ok(mut g) = WATCH.lock()
+            && let Some((z, _)) = g.as_mut()
+        {
+            z.set(zones);
+        }
+    }
+
+    /// The pointer's last real position, if it has moved since the watch started.
+    pub fn pos(&self) -> Option<(i32, i32)> {
+        WATCH.lock().ok().and_then(|g| g.as_ref().and_then(|(z, _)| z.pos))
+    }
+}
+
+impl Drop for PointerWatch {
+    fn drop(&mut self) {
+        use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+        use windows::Win32::UI::WindowsAndMessaging::WM_QUIT;
+        unsafe {
+            let _ = PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        if let Ok(mut g) = WATCH.lock() {
+            *g = None;
+        }
+    }
+}
+
 struct Dib {
     bmp: HBITMAP,
     old: HGDIOBJ,
@@ -352,10 +569,17 @@ pub struct Surface {
 
 /// A layered, click-through, no-activate, topmost tool window of the given class.
 fn overlay_window(class: PCWSTR) -> Result<HWND, String> {
+    styled_window(
+        class,
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+    )
+}
+
+fn styled_window(class: PCWSTR, ex: windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE) -> Result<HWND, String> {
     unsafe {
         let module = GetModuleHandleW(PCWSTR::null()).map_err(|e| format!("GetModuleHandleW: {e}"))?;
         CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            ex,
             class,
             w!("skyclimb overlay"),
             WS_POPUP,
@@ -401,11 +625,27 @@ impl Surface {
         Self::create(Some(HWND(hwnd as *mut _)))
     }
 
+    /// A close button: layered, topmost, never activated, and not click-through, so a click on it
+    /// stays with it instead of reaching the app below. Its fully transparent pixels still let clicks
+    /// through. Stacks just below `below` (the pointer). Its class starts with `SkyclimbOverlay`, so
+    /// the engine's fence treats it as skyclimb's own.
+    pub fn new_button(below: isize) -> Result<Surface, String> {
+        if !register_button_class() {
+            return Err("RegisterClassExW (button) failed".into());
+        }
+        let hwnd = styled_window(BUTTON_CLASS, WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)?;
+        Self::wrap(hwnd, Some(HWND(below as *mut _)))
+    }
+
     fn create(below: Option<HWND>) -> Result<Surface, String> {
         if !register_class() {
             return Err("RegisterClassExW failed".into());
         }
         let hwnd = overlay_window(CLASS)?;
+        Self::wrap(hwnd, below)
+    }
+
+    fn wrap(hwnd: HWND, below: Option<HWND>) -> Result<Surface, String> {
         unsafe {
             let dc = CreateCompatibleDC(None);
             if dc.is_invalid() {
@@ -500,6 +740,7 @@ impl Surface {
 
     fn ensure_shown(&mut self) {
         if !self.shown {
+            SHOWN.fetch_add(1, Ordering::Relaxed);
             // One call shows without activating and sets the z-order.
             unsafe {
                 let _ = SetWindowPos(

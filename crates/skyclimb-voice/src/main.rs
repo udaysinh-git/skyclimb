@@ -124,8 +124,8 @@ OPTIONS
   --approvals LEVEL      ask before risky steps: strict (always), ask (only the dangerous
                          ones, the default) or bypass (never); kept in the settings file
   --bypass               the same as --approvals bypass
-  --speak off|brief|full spoken replies (default brief: approvals, errors, Done after slow
-                         or invisible tasks, guide steps)
+  --speak off|brief|full spoken replies (default off; brief: approvals, errors, answers to
+                         questions, guide steps; full: every reply). Status is never spoken
   --speak-silent         speech goes to the device as silent buffers (tests)
   --barge-db X           level that counts as talking over our speech (default -32 dBFS)
   --type-hotkey SPEC     switch the pop-up box to typing (default Ctrl+Alt+T; 'none')
@@ -1076,7 +1076,8 @@ fn run() -> Result<(), String> {
             n => Some(std::time::Duration::from_secs(n)),
         },
         speak: match a.value("--speak") {
-            None => speech::Verbosity::Brief,
+            // Silent unless asked: the same default as the settings window's Replies.
+            None => speech::Verbosity::Off,
             Some(v) => speech::Verbosity::parse(&v).ok_or_else(|| format!("--speak: unknown value '{v}' (off, brief, full)"))?,
         },
         speak_silent: a.flag("--speak-silent"),

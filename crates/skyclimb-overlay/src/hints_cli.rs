@@ -65,6 +65,7 @@ pub fn command(ov: &Overlay, line: &str) -> Option<Value> {
             .unwrap_or(Color::Accent),
         ttl_ms: v.get("ttl_ms").and_then(Value::as_u64).map(|t| t as u32),
         delay_ms: None,
+        dismiss: Default::default(),
     };
     let res: Result<Value, String> = match cmd.as_str() {
         "hints" => tags_of(&v).and_then(|t| ov.hints(t, opts()).map_err(|e| e.to_string()).map(|id| json!({"id": id}))),

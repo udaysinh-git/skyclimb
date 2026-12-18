@@ -6,16 +6,18 @@
 //! Annotations share the same clock: they ask for frames only while they animate (see `annots`).
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::anim::{self, Glide};
 use crate::annots::Annots;
 use crate::raster::{self, OutlineGeom, PointerLayout, PointerStyle, Rgb, TextMask};
 use crate::sys::{self, FrameTimer, Surface};
-use crate::{AnnotId, AnnotInfo, AnnotOptions, Clear, Done, Geom, Kind, MAX_LABEL_CHARS, OverlayOptions, Rect, Shape, Speed, Target};
+use crate::{
+    AnnotId, AnnotInfo, AnnotOptions, Clear, Dismissed, Done, Geom, Kind, MAX_LABEL_CHARS, OverlayOptions, Rect, Shape, Speed, Target,
+};
 
 const FRAME: Duration = Duration::from_micros(16_667);
 /// Label text height in logical pixels.
@@ -90,6 +92,13 @@ pub enum Cmd {
     Visible(bool),
     Replay(AnnotId),
     Recolor(AnnotId, crate::Color),
+    /// Where the pop-up's bar is ("Clear all" goes above it).
+    Bar(Option<Rect>),
+    /// Remove a dismiss set as the user's cross would.
+    Dismiss {
+        set: String,
+        reply: SyncSender<usize>,
+    },
     Quit,
 }
 
@@ -107,6 +116,8 @@ pub struct Shared {
     pub next_id: AtomicU64,
     /// The accent colour, `0xRRGGBB`.
     pub accent: AtomicU64,
+    /// Where dismissals go (see `Overlay::on_dismiss`).
+    pub dismissed: Mutex<Option<Sender<Dismissed>>>,
 }
 
 struct Queued {
@@ -345,6 +356,11 @@ impl Engine {
             Cmd::Visible(on) => self.annots.set_visible(on),
             Cmd::Replay(id) => self.annots.replay(id),
             Cmd::Recolor(id, c) => self.annots.recolor(id, c),
+            Cmd::Bar(bar) => self.annots.set_bar(bar),
+            Cmd::Dismiss { set, reply } => {
+                let _ = reply.try_send(self.annots.dismiss_set(&set, Instant::now()));
+                self.send_dismissed();
+            }
             Cmd::Quit => {}
         }
     }
@@ -539,8 +555,14 @@ impl Engine {
 
         self.step_outline(now);
         self.draw_pointer(pulse);
+        // Presses on the close buttons, from real input only (see `sys::button_proc`).
+        let presses = sys::take_button_events();
+        if !presses.is_empty() {
+            self.annots.buttons(&presses, now);
+        }
         let before = self.annots.frames;
         self.annots.step(now);
+        self.send_dismissed();
         if self.annots.frames != before {
             self.shared.annot_frames.fetch_add(1, Ordering::Relaxed);
         }
@@ -561,6 +583,21 @@ impl Engine {
                 }
             }
             let _ = f.reply.try_send(f.done);
+        }
+    }
+
+    /// Hand what the user dismissed to the host's callback thread.
+    fn send_dismissed(&mut self) {
+        let out = self.annots.take_dismissed();
+        if out.is_empty() {
+            return;
+        }
+        if let Ok(g) = self.shared.dismissed.lock()
+            && let Some(tx) = g.as_ref()
+        {
+            for d in out {
+                let _ = tx.send(d);
+            }
         }
     }
 
