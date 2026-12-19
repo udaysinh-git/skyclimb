@@ -2,6 +2,8 @@
 
 # skyclimb
 
+Questions, bug reports and updates: [join the Discord](https://discord.gg/cjvYYgmzjf).
+
 skyclimb lets you drive Windows with your voice. Start it and talk: "put Excel on the left", "show numbers", "click 7", "dictate", "set the subject to quarterly report and export it as a PDF", "show me how to export this". Simple commands run at once on your machine; everything else goes to an agent that works in your apps or walks you through the steps with marks drawn on screen. Nothing has to be pressed. The bar, the tray icon and the hotkeys are there when you would rather click or type.
 
 It also works where there are no controls to read. The agent can take a picture of a window and act on it, draw a circle or a path with the mouse, edit text at an exact character, and arm small rules that run on your machine many times a second, fast enough to play Chrome's dinosaur game.
