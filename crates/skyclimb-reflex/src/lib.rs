@@ -31,9 +31,11 @@ pub mod value;
 pub mod voice;
 
 pub use act::{Act, ActError, Actuator, FieldHooks, FieldTarget, Focus, InjectorActuator, NoHooks};
-pub use program::{End, Limits, Summary, UserPolicy};
+pub use program::{End, Limits, Native, NativeOut, Summary, UserPolicy};
 pub use runtime::{Armed, Core, Hooks, Poke, Runtime, Select};
-pub use sense::{Caps, Element, FeedSensors, Pixels, Scene, SceneFeed, SceneSensors, Scope, ScopeState, Sensors, Sprite, WinKey, Window};
+pub use sense::{
+    Caps, Element, FeedSensors, Pixels, RegionFrame, Scene, SceneFeed, SceneSensors, Scope, ScopeState, Sensors, Sprite, WinKey, Window,
+};
 pub use value::{Frame, Rect, Thing, Value};
 
 #[cfg(test)]

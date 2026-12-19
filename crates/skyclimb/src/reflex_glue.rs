@@ -355,6 +355,9 @@ impl<S: skyclimb_reflex::sense::Sensors> skyclimb_reflex::sense::Sensors for Sta
     fn clock(&mut self) -> (u32, u32, u32) {
         self.0.clock()
     }
+    fn frame(&mut self, s: &Scope, r: Rect) -> Option<skyclimb_reflex::sense::RegionFrame> {
+        self.0.frame(s, r)
+    }
 }
 
 /// An actuator that records, for each action, the time from the frame it was decided on to the
@@ -364,6 +367,14 @@ struct Timed<A>(A);
 impl<A: skyclimb_reflex::act::Actuator> skyclimb_reflex::act::Actuator for Timed<A> {
     fn act(&mut self, scope: &Scope, a: &skyclimb_reflex::act::Act) -> Result<(), skyclimb_reflex::act::ActError> {
         let r = self.0.act(scope, a);
+        if r.is_ok()
+            && matches!(
+                a,
+                skyclimb_reflex::act::Act::Down(_) | skyclimb_reflex::act::Act::Up(_) | skyclimb_reflex::act::Act::Press { .. }
+            )
+        {
+            crate::runner::key_event(&a.short());
+        }
         if r.is_ok()
             && let Ok(mut t) = TIMING.lock()
             && let Some(at) = t.tick_at
@@ -413,6 +424,8 @@ pub fn latency_line() -> Option<String> {
 
 /// Windows with an armed program, for the feeder's UI Automation re-reads.
 static ARMED: std::sync::Mutex<Vec<Hwnd>> = std::sync::Mutex::new(Vec::new());
+/// Armed windows whose programs read pixels only (the runner): never re-read through UIA.
+static NO_UIA: std::sync::Mutex<Vec<Hwnd>> = std::sync::Mutex::new(Vec::new());
 
 pub fn get() -> Option<&'static Arc<Reflex>> {
     REFLEX.get()
@@ -548,8 +561,17 @@ pub fn command(value: &str, scope: impl FnOnce() -> Result<(Scope, Hwnd), String
     // `runner ...`: a runner game (Chrome's dinosaur): the engine finds it and writes the rule.
     if let Some(args) = value.trim().strip_prefix("runner") {
         let (s, h) = scope()?;
-        let prog = runner_program(h, args)?;
-        let mut out = r.rt.arm(&prog, s).map(|a| a.line)?;
+        find_runner_in(h)?;
+        let geo = RUNNER_GEO.lock().ok().and_then(|g| *g).ok_or("no runner found")?;
+        let live = crate::screen::live().ok_or("the runner needs the screen store (SKYCLIMB_PERCEIVE is off)")?;
+        let restart = args.split_whitespace().any(|w| w == "restart");
+        let life = args.split_whitespace().skip_while(|w| *w != "for").nth(1).unwrap_or("10m");
+        // It starts a game that is not running and then finds the game again.
+        let player = crate::runner::play::Player::new(geo, restart, move || live.now_us())
+            .starting(move || find_runner_in(h).ok().and_then(|_| RUNNER_GEO.lock().ok().and_then(|g| *g)));
+        let mut out =
+            r.rt.arm_native(&format!("program dino for {life} rate 40"), s, Box::new(player))
+                .map(|a| a.line)?;
         if let Ok(g) = RUNNER_AT.lock()
             && let Some((d, sc, tl)) = *g
         {
@@ -560,11 +582,28 @@ pub fn command(value: &str, scope: impl FnOnce() -> Result<(Scope, Hwnd), String
                 d[2] - d[0],
                 d[3] - d[1]
             ));
+            if let Ok(g) = RUNNER_GEO.lock()
+                && let Some(g) = *g
+            {
+                out.push_str(&format!(" (canvas read {:?})", g.canvas));
+            }
         }
         if let Ok(mut a) = ARMED.lock()
             && !a.contains(&h)
         {
             a.push(h);
+        }
+        // The runner reads pixels only: no UI Automation re-reads of that window (reading a
+        // browser's accessibility tree every 150 ms stalls its rendering).
+        if let Ok(mut n) = NO_UIA.lock()
+            && !n.contains(&h)
+        {
+            n.push(h);
+        }
+        if let Ok(g) = RUNNER_GEO.lock()
+            && let Some(geo) = *g
+        {
+            crate::runner::start_recorder(geo, || get().is_some_and(|r| r.rt.running() > 0));
         }
         return Ok(out);
     }
@@ -605,6 +644,9 @@ fn feeder(r: Arc<Reflex>, engine: Arc<std::sync::Mutex<crate::act::Engine>>, act
             if let Ok(mut a) = ARMED.lock() {
                 a.clear();
             }
+            if let Ok(mut a) = NO_UIA.lock() {
+                a.clear();
+            }
             // A scene now and then while idle, so a program being armed sees what can be sensed.
             if idle_pub.elapsed().as_millis() >= 250 {
                 idle_pub = Instant::now();
@@ -619,8 +661,9 @@ fn feeder(r: Arc<Reflex>, engine: Arc<std::sync::Mutex<crate::act::Engine>>, act
         }
         if last_read.elapsed().as_millis() >= 150 {
             last_read = Instant::now();
+            let skip: Vec<Hwnd> = NO_UIA.lock().map(|a| a.clone()).unwrap_or_default();
             let wins: Vec<Hwnd> = ARMED.lock().map(|a| a.clone()).unwrap_or_default();
-            for h in wins {
+            for h in wins.into_iter().filter(|h| !skip.contains(h)) {
                 refresh(&engine, h);
             }
         }
@@ -709,6 +752,8 @@ pub struct Runner {
     /// Colour tolerance for "stands out from the background": half the T-rex's contrast (the
     /// dark theme draws #535353 on #202124, only ~50 apart; the light one ~160).
     pub tol: u32,
+    /// The ground line's first and last column (picture pixels): the canvas's width.
+    pub line: [i32; 2],
 }
 
 /// Finds the ground line (the row with the most pixels that stand out) and, standing on it, the
@@ -744,34 +789,13 @@ pub fn find_runner(w: i32, h: i32, px: &[u8]) -> Option<Runner> {
         }
     }
     rows.sort_by_key(|&(l, y)| (std::cmp::Reverse(l), y));
-    if std::env::var_os("SKYCLIMB_RUNNER_DEBUG").is_some() {
-        eprintln!(
-            "runner: {w}x{h} bg #{bg:06x}, {} rows: {:?}",
-            rows.len(),
-            rows.iter().filter(|r| r.0 < w).take(12).collect::<Vec<_>>()
-        );
-        // A coarse map of where ink is (one character per 25x20 pixels).
-        for cy in 0..h / 20 {
-            let line: String = (0..w / 25)
-                .map(|cx| {
-                    let n = (0..20)
-                        .flat_map(|dy| (0..25).map(move |dx| (cx * 25 + dx, cy * 20 + dy)))
-                        .filter(|&(x, y)| ink(x, y))
-                        .count();
-                    match n {
-                        0 => '.',
-                        1..=50 => ':',
-                        51..=250 => '+',
-                        _ => '#',
-                    }
-                })
-                .collect();
-            eprintln!("runner map {line}");
-        }
-    }
-    let mut found = rows
-        .iter()
-        .find_map(|&(len, g)| dino_on(w, g, starts.get(&g).copied().unwrap_or(0), len, &ink))?;
+    let mut found = rows.iter().find_map(|&(len, g)| {
+        let start = starts.get(&g).copied().unwrap_or(0);
+        dino_on(w, g, start, len, &ink).map(|mut f| {
+            f.line = [start, start + len];
+            f
+        })
+    })?;
     // The T-rex's contrast: the farthest colour from the background inside its box.
     let [l, t, r, b] = found.dino;
     let diff = |c: u32| {
@@ -835,6 +859,7 @@ fn dino_on(w: i32, g: i32, start: i32, len: i32, ink: &dyn Fn(i32, i32) -> bool)
                 dino: [l, t, r + 1, b + 1],
                 scale: height as f64 / 47.0,
                 tol: 0,
+                line: [0, w],
             });
         }
         // Not the T-rex (a window border, a label, a cactus ahead): look further right.
@@ -843,113 +868,10 @@ fn dino_on(w: i32, g: i32, start: i32, len: i32, ink: &dyn Fn(i32, i32) -> bool)
     None
 }
 
-/// The runner rule for a T-rex at `d` (screen pixels) and `s` screen pixels per game pixel: what
-/// stands out from the background in a low row ahead (cacti, low birds) is jumped, held while it
-/// is close; a bird at head height alone is ducked under. Distances grow with measured speed.
-pub fn runner_rule(d: [i32; 4], s: f64, tol: u32, life: &str, restart: bool) -> String {
-    let px = |v: f64| (v * s).round() as i32;
-    // The T-rex is 44 game pixels wide; the seen box can stop short at a gap between its legs.
-    let d = [d[0], d[1], d[2].max(d[0] + px(44.0)), d[3]];
-    let front = d[2] - px(8.0);
-    let x1 = d[2] + px(18.0);
-    let w = px(500.0);
-    let bottom = d[3];
-    let v0 = px(360.0);
-    let m = (6.0 * s * s).round().max(4.0) as i32;
-    // air: the T-rex in the air (ink above a standing T-rex's head, over its body). feet:
-    // anything at foot level from behind the T-rex to just ahead of it. Once in the air with
-    // nothing under or just ahead, Down drops it fast (the game's speed drop), so it is back on the
-    // ground in time for a close next obstacle at top speed. over: the "GAME OVER" letters, in a
-    // band above where any obstacle flies (pixels only: no reading needed); every play rule waits
-    // while it shows, so a frozen screen does not keep pressing.
-    let (gx, gy) = (d[0] - px(50.0), bottom - px(140.0));
-    let mut p = format!(
-        "program dino for {life} rate 40\n\
-         var start = 0\n\
-         let o = blob(bg {tol} in {x1},{yl},{w},{hl} leftmost min {m})\n\
-         let p = blob(bg {tol} in {x1},{yh},{w},{hh} leftmost min {m})\n\
-         let air = blob(bg {tol} in {tx},{ty},{tw},{th} min {m})\n\
-         let feet = blob(bg {tol} in {ux},{uy},{uw},{uh} min {m})\n\
-         let near = blob(bg {tol} in {x1},{yl},{nw},{hl} leftmost min {m})\n\
-         let over = blob(bg {tol} in {ox},{oy},{ow},{oh} min 4)\n\
-         when o and not over and not air and o.left < {front} + 0.16 * min(max(abs(o.vx), 0.85 * {est}), 1.2 * {est}) do hold space for 150ms every 250ms\n\
-         when t - start > 38 and p and not o and not over and abs(p.vx) > {vb} and p.left < {front} + 0.16 * max(abs(p.vx), {v0}) do hold down for 550ms every 600ms\n\
-         when t - start > 50 and air and not feet and not over and not (near and near.left < {front} + 0.18 * max(abs(near.vx), {v0})) do hold down\n\
-         after 300ms do press space",
-        yl = bottom - px(22.0),
-        hl = px(18.0),
-        yh = bottom - px(44.0),
-        hh = px(16.0),
-        tx = d[0] + px(6.0),
-        ty = bottom - px(140.0),
-        tw = (d[2] - d[0] - px(12.0)).max(4),
-        // Up to 7 game pixels above a standing head: a drawn T-rex is not exactly 47 tall.
-        th = px(84.0),
-        ux = d[0] - px(10.0),
-        uy = bottom - px(12.0),
-        uw = d[2] - d[0] + px(30.0),
-        uh = px(10.0),
-        nw = px(160.0),
-        // Birds come from speed 8.5 (less 0.8 for the slow ones): anything slower is not one.
-        vb = px(7.5 * 60.0),
-        // The game's speed from how long this game has run (6 at the start, +0.06 a second, to
-        // 13), in screen pixels a second: a check on a measured speed that can jump.
-        est = format!("{} * min(13, 6 + 0.06 * (t - start))", 60.0 * s),
-        ox = gx + px(215.0),
-        oy = gy + px(42.0),
-        ow = px(170.0),
-        oh = px(6.0),
-    );
-    let score = format!("text({},{},{},{})", gx + px(480.0), gy, px(120.0), px(25.0));
-    // Tuning on a real page: jumps without the in-the-air check.
-    if std::env::var_os("SKYCLIMB_RUNNER_NOAIR").is_some() {
-        p = p.replace("when o and not over and not air and", "when o and not over and");
-    }
-    // Tuning on a real page: hold Space this long for a jump.
-    if let Ok(v) = std::env::var("SKYCLIMB_RUNNER_HOLD") {
-        p = p.replace("hold space for 150ms", &format!("hold space for {}ms", v.trim()));
-    }
-    // Tuning on a real page: without the speed drop.
-    if std::env::var_os("SKYCLIMB_RUNNER_NODROP").is_some() {
-        p = p
-            .lines()
-            .filter(|l| !l.starts_with("when t - start > 50 and air"))
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-    // A trace of what the rules saw when they acted, for tuning on a real page.
-    if std::env::var_os("SKYCLIMB_RUNNER_TRACE").is_some() {
-        p = p
-            .replace("var start = 0", "var start = 0\nvar jd = 0\nvar jv = 0\nvar jw = 0\nvar jt = 0\nvar jd2 = 0\nvar jt2 = 0")
-            .replace(
-                "do hold space for 150ms every 250ms",
-                &format!("do set jd2 = jd, set jt2 = jt, set jd = o.left - {front}, set jv = o.vx, set jw = o.w, set jt = t - start, hold space for 150ms every 250ms"),
-            )
-
-            .replace("do hold down for 550ms every 600ms", "do hold down for 550ms, note 'K {p.left} {p.vx}' every 600ms")
-;
-    }
-    // How long each game lasted: the score follows from it (the game's speed rises by a set
-    // amount a frame), when the score's pixel font does not read.
-    if restart {
-        p.push_str(&format!(
-            "\non over do note 'game over after {{t - start}} s, score {{{score}}}', wait 1300ms, press space, set start = t\n\
-             when over do press space every 2500ms"
-        ));
-    } else {
-        p.push_str(&format!("\non over do wake 'game over after {{t - start}} s, score {{{score}}}'"));
-    }
-    if std::env::var_os("SKYCLIMB_RUNNER_TRACE").is_some() {
-        p = p.replace(
-            "note 'game over after {t - start} s",
-            "note 'game over after {t - start} s, last jumps at {jt2} s gap {jd2}, at {jt} s gap {jd} vx {jv} w {jw}",
-        );
-    }
-    p
-}
-
 /// The last runner found: the T-rex's box (screen) and the scale, for the arm reply.
 static RUNNER_AT: std::sync::Mutex<Option<([i32; 4], f64, u32)>> = std::sync::Mutex::new(None);
+/// The last runner's canvas, for the recorder.
+pub static RUNNER_GEO: std::sync::Mutex<Option<crate::runner::Geo>> = std::sync::Mutex::new(None);
 
 /// The pixels of screen rect `r` as the display shows them: from the screen store's own capture
 /// (desktop duplication, which has GPU overlays such as Chrome's canvas; a GDI copy of the screen
@@ -982,22 +904,12 @@ fn screen_pixels(r: [i32; 4]) -> Result<crate::png::Bitmap, String> {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
-    if std::env::var_os("SKYCLIMB_RUNNER_DEBUG").is_some() {
-        eprintln!("runner: GDI copy (no store frame)");
-    }
     crate::sys::capture::screen(r)
 }
 
-/// `runner [restart] [for DUR]`: finds the game in window `h` (its own picture, nothing on top of
-/// it) and gives the rule.
-pub fn runner_program(h: Hwnd, args: &str) -> Result<String, String> {
-    let restart = args.split_whitespace().any(|w| w == "restart");
-    let life = args
-        .split_whitespace()
-        .skip_while(|w| *w != "for")
-        .nth(1)
-        .unwrap_or("10m")
-        .to_string();
+/// Finds the runner game in window `h` (its own picture, nothing on top of it) and keeps where
+/// it is for the player (`RUNNER_AT`, `RUNNER_GEO`).
+fn find_runner_in(h: Hwnd) -> Result<(), String> {
     // A window just shown may not have drawn yet: a few tries.
     // A box seen in two pictures (not necessarily in a row: a page in its start animation, or a
     // window picture that is briefly stale, can show another layout in between).
@@ -1008,9 +920,6 @@ pub fn runner_program(h: Hwnd, args: &str) -> Result<String, String> {
         let r = win32::window_rect(h).ok_or("that window has no rect")?;
         let bmp = screen_pixels(r)?;
         if let Some(f) = find_runner(bmp.w as i32, bmp.h as i32, &bmp.px) {
-            if std::env::var_os("SKYCLIMB_RUNNER_DEBUG").is_some() {
-                eprintln!("runner: saw {:?}", f.dino);
-            }
             if seen
                 .iter()
                 .any(|g| f.dino.iter().zip(g.dino.iter()).all(|(a, b)| (a - b).abs() <= 3))
@@ -1023,38 +932,6 @@ pub fn runner_program(h: Hwnd, args: &str) -> Result<String, String> {
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
     let (r, found) = found_at.ok_or("no runner game found in that window: the T-rex standing on a ground line")?;
-    if std::env::var_os("SKYCLIMB_RUNNER_DEBUG").is_some() {
-        // The game area, 3x3 pixels a character, for tuning on a real page.
-        let (_, bmp) = crate::sys::capture::window(h)?;
-        let (w, hh) = (bmp.w as i32, bmp.h as i32);
-        let at = |x: i32, y: i32| -> u32 {
-            let i = ((y * w + x) * 4) as usize;
-            (bmp.px[i + 2] as u32) << 16 | (bmp.px[i + 1] as u32) << 8 | bmp.px[i] as u32
-        };
-        let bg = at(2, hh - 3);
-        let [l, t, _, b] = found.dino;
-        eprintln!("runner box {:?} bg #{bg:06x} tol {}", found.dino, found.tol);
-        let my = (found.dino[1] + found.dino[3]) / 2;
-        let row: Vec<String> = ((found.dino[0] - 4)..(found.dino[2] + 4))
-            .step_by(2)
-            .map(|x| format!("{:06x}", at(x, my)))
-            .collect();
-        eprintln!("runner row {my}: {}", row.join(" "));
-        for y in ((b - 150).max(0)..(b + 60).min(hh)).step_by(3) {
-            let line: String = ((l - 60).max(0)..(l + 600).min(w))
-                .step_by(3)
-                .map(|x| {
-                    if skyclimb_reflex::sense::color_near(at(x, y), bg, found.tol) {
-                        '.'
-                    } else {
-                        '#'
-                    }
-                })
-                .collect();
-            eprintln!("runner fine {y:4} {line}");
-        }
-        let _ = t;
-    }
     let d = [
         found.dino[0] + r[0],
         found.dino[1] + r[1],
@@ -1062,7 +939,19 @@ pub fn runner_program(h: Hwnd, args: &str) -> Result<String, String> {
         found.dino[3] + r[1],
     ];
     RUNNER_AT.lock().map(|mut g| *g = Some((d, found.scale, found.tol))).ok();
-    Ok(runner_rule(d, found.scale, found.tol, &life, restart))
+    RUNNER_GEO
+        .lock()
+        .map(|mut g| {
+            *g = Some(crate::runner::Geo::new(
+                d,
+                found.scale,
+                found.tol,
+                r,
+                [found.line[0] + r[0], found.line[1] + r[0]],
+            ))
+        })
+        .ok();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1107,8 +996,5 @@ mod runner_tests {
         assert!((r.scale - 46.0 / 47.0).abs() < 0.05);
         // #535353 on #f7f7f7: contrast 164, half of it capped at 80.
         assert_eq!(r.tol, 80);
-        let p = runner_rule([1000, 500, 1044, 547], 1.0, 60, "3m", true);
-        assert!(p.contains("blob(bg 60 in 1062,525,500,18"), "{p}");
-        assert!(skyclimb_reflex::lang::parse(&p).is_ok(), "{p}");
     }
 }

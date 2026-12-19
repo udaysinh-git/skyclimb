@@ -99,6 +99,31 @@ pub enum PauseWhy {
     NotFront,
 }
 
+/// A program body written in Rust instead of rules (a game player that reads whole frames). It
+/// runs inside a [`Program`], so the program's limits hold for it: its life, the rate cap, the
+/// pause while the window is not in front or the user uses it, STOP, the end report.
+pub trait Native: Send {
+    /// One evaluation. `held`: the keys this program holds down now (released on a pause).
+    fn tick(&mut self, s: &mut dyn Sensors, scope: &Scope, held: &[String]) -> NativeOut;
+    /// Lines for the end report's "Last:" part.
+    fn values(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// A word for the status line (after "N fired").
+    fn status(&self) -> String {
+        String::new()
+    }
+}
+
+/// What a native body wants done on this tick.
+#[derive(Clone, Debug, Default)]
+pub struct NativeOut {
+    pub acts: Vec<Act>,
+    pub notes: Vec<String>,
+    /// End the program and tell the model this.
+    pub wake: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct RuleState {
     fired: u32,
@@ -250,6 +275,7 @@ pub struct Program {
     /// Time each fire's actions went out (for latency measurements).
     pub fire_log: Vec<(u64, usize)>,
     pub log_fires: bool,
+    native: Option<Box<dyn Native>>,
 }
 
 /// Evaluation context for one tick of one program.
@@ -338,7 +364,18 @@ impl Program {
             shown: vec![None; n],
             fire_log: Vec::new(),
             log_fires: false,
+            native: None,
         })
+    }
+
+    /// Makes `n` the program's body (the rules, if any, still run first). It sends input.
+    pub fn set_native(&mut self, n: Box<dyn Native>) {
+        self.native = Some(n);
+        self.needs_input = true;
+    }
+
+    pub fn is_native(&self) -> bool {
+        self.native.is_some()
     }
 
     /// Initial `var` values and arm-time checks (needs the sensors).
@@ -442,6 +479,7 @@ impl Program {
                 .iter()
                 .zip(&self.shown)
                 .filter_map(|(s, v)| v.as_ref().map(|v| (s.name.clone(), v.brief())))
+                .chain(self.native.as_ref().map(|n| n.values()).unwrap_or_default())
                 .collect(),
             stats: self.stats.clone(),
             notes: self.notes.clone(),
@@ -453,6 +491,12 @@ impl Program {
         let fired: u32 = self.rules.iter().map(|r| r.fired).sum();
         let left = (self.armed_us + self.life_us).saturating_sub(now) / 1_000_000;
         let mut s = format!("r{} {}: {fired} fired, {}:{:02} left", self.id, self.name, left / 60, left % 60);
+        if let Some(n) = &self.native {
+            let w = n.status();
+            if !w.is_empty() {
+                s = format!("r{} {}: {w}, {}:{:02} left", self.id, self.name, left / 60, left % 60);
+            }
+        }
         match self.pause {
             Some((PauseWhy::User, _)) => s.push_str(", paused while you use it"),
             Some((PauseWhy::NotFront, _)) => s.push_str(&format!(", paused: {} not in front", self.scope.label)),
@@ -481,6 +525,12 @@ impl Program {
                     .collect();
                 for (_, keys) in held {
                     for k in keys {
+                        let _ = act.act(&self.scope, &Act::Up(k));
+                    }
+                }
+                // A native body's keys too: it sees them gone in `held` when it runs again.
+                if self.native.is_some() {
+                    for k in std::mem::take(&mut self.down) {
                         let _ = act.act(&self.scope, &Act::Up(k));
                     }
                 }
@@ -542,7 +592,10 @@ impl Program {
             Ok(()) => {}
             Err(e) => self.finish(End::Error(e), now, act),
         }
-        if self.end.is_none() && self.pending.is_empty() && self.rules.iter().all(|r| r.retired.is_some()) {
+        if self.end.is_none() && self.native.is_some() {
+            self.run_native(now, s, act);
+        }
+        if self.end.is_none() && self.native.is_none() && self.pending.is_empty() && self.rules.iter().all(|r| r.retired.is_some()) {
             self.finish(End::Done(None), now, act);
         }
         // Keep the slots' last values for the report.
@@ -664,6 +717,57 @@ impl Program {
             }
         }
         Ok(())
+    }
+
+    fn run_native(&mut self, now: u64, s: &mut dyn Sensors, act: &mut dyn Actuator) {
+        let Some(mut n) = self.native.take() else { return };
+        let out = n.tick(s, &self.scope, &self.down);
+        self.native = Some(n);
+        for t in out.notes {
+            if self.notes.len() < 20 {
+                self.notes.push(clip(&t, 200));
+            }
+        }
+        while self.recent.front().is_some_and(|t| *t + 1_000_000 <= now) {
+            self.recent.pop_front();
+        }
+        for a in out.acts {
+            // Releases always go out; anything else counts against the rate cap.
+            let up = matches!(a, Act::Up(_));
+            if !up && self.recent.len() >= self.rate as usize {
+                self.stats.capped += 1;
+                continue;
+            }
+            match act.act(&self.scope, &a) {
+                Ok(()) => {
+                    if !up {
+                        self.recent.push_back(now);
+                    }
+                    self.stats.actions += 1;
+                    match &a {
+                        Act::Down(c) => {
+                            if !self.down.contains(c) {
+                                self.down.push(c.clone());
+                            }
+                        }
+                        Act::Up(c) => self.down.retain(|d| d != c),
+                        _ => {}
+                    }
+                }
+                Err(ActError::Stopped) => {
+                    self.finish(End::Stopped, now, act);
+                    return;
+                }
+                Err(ActError::Busy(_)) => {
+                    self.pause_for(PauseWhy::User, now, act);
+                    return;
+                }
+                Err(ActError::Refused(_)) => self.stats.refused += 1,
+            }
+        }
+        if let Some(w) = out.wake {
+            self.finish(End::Woke(w), now, act);
+        }
     }
 
     fn retire(&mut self, i: usize, why: &'static str, act: &mut dyn Actuator) {

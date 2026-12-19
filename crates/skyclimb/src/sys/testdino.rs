@@ -2,15 +2,18 @@
 //! `SKYCLIMB_TEST_DINO=1` as "skyclimb test dino". Same geometry, speeds and rules as Chromium's
 //! `offline.js` (600x150 canvas at `SKYCLIMB_TEST_DINO_SCALE`, default 1; T-rex 44x47 at x 50,
 //! ducking 59x25; cacti 17x35 and 25x50 in groups of up to three; pterodactyls 46x40 at y 100, 75
-//! or 50 from speed 8.5; speed 6 rising by 0.001 a frame to 13; gaps `width * speed + minGap * 0.6`
-//! up to 1.5 times that; jump velocity -10 - speed / 10, gravity 0.6, max jump height 30, a held
-//! key keeps rising, Down while jumping drops; colours invert for 12 s every 700 points). Driven
+//! or 50 from speed 8.5; speed 6 rising by 0.001 a drawn frame to 13; gaps `width * speed + minGap * 0.6`
+//! up to 1.5 times that; jump velocity -10 - speed / 10, gravity 0.6, max jump height 30, letting
+//! go above the minimum height ends the rise, Down while jumping drops and a drop that lands
+//! ducks until Down is let go, the T-rex moves whole pixels per update; colours invert for 12 s
+//! every 700 points). Driven
 //! by elapsed time, painted double-buffered about 64 times a second.
 //!
 //! Space or Up jumps, Down ducks; after a crash, Space restarts after 1.2 s. `Results` (a read-only
 //! edit) says `score S | best B | crashes C | top N s | speed X | night 0|1 | jumps J | ducks D`,
 //! where `top` is the longest stretch survived at top speed. Environment: `SKYCLIMB_TEST_DINO_SEED`
-//! (obstacles), `SKYCLIMB_TEST_DINO_SPEED` (starting speed, 6 to 13).
+//! (obstacles), `SKYCLIMB_TEST_DINO_SPEED` (starting speed, 6 to 13), `SKYCLIMB_TEST_DINO_HZ`
+//! (the display rate whose frames the speed rises by, default 60).
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -63,6 +66,7 @@ struct Game {
     scale: i32,
     start_speed: f64,
     speed: f64,
+    hz: f64,
     distance: f64,
     y: f64,
     vy: f64,
@@ -106,6 +110,10 @@ impl Game {
             scale,
             start_speed,
             speed: start_speed,
+            hz: std::env::var("SKYCLIMB_TEST_DINO_HZ")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60.0),
             distance: 0.0,
             y: GROUND_Y,
             vy: 0.0,
@@ -225,18 +233,25 @@ impl Game {
         // The T-rex.
         if self.jumping {
             let v = if self.speed_drop { self.vy * 3.0 } else { self.vy };
-            self.y += v * frames;
+            // Whole pixels per update, as Chrome moves it: near the top the move rounds to 0
+            // and the T-rex hangs there for a few updates.
+            self.y += (v * frames).round();
             self.vy += 0.6 * frames;
             if self.y < GROUND_Y - 30.0 || self.speed_drop {
                 self.reached_min = true;
             }
             // Released after the minimum height, or the maximum height reached: fall.
-            if (self.reached_min && !self.jump_held) || self.y < 30.0 {
+            // At the maximum height the rise slows to the drop speed (Chrome's endJump).
+            if self.y < 30.0 || self.speed_drop {
                 self.vy = self.vy.max(-5.0);
             }
             if self.y >= GROUND_Y {
                 self.y = GROUND_Y;
                 self.jumping = false;
+                // Chrome turns a fast drop that lands into a duck, until Down is let go.
+                if self.speed_drop {
+                    self.ducking = true;
+                }
                 self.speed_drop = false;
                 self.vy = 0.0;
             }
@@ -286,7 +301,9 @@ impl Game {
         // Speed, distance, night mode, time at top speed.
         self.distance += self.speed * frames;
         if self.speed < 13.0 {
-            self.speed = (self.speed + 0.001 * frames).min(13.0);
+            // Chrome adds 0.001 on every drawn frame: on a 240 Hz display four times as fast as
+            // at 60 Hz. `SKYCLIMB_TEST_DINO_HZ` (default 60) sets the display rate copied.
+            self.speed = (self.speed + 0.001 * frames * self.hz / 60.0).min(13.0);
         }
         if self.speed >= 12.99 {
             let t = *self.top_since.get_or_insert(now);
@@ -367,7 +384,13 @@ impl Game {
                     self.gaps.push(if gap == f64::MAX { -999 } else { gap as i32 });
                 }
             }
-            (0x20 | 0x26, false) => self.jump_held = false,
+            // Chrome ends a jump early only when Space is let go above the minimum height.
+            (0x20 | 0x26, false) => {
+                self.jump_held = false;
+                if self.jumping && self.reached_min {
+                    self.vy = self.vy.max(-5.0);
+                }
+            }
             (0x28, true) => {
                 if self.jumping {
                     self.speed_drop = true;

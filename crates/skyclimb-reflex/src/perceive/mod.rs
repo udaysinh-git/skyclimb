@@ -407,6 +407,24 @@ impl Sensors for StoreSensors {
         Some(px.as_ref().clone())
     }
 
+    fn frame(&mut self, _s: &Scope, r: Rect) -> Option<crate::sense::RegionFrame> {
+        let w = self.region(r).clone();
+        w.want(true, None);
+        let fe = w.features()?;
+        let px = fe.pixels.clone()?;
+        if px.len() != (fe.rect.w * fe.rect.h) as usize {
+            return None;
+        }
+        self.frame_us = self.frame_us.max(self.clock.to_runtime(fe.capture_us));
+        Some(crate::sense::RegionFrame {
+            px,
+            w: fe.rect.w,
+            h: fe.rect.h,
+            capture_us: fe.capture_us,
+            changes: fe.changes,
+        })
+    }
+
     fn pointer(&mut self) -> Option<(i32, i32)> {
         self.engine.pointer.as_mut().and_then(|f| f())
     }

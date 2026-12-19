@@ -58,7 +58,7 @@ fn one(exe: &Path, seed: u64, secs: u64) -> Result<(f64, String), String> {
         )
         .env(
             "SKYCLIMB_TEST_DINO_SPEED",
-            std::env::var("SKYCLIMB_DINO_SPEED").unwrap_or_else(|_| "6".into()),
+            std::env::var("SKYCLIMB_DINO_SPEED").unwrap_or_else(|_| "13".into()),
         )
         .spawn()
         .map_err(|e| format!("spawn test-window: {e}"))?;
@@ -171,12 +171,6 @@ pub fn run_chrome(exe: &Path) -> Result<(), String> {
             return Err(format!("address bar: {}", t.lines().next().unwrap_or_default()));
         }
         thread::sleep(Duration::from_millis(1500));
-        if std::env::var_os("SKYCLIMB_RUNNER_DEBUG").is_some() {
-            let (snap, _, _) = c.tool("snapshot", json!({"window": w}))?;
-            for l in snap.lines().take(25) {
-                println!("  snap {l}");
-            }
-        }
         // Focus the page (a click on it), then Space starts the game.
         let (snap, _, _) = c.tool("snapshot", json!({"window": w}))?;
         let page = snap

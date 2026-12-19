@@ -4,7 +4,7 @@
 
 use crate::act::Actuator;
 use crate::lang;
-use crate::program::{End, Limits, Program, Summary};
+use crate::program::{End, Limits, Native, Program, Summary};
 use crate::sense::{Scope, Sensors};
 use skyclimb_input::StopSignal;
 use std::collections::VecDeque;
@@ -91,6 +91,30 @@ impl Core {
     }
 
     pub fn arm(&mut self, src: &str, scope: Scope, now_us: u64, s: &mut dyn Sensors) -> Result<Armed, String> {
+        self.arm_with(src, scope, now_us, s, None)
+    }
+
+    /// Arms a program whose body is `native`; `src` gives its header (name, life, rate) and may
+    /// have no rules.
+    pub fn arm_native(
+        &mut self,
+        src: &str,
+        scope: Scope,
+        now_us: u64,
+        s: &mut dyn Sensors,
+        native: Box<dyn Native>,
+    ) -> Result<Armed, String> {
+        self.arm_with(src, scope, now_us, s, Some(native))
+    }
+
+    fn arm_with(
+        &mut self,
+        src: &str,
+        scope: Scope,
+        now_us: u64,
+        s: &mut dyn Sensors,
+        native: Option<Box<dyn Native>>,
+    ) -> Result<Armed, String> {
         if src.chars().count() > self.limits.max_src {
             return Err(format!("program too long: at most {} characters", self.limits.max_src));
         }
@@ -100,21 +124,35 @@ impl Core {
                 self.programs.len()
             ));
         }
-        let ast = lang::parse(src).map_err(|e| format!("not armed: {e}"))?;
+        let ast = match &native {
+            // The header alone parses with a placeholder rule, taken out again.
+            Some(_) => lang::parse(&format!("{src}\nevery 1h do note \"\"")).map(|mut a| {
+                a.rules.clear();
+                a
+            }),
+            None => lang::parse(src),
+        }
+        .map_err(|e| format!("not armed: {e}"))?;
         need_caps(&ast, s.caps())?;
         let id = self.next_id;
         let mut p = Program::new(id, ast, scope, now_us, &self.limits).map_err(|e| format!("not armed: {e}"))?;
+        if let Some(n) = native {
+            p.set_native(n);
+        }
         p.log_fires = self.log_fires;
         s.begin(now_us);
         let warn = p.start(s).map_err(|e| format!("not armed: {e}"))?;
         self.next_id += 1;
         let life = p.life_us / 1_000_000;
+        let body = if p.is_native() {
+            "built-in player".to_string()
+        } else {
+            format!("{} rule{}", p.ast.rules.len(), if p.ast.rules.len() == 1 { "" } else { "s" })
+        };
         let mut line = format!(
-            "armed r{id} \"{}\" on {}: {} rule{}, {} Hz, ends within {}:{:02}",
+            "armed r{id} \"{}\" on {}: {body}, {} Hz, ends within {}:{:02}",
             p.name,
             p.scope.label,
-            p.ast.rules.len(),
-            if p.ast.rules.len() == 1 { "" } else { "s" },
             p.tick_hz,
             life / 60,
             life % 60
@@ -416,10 +454,19 @@ impl Runtime {
     }
 
     pub fn arm(&self, src: &str, scope: Scope) -> Result<Armed, String> {
+        self.arm_with(src, scope, None)
+    }
+
+    /// Arms a program with a native body (see [`Native`]).
+    pub fn arm_native(&self, src: &str, scope: Scope, native: Box<dyn Native>) -> Result<Armed, String> {
+        self.arm_with(src, scope, Some(native))
+    }
+
+    fn arm_with(&self, src: &str, scope: Scope, native: Option<Box<dyn Native>>) -> Result<Armed, String> {
         let now = self.now();
         let mut g = self.lock();
         let St { core, sensors, .. } = &mut *g;
-        let r = core.arm(src, scope, now, sensors.as_mut());
+        let r = core.arm_with(src, scope, now, sensors.as_mut(), native);
         // Evaluate at once, and start the ticker.
         g.poke = true;
         if r.is_ok() {

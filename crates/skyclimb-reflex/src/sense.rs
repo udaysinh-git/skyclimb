@@ -99,6 +99,24 @@ pub trait Sensors: Send {
     fn user_input_ago_ms(&mut self) -> Option<u64>;
     /// Local wall clock: hour, minute, second.
     fn clock(&mut self) -> (u32, u32, u32);
+    /// The newest capture of `r` (screen pixels) for a program that reads whole frames itself.
+    /// None where the source has no frames.
+    fn frame(&mut self, _s: &Scope, _r: Rect) -> Option<RegionFrame> {
+        None
+    }
+}
+
+/// One capture of a watched rectangle.
+#[derive(Clone, Debug)]
+pub struct RegionFrame {
+    /// 0xRRGGBB, row by row.
+    pub px: Arc<Vec<u32>>,
+    pub w: i32,
+    pub h: i32,
+    /// Capture time on the screen store's clock.
+    pub capture_us: u64,
+    /// Moves with each frame whose pixels changed.
+    pub changes: u64,
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -628,6 +646,9 @@ impl Sensors for FeedSensors {
     }
     fn clock(&mut self) -> (u32, u32, u32) {
         self.inner.clock()
+    }
+    fn frame(&mut self, s: &Scope, r: Rect) -> Option<RegionFrame> {
+        self.inner.frame(s, r)
     }
 }
 
