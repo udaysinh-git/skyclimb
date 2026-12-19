@@ -173,7 +173,11 @@ pub fn clip(s: &str) -> String {
 
 fn state_str(s: u16) -> String {
     let names: Vec<&str> = st::NAMES.iter().filter(|(b, _)| s & b != 0).map(|(_, n)| *n).collect();
-    if names.is_empty() { "[none]".into() } else { format!("[{}]", names.join(" ")) }
+    if names.is_empty() {
+        "[none]".into()
+    } else {
+        format!("[{}]", names.join(" "))
+    }
 }
 
 fn text_str(v: &View) -> String {
@@ -209,7 +213,7 @@ pub fn line(id: &str, v: &View) -> String {
     if v.sized {
         let _ = write!(s, " {}x{}", v.w, v.h);
     }
-    if let Some(vel) = v.vel {
+    if let Some(vel) = v.vel.filter(|v| *v != (0, 0)) {
         s.push_str(&vel_str(vel));
     }
     s
@@ -232,7 +236,9 @@ fn canvas_line(c: &Rect) -> String {
 }
 
 /// Roles whose long runs are summarised.
-const LISTY: &[&str] = &["listitem", "dataitem", "treeitem", "item", "row", "menuitem", "tabitem", "cell", "text"];
+const LISTY: &[&str] = &[
+    "listitem", "dataitem", "treeitem", "item", "row", "menuitem", "tabitem", "cell", "text",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rendered {
@@ -389,9 +395,10 @@ fn changed_fields(old: &View, new: &View) -> String {
         s.push(' ');
         s.push_str(&state_str(new.state));
     }
-    if old.cx != new.cx || old.cy != new.cy || (new.sized && (old.w != new.w || old.h != new.h)) {
+    let resized = new.sized && (old.w != new.w || old.h != new.h);
+    if old.cx != new.cx || old.cy != new.cy || resized {
         let _ = write!(s, " @{},{}", new.cx, new.cy);
-        if new.sized {
+        if resized {
             let _ = write!(s, " {}x{}", new.w, new.h);
         }
     }
@@ -509,7 +516,7 @@ pub fn render_delta(old: &Snap, new: &Snap, scrolls: &[Scroll], since: u64, seq:
                     } else {
                         format!("~{k}{}", changed_fields(ov, v))
                     };
-                    if let Some(vel) = v.vel {
+                    if let Some(vel) = v.vel.filter(|v| *v != (0, 0)) {
                         l.push_str(&vel_str(vel));
                     }
                     wl.push(l);
@@ -890,7 +897,10 @@ mod tests {
         a.value = Some("Mumbai \"office\"".into());
         a.state = st::CHECKED | st::DISABLED;
         let l = line("e37", &a);
-        assert_eq!(l, "e37 edit \"Location\" = \"Mumbai \\\"office\\\"\" [disabled checked] @10,20 40x20");
+        assert_eq!(
+            l,
+            "e37 edit \"Location\" = \"Mumbai \\\"office\\\"\" [disabled checked] @10,20 40x20"
+        );
         let mut snap = Snap::default();
         snap.wins.insert(
             3,

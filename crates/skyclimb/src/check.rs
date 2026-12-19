@@ -39,6 +39,8 @@ mod bind;
 mod extras;
 #[path = "check_features.rs"]
 mod features;
+#[path = "check_gesture.rs"]
+mod gesture;
 #[path = "check_guide.rs"]
 mod guide;
 #[path = "check_hang.rs"]
@@ -541,6 +543,10 @@ pub fn run(o: Opts) -> Result<(), String> {
         }
         if first && want("bind") {
             flows.push(("bind", bind::run(&exe)));
+        }
+        // Moves the real pointer: only when asked by name.
+        if first && o.flows.iter().any(|x| x == "gesture") {
+            flows.push(("gesture", gesture::run(&exe)));
         }
         if first && o.notepad {
             let worker = Worker::spawn(2000, 5000)?;

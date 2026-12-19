@@ -362,6 +362,124 @@ impl Var {
     }
 }
 
+/// Most characters walked one by one inside mixed format runs, and most runs, per read.
+const RICH_MAX_CHARS: usize = 4000;
+const RICH_MAX_RUNS: usize = 2000;
+
+/// The four attributes of a text range; None for each that is mixed (or not given) over it.
+unsafe fn rich_attrs(r: &IUIAutomationTextRange) -> (Option<i32>, Option<bool>, Option<String>, Option<f64>, bool) {
+    let get = |id: UIA_TEXTATTRIBUTE_ID| unsafe { r.GetAttributeValue(id).ok().map(Var) };
+    let w = get(UIA_FontWeightAttributeId);
+    let i = get(UIA_IsItalicAttributeId);
+    let f = get(UIA_FontNameAttributeId);
+    let s = get(UIA_FontSizeAttributeId);
+    // A mixed (or unsupported) value comes back as an object rather than a plain value.
+    let unknown = |v: &Option<Var>| v.as_ref().is_some_and(|v| v.vt() == windows::Win32::System::Variant::VT_UNKNOWN.0);
+    let mixed = unknown(&w) || unknown(&i) || unknown(&f) || unknown(&s);
+    let size = s
+        .as_ref()
+        .and_then(|v| (v.vt() == windows::Win32::System::Variant::VT_R8.0).then(|| unsafe { v.0.Anonymous.Anonymous.Anonymous.dblVal }));
+    (
+        w.as_ref().and_then(Var::as_i32),
+        i.as_ref().and_then(Var::as_bool),
+        f.as_ref().and_then(Var::as_string),
+        size,
+        mixed,
+    )
+}
+
+/// The document range as runs of equal formatting.
+unsafe fn rich_runs(doc: &IUIAutomationTextRange) -> windows::core::Result<Vec<crate::richtext::Run>> {
+    use crate::richtext::Run;
+    unsafe {
+        let (w, i, f, s, mixed) = rich_attrs(doc);
+        if !mixed {
+            let text = bstr_string(&doc.GetText(RICH_MAX_CHARS as i32 * 2)?);
+            return Ok(vec![Run {
+                text,
+                weight: w,
+                italic: i,
+                font: f,
+                size: s,
+            }]);
+        }
+        let mut runs: Vec<Run> = Vec::new();
+        let mut walked = 0usize;
+        let push = |runs: &mut Vec<Run>, r: Run| match runs.last_mut() {
+            Some(l) if l.weight == r.weight && l.italic == r.italic && l.font == r.font && l.size == r.size => l.text.push_str(&r.text),
+            _ => runs.push(r),
+        };
+        let unit = doc.Clone()?;
+        unit.MoveEndpointByRange(TextPatternRangeEndpoint_End, &unit, TextPatternRangeEndpoint_Start)?;
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if steps > RICH_MAX_RUNS || walked > RICH_MAX_CHARS {
+                break;
+            }
+            unit.ExpandToEnclosingUnit(TextUnit_Format)?;
+            // Clipped to the document's end.
+            if unit.CompareEndpoints(TextPatternRangeEndpoint_End, doc, TextPatternRangeEndpoint_End)? > 0 {
+                unit.MoveEndpointByRange(TextPatternRangeEndpoint_End, doc, TextPatternRangeEndpoint_End)?;
+            }
+            let text = bstr_string(&unit.GetText(-1)?);
+            if text.is_empty() {
+                break;
+            }
+            let (w, i, f, s, mixed) = rich_attrs(&unit);
+            if !mixed || text.chars().count() <= 1 {
+                walked += text.chars().count();
+                push(
+                    &mut runs,
+                    Run {
+                        text,
+                        weight: w,
+                        italic: i,
+                        font: f,
+                        size: s,
+                    },
+                );
+            } else {
+                // Format units the app does not split: one character at a time.
+                let ch = unit.Clone()?;
+                ch.MoveEndpointByRange(TextPatternRangeEndpoint_End, &ch, TextPatternRangeEndpoint_Start)?;
+                loop {
+                    ch.ExpandToEnclosingUnit(TextUnit_Character)?;
+                    if ch.CompareEndpoints(TextPatternRangeEndpoint_Start, &unit, TextPatternRangeEndpoint_End)? >= 0 {
+                        break;
+                    }
+                    let t = bstr_string(&ch.GetText(-1)?);
+                    if t.is_empty() || walked > RICH_MAX_CHARS {
+                        break;
+                    }
+                    walked += t.chars().count();
+                    let (w, i, f, s, _) = rich_attrs(&ch);
+                    push(
+                        &mut runs,
+                        Run {
+                            text: t,
+                            weight: w,
+                            italic: i,
+                            font: f,
+                            size: s,
+                        },
+                    );
+                    if ch.Move(TextUnit_Character, 1)? == 0 {
+                        break;
+                    }
+                }
+            }
+            if unit.Move(TextUnit_Format, 1)? == 0 {
+                break;
+            }
+            if unit.CompareEndpoints(TextPatternRangeEndpoint_Start, doc, TextPatternRangeEndpoint_End)? >= 0 {
+                break;
+            }
+        }
+        Ok(runs)
+    }
+}
+
 fn bstr_string(b: &BSTR) -> String {
     String::from_utf16_lossy(b)
 }
@@ -1168,6 +1286,26 @@ impl Uia {
                 .map_err(|e| format!("text range: {e}"))?;
             let text = bstr_string(&back.GetText(n.min(100_000) as i32 * 2 + 8).map_err(|e| format!("text: {e}"))?);
             Ok(Some((text, bare)))
+        }
+    }
+
+    /// The remembered element's text with its formatting, rendered compactly (`richtext::render`).
+    /// Walks the text by format runs (TextUnit_Format) and, inside a run whose attributes are still
+    /// mixed, by character. Ok(None) when the element has no TextPattern. Never on a password field
+    /// (the engine checks first; checked here again).
+    pub fn rich_text(&self, main: Hwnd, key: &ElKey, label: &str) -> Result<Option<String>, String> {
+        let el = self.live_el(main, key).ok_or("the element is not remembered: snapshot first")?;
+        unsafe {
+            if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true) {
+                return Err("refused: that is a password field".into());
+            }
+            let Ok(tp) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) else {
+                return Ok(None);
+            };
+            let doc = tp.DocumentRange().map_err(|e| format!("text range: {e}"))?;
+            let e = |e: windows::core::Error| format!("text range: {e}");
+            let runs = rich_runs(&doc).map_err(e)?;
+            Ok(Some(crate::richtext::render(label, &runs, crate::richtext::local_now())))
         }
     }
 

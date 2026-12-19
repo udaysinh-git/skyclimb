@@ -199,6 +199,70 @@ pub fn encode(b: &Bitmap) -> Vec<u8> {
     out
 }
 
+/// Decodes a PNG this module encoded (8-bit RGB, not interlaced, one zlib stream over its IDAT
+/// chunks) back to a bitmap; None for anything else (a JPEG, another kind of PNG).
+pub fn decode(data: &[u8]) -> Option<Bitmap> {
+    let rest = data.strip_prefix(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])?;
+    let (mut w, mut h) = (0u32, 0u32);
+    let mut z = Vec::new();
+    let mut at = 0usize;
+    while at + 8 <= rest.len() {
+        let len = u32::from_be_bytes(rest[at..at + 4].try_into().ok()?) as usize;
+        let kind = &rest[at + 4..at + 8];
+        let body = rest.get(at + 8..at + 8 + len)?;
+        match kind {
+            b"IHDR" => {
+                if body.len() != 13 || body[8..13] != [8, 2, 0, 0, 0] {
+                    return None;
+                }
+                w = u32::from_be_bytes(body[0..4].try_into().ok()?);
+                h = u32::from_be_bytes(body[4..8].try_into().ok()?);
+            }
+            b"IDAT" => z.extend_from_slice(body),
+            b"IEND" => break,
+            _ => {}
+        }
+        at += 12 + len;
+    }
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        return None;
+    }
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&z).ok()?;
+    let stride = w as usize * 3;
+    if raw.len() != (stride + 1) * h as usize {
+        return None;
+    }
+    let mut out = Bitmap::new(w, h);
+    let mut prev = vec![0u8; stride];
+    let mut cur = vec![0u8; stride];
+    for y in 0..h as usize {
+        let row = &raw[y * (stride + 1)..(y + 1) * (stride + 1)];
+        let f = row[0];
+        for i in 0..stride {
+            let a = if i >= 3 { cur[i - 3] } else { 0 };
+            let up = prev[i];
+            let c = if i >= 3 { prev[i - 3] } else { 0 };
+            let x = row[1 + i];
+            cur[i] = match f {
+                0 => x,
+                1 => x.wrapping_add(a),
+                2 => x.wrapping_add(up),
+                3 => x.wrapping_add(((a as u16 + up as u16) / 2) as u8),
+                4 => x.wrapping_add(paeth(a, up, c)),
+                _ => return None,
+            };
+        }
+        for x in 0..w as usize {
+            let i = (y * w as usize + x) * 4;
+            out.px[i + 2] = cur[x * 3];
+            out.px[i + 1] = cur[x * 3 + 1];
+            out.px[i] = cur[x * 3 + 2];
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    Some(out)
+}
+
 /// Standard base64 with padding.
 pub fn base64(data: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -295,5 +359,17 @@ mod tests {
         assert_eq!((s.w, s.h), (1024, 409));
         assert!(uniform(&s));
         assert_eq!(downscale(&c, 1024), c);
+    }
+
+    #[test]
+    fn our_png_decodes_back_to_its_pixels() {
+        let b = checker(37, 19);
+        let d = decode(&encode(&b)).unwrap();
+        assert_eq!((d.w, d.h), (37, 19));
+        for (p, q) in b.px.as_chunks::<4>().0.iter().zip(d.px.as_chunks::<4>().0) {
+            assert_eq!(&p[..3], &q[..3]);
+        }
+        assert!(decode(&[0xFF, 0xD8, 0, 0]).is_none());
+        assert!(decode(&encode(&b)[..40]).is_none());
     }
 }

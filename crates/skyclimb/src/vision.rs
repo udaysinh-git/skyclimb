@@ -276,6 +276,40 @@ pub fn keep(mut c: Capture) -> Capture {
     c
 }
 
+/// The pixels of the last few pictures, as sent (for `find` on a picture).
+static PIXELS: Mutex<Vec<(u32, std::sync::Arc<Bitmap>)>> = Mutex::new(Vec::new());
+/// Pixels kept for this many pictures (a 1280x720 picture is 3.7 MB).
+const KEEP_PIXELS: usize = 3;
+
+fn keep_pixels(id: u32, b: Bitmap) {
+    if let Ok(mut k) = PIXELS.lock() {
+        k.push((id, std::sync::Arc::new(b)));
+        let n = k.len();
+        if n > KEEP_PIXELS {
+            k.drain(..n - KEEP_PIXELS);
+        }
+    }
+}
+
+/// `find` window cN, name QUERY: a dot, a colour blob, the shapes or a pixel's colour in the
+/// picture, located in its own pixels (`spots`). A read: nothing is captured again.
+pub fn find_in_picture(cap: &str, query: &str) -> Result<String, String> {
+    let c = lookup(cap)?;
+    let px = PIXELS
+        .lock()
+        .ok()
+        .and_then(|k| k.iter().find(|(id, _)| *id == c.id).map(|(_, b)| b.clone()))
+        .ok_or_else(|| {
+            format!(
+                "c{}'s pixels are no longer kept (only the last {KEEP_PIXELS} pictures): take a new picture",
+                c.id
+            )
+        })?;
+    let mut out = crate::spots::find(&px, &format!("c{}", c.id), query)?;
+    out.push_str("(picture pixels: pass a centre as a gesture's ref; round it for a click)\n");
+    Ok(out)
+}
+
 /// A kept capture by `cN`.
 pub fn lookup(s: &str) -> Result<Capture, String> {
     let n = capture_ref(s).ok_or_else(|| format!("{s:?} is not a picture id cN"))?;
@@ -454,6 +488,7 @@ impl Engine {
                 at: Instant::now(),
             });
             keep_under(cap.id, wins);
+            keep_pixels(cap.id, pic);
             text.push_str(&format!("c{} d{} {}x{}\n", cap.id, i, cap.w, cap.h));
             if masked > 0 {
                 text.push_str(&format!("note: {masked} password field(s) masked\n"));
@@ -496,6 +531,9 @@ impl Engine {
             frame,
             at: Instant::now(),
         });
+        if let Some(b) = png::decode(&shot.png) {
+            keep_pixels(cap.id, b);
+        }
         Ok((cap, shot.png, shot.masked))
     }
 

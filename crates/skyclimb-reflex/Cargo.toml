@@ -1,0 +1,18 @@
+[package]
+name = "skyclimb-reflex"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Reflex programs for skyclimb: small rules the model arms in one call, run locally at frame rate until done, cancelled or timed out"
+
+[lib]
+name = "skyclimb_reflex"
+path = "src/lib.rs"
+
+[[bin]]
+name = "skyclimb-reflex"
+path = "src/main.rs"
+
+[dependencies]
+skyclimb-input = { path = "../skyclimb-input" }

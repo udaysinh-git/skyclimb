@@ -1731,18 +1731,22 @@ fn track(state: Arc<Mutex<State>>, ctx: Ctx, tx: Sender<Msg>, rx: Receiver<Msg>)
 
 /// Picture marks whose pixels changed a lot (content that changed without an event) go.
 fn pixel_check(state: &Arc<Mutex<State>>, notes: &Arc<Mutex<Vec<String>>>) {
-    let items: Vec<(String, [i32; 4])> = match state.lock() {
+    let items: Vec<(String, [i32; 4], Hwnd, [i32; 4])> = match state.lock() {
         Ok(s) => s
             .marks
             .iter()
             .filter(|m| matches!(m.on, On::Rel(_)) && m.hidden.is_none())
-            .map(|m| (m.id.clone(), m.screen()))
+            .map(|m| (m.id.clone(), m.screen(), m.hwnd, m.frame))
             .collect(),
         Err(_) => return,
     };
+    // A window that moved since its marks were placed (its move event is still being coalesced):
+    // its old spot shows other pixels, which is no reason to drop them. The move comes first.
+    let moved = |h: Hwnd, f: [i32; 4]| h != 0 && win32::frame_bounds(h).or_else(|| win32::window_rect(h)).is_some_and(|now| now != f);
     let sigs: Vec<(String, [i32; 4], bind::Sig)> = items
         .into_iter()
-        .filter_map(|(id, r)| signature_at(r).map(|g| (id, r, g)))
+        .filter(|(_, _, h, f)| !moved(*h, *f))
+        .filter_map(|(id, r, _, _)| signature_at(r).map(|g| (id, r, g)))
         .collect();
     let Ok(mut s) = state.lock() else { return };
     let ov = s.ov.clone();

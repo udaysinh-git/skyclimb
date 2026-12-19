@@ -14,6 +14,7 @@ mod extras;
 mod gating;
 mod guide;
 mod hub;
+mod keyplan;
 mod keys;
 mod launcher;
 mod link;
@@ -28,9 +29,12 @@ mod pointer;
 mod prompt;
 mod queue;
 mod ready;
+mod richtext;
 mod safety;
 mod serve;
 mod session;
+mod skills;
+mod spots;
 mod steps;
 mod stopcell;
 #[allow(unsafe_code)]
@@ -84,7 +88,7 @@ usage:
                                   only stop and status); --drag on: the drag step works (both ends
                                   are checked like clicks). The other six are off by default.
                                   --test-control exists only in builds with the test-control feature
-  skyclimb mcp-check [--only calc,charmap,testwin,features,hang,extras,guide,safety] [--baseline <old skyclimb.exe>] [--notepad]
+  skyclimb mcp-check [--only calc,charmap,testwin,features,hang,extras,guide,safety,bind,gesture] [--baseline <old skyclimb.exe>] [--notepad]
                     [--pointer off,instant,fast] [--gap-ms N] [--in-process]
                                   drive `serve` over MCP: Calculator (batch vs acts, once per pointer
                                   mode, default off), Character Map, the test window; --baseline times

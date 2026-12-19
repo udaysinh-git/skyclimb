@@ -717,6 +717,125 @@ impl Keys {
         r
     }
 
+    /// Sends a key plan (`keyplan`) to the focused control, each key behind `check` like a press.
+    /// Waits run on the high-resolution timer in slices that watch the stop. Every key still down at
+    /// the end, a stop or a refusal is let go.
+    pub fn plan(&mut self, window: Hwnd, control: Option<Hwnd>, steps: &[crate::keyplan::KStep], check: FocusCheck) -> Sent {
+        use crate::keyplan::KStep;
+        if let Some(s) = self.locked() {
+            return s;
+        }
+        self.inj.set_target(match control {
+            Some(control) => Target::Focus { window, control },
+            None => Target::Window(window),
+        });
+        self.inj.set_focus_check(Some(check));
+        let stop = self.inj.stop_signal();
+        let mut timer = skyclimb_input::sys::timer::HiResTimer::new();
+        let mut held: Vec<String> = Vec::new();
+        let total = steps.len();
+        let mut result = Sent::Done(None);
+        for (i, s) in steps.iter().enumerate() {
+            if stop.is_set() {
+                result = Sent::Stopped { sent: i, total };
+                break;
+            }
+            let o = match s {
+                KStep::Wait(ms) => {
+                    let end = Instant::now() + Duration::from_millis(*ms);
+                    while Instant::now() < end && !stop.is_set() {
+                        timer.wait_until((Instant::now() + Duration::from_millis(10)).min(end));
+                    }
+                    continue;
+                }
+                KStep::Press(c) if i == 0 => self.first(|inj| inj.press(c)),
+                KStep::Press(c) => self.inj.press(c),
+                KStep::Down(c) => {
+                    let o = if i == 0 { self.first(|inj| inj.hold(c)) } else { self.inj.hold(c) };
+                    if matches!(o.status, Status::Done) {
+                        held.push(c.clone());
+                    }
+                    o
+                }
+                KStep::Up(c) => {
+                    held.retain(|h| h != c);
+                    self.inj.release(c)
+                }
+                KStep::Type(t) => {
+                    let opts = TypeOptions::default();
+                    if i == 0 {
+                        self.first(|inj| inj.type_text(t, &opts))
+                    } else {
+                        self.inj.type_text(t, &opts)
+                    }
+                }
+            };
+            match sent(o) {
+                Sent::Done(_) => {}
+                Sent::Refused(r) if i > 0 => {
+                    result = Sent::Partial(format!("{i} of {total} steps sent, then {r}"));
+                    break;
+                }
+                Sent::Stopped { .. } => {
+                    result = Sent::Stopped { sent: i, total };
+                    break;
+                }
+                other => {
+                    result = other;
+                    break;
+                }
+            }
+        }
+        for c in held.iter().rev() {
+            let _ = self.inj.release(c);
+        }
+        self.inj.set_focus_check(None);
+        result
+    }
+
+    /// The first send of a sequence: waited out like `send` while the user is busy in bypass.
+    fn first(&mut self, mut f: impl FnMut(&mut Injector) -> Outcome) -> Outcome {
+        let t0 = Instant::now();
+        loop {
+            let o = f(&mut self.inj);
+            let busy = matches!(
+                &o.status,
+                Status::Refused(RefuseReason::ModifiersDown { .. } | RefuseReason::UserActive { .. })
+            );
+            if busy && bypass_on() && t0.elapsed() < BUSY_WAIT && !self.inj.stop_signal().is_set() {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            return o;
+        }
+    }
+
+    /// Draws a timed pointer path in `window` with the button held (a gesture on a picture), through
+    /// the engine's one injector: same stop, pinned generation, policy, takeover monitor and guard.
+    /// `check` runs at the press. Err: refused before anything was sent.
+    pub fn gesture(&mut self, window: Hwnd, spec: &skyclimb_input::GestureSpec, check: PointCheck) -> Result<Outcome, Sent> {
+        if let Some(s) = self.locked() {
+            return Err(s);
+        }
+        self.inj.set_target(Target::Window(window));
+        self.inj.set_point_check(Some(check));
+        let t0 = Instant::now();
+        let o = loop {
+            let o = self.inj.gesture(spec);
+            let busy = matches!(
+                &o.status,
+                Status::Refused(RefuseReason::ModifiersDown { .. } | RefuseReason::UserActive { .. })
+            );
+            if busy && bypass_on() && t0.elapsed() < BUSY_WAIT && !self.inj.stop_signal().is_set() {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            break o;
+        };
+        self.inj.set_point_check(None);
+        Ok(o)
+    }
+
     /// Release anything still held (after a stop).
     pub fn release_all(&mut self) -> usize {
         self.inj.release_all()

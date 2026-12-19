@@ -236,6 +236,14 @@ impl Engine {
 
     /// The `notes:` lines a snapshot of wN ends with (empty when its app has none). Only with
     /// `--notes on`: by default saved notes are read only when the model asks for them.
+    /// The skill note (`skills`) for window `window`'s title, once per window.
+    pub fn skill_tail(&mut self, window: &str) -> String {
+        match self.session.win(window) {
+            Ok(w) if w.id.alive() => crate::skills::tail(w.id.hwnd, &win32::title(w.id.hwnd)),
+            _ => String::new(),
+        }
+    }
+
     pub fn notes_tail(&mut self, window: &str) -> String {
         if !notes::AUTO.load(std::sync::atomic::Ordering::Relaxed) {
             return String::new();

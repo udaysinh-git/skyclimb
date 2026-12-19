@@ -143,6 +143,9 @@ fn checks(c: &mut Client, t: &TestWin) -> Result<(), String> {
     win32::move_window_no_activate(t.hwnd, frame[0], frame[1]);
     let (l, took) = until(c, &w, |l| listed(l, "p1").is_some_and(|x| x.0 == shift(p0, -40, -30)))?;
     println!("  p1 followed the move in {} ms", took.as_millis());
+    if listed(&l, "p1").is_none_or(|x| x.0 != shift(p0, -40, -30)) {
+        println!("  p1 was at {p0:?}, marks now:\n{l}");
+    }
     want(
         &mut problems,
         "picture mark moves with its window",
@@ -160,12 +163,19 @@ fn checks(c: &mut Client, t: &TestWin) -> Result<(), String> {
     want(&mut problems, "picture mark away from the scroll stays", listed(&l, "p1").is_some());
 
     // 4. A page change (the window's title): p1 goes, the element mark stays.
-    winevent::retitle_test_window(t.hwnd, &format!("{} (page 2)", testwin::TITLE));
+    want(
+        &mut problems,
+        "the test window retitled itself",
+        winevent::retitle_test_window(t.hwnd, true),
+    );
     let (l, took) = until(c, &w, |l| listed(l, "p1").is_none())?;
     println!("  p1 went after the page change in {} ms", took.as_millis());
+    if listed(&l, "p1").is_some() {
+        println!("  marks after the page change:\n{l}");
+    }
     want(&mut problems, "picture mark goes when the page changes", listed(&l, "p1").is_none());
     want(&mut problems, "element mark stays through a retitle", listed(&l, "b1").is_some());
-    winevent::retitle_test_window(t.hwnd, testwin::TITLE);
+    winevent::retitle_test_window(t.hwnd, false);
     let _ = c.tool("draw", json!({"window":w,"clear":"all"}))?;
     if problems.is_empty() {
         Ok(())

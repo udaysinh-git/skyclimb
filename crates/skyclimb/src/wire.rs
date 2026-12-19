@@ -92,6 +92,12 @@ pub enum Req {
         key: ElKey,
         n: u32,
     },
+    /// A remembered element's text with its formatting, rendered (`Resp::Rich`).
+    RichText {
+        main: Hwnd,
+        key: ElKey,
+        label: String,
+    },
 }
 
 /// A picture from `Req::Capture`.
@@ -130,6 +136,8 @@ pub enum Resp {
     Rects(Result<Option<Vec<[i32; 4]>>, String>),
     /// The text before the caret and whether the selection is a bare caret; None: no TextPattern.
     Caret(Result<Option<(String, bool)>, String>),
+    /// The rendered formatted text; None: no TextPattern.
+    Rich(Result<Option<String>, String>),
     Done,
     /// The worker could not decode a request.
     Bad(String),
@@ -402,6 +410,12 @@ impl W {
                 self.key(key);
                 self.u32(*n);
             }
+            Req::RichText { main, key, label } => {
+                self.u8(14);
+                self.hwnd(*main);
+                self.key(key);
+                self.str(label);
+            }
         }
     }
 
@@ -527,6 +541,16 @@ impl W {
                         w.u8(1);
                         w.str(t);
                         w.u8(u8::from(*bare));
+                    }
+                });
+            }
+            Resp::Rich(r) => {
+                self.u8(13);
+                self.res_str(r, |w, v| match v {
+                    None => w.u8(0),
+                    Some(t) => {
+                        w.u8(1);
+                        w.str(t);
                     }
                 });
             }
@@ -774,6 +798,11 @@ impl<'a> R<'a> {
                 key: self.key()?,
                 n: self.u32()?,
             },
+            14 => Req::RichText {
+                main: self.hwnd()?,
+                key: self.key()?,
+                label: self.str()?,
+            },
             t => return Err(format!("bad request tag {t}")),
         };
         self.end()?;
@@ -846,6 +875,11 @@ impl<'a> R<'a> {
             12 => Resp::Caret(self.res_str(|r| match r.u8()? {
                 0 => Ok(None),
                 1 => Ok(Some((r.str()?, r.u8()? != 0))),
+                t => Err(format!("bad option tag {t}")),
+            })?),
+            13 => Resp::Rich(self.res_str(|r| match r.u8()? {
+                0 => Ok(None),
+                1 => Ok(Some(r.str()?)),
                 t => Err(format!("bad option tag {t}")),
             })?),
             t => return Err(format!("bad response tag {t}")),
@@ -1037,6 +1071,11 @@ mod tests {
             key: key.clone(),
             n: 11,
         });
+        round_req(Req::RichText {
+            main: 5,
+            key: key.clone(),
+            label: "e3".into(),
+        });
     }
 
     #[test]
@@ -1099,6 +1138,9 @@ mod tests {
         round_resp(Resp::Caret(Ok(None)));
         round_resp(Resp::Caret(Ok(Some(("hello world".into(), true)))));
         round_resp(Resp::Caret(Err("x".into())));
+        round_resp(Resp::Rich(Ok(None)));
+        round_resp(Resp::Rich(Ok(Some("e3 text \"a\"\nbold 0+1 \"a\"\n".into()))));
+        round_resp(Resp::Rich(Err("x".into())));
     }
 
     #[test]

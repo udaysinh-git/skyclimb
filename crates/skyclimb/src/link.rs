@@ -273,6 +273,7 @@ impl Drop for ProcClient {
 /// What `Link::text_rects` answers.
 pub type TextRects = Result<Result<Option<Vec<[i32; 4]>>, String>, RunError>;
 pub type BeforeCaret = Result<Result<Option<(String, bool)>, String>, RunError>;
+pub type RichText = Result<Result<Option<String>, String>, RunError>;
 
 /// The engine's link, shared with the marks tracker (which only ever `try_lock`s it, so a tool call
 /// never waits on the tracker for longer than one of its short reads).
@@ -508,6 +509,18 @@ impl Link {
         }
     }
 
+    /// A remembered element's text with its formatting, rendered; Ok(None) without a TextPattern.
+    pub fn rich_text(&mut self, main: Hwnd, key: &ElKey, label: &str, timeout: Duration) -> RichText {
+        let (key, label) = (key.clone(), label.to_string());
+        if let Link::Thread(w) = self {
+            return w.run(timeout, move |u| u.rich_text(main, &key, &label));
+        }
+        match self.read_call(Req::RichText { main, key, label }, timeout)? {
+            Resp::Rich(r) => Ok(r),
+            r => unexpected(r),
+        }
+    }
+
     /// Made-up nodes through the whole path (bench only).
     pub fn synthetic(&mut self, n: u32, timeout: Duration) -> Result<Acquired, RunError> {
         match self {
@@ -577,6 +590,7 @@ fn handle(u: &uia::Uia, req: Req) -> Resp {
         Req::Capture { h, crop, masks, max_side } => Resp::Image(crate::extras::shot(h, crop, &masks, max_side)),
         Req::TextRects { main, key, phrase } => Resp::Rects(u.text_rects(main, &key, &phrase)),
         Req::BeforeCaret { main, key, n } => Resp::Caret(u.before_caret(main, &key, n)),
+        Req::RichText { main, key, label } => Resp::Rich(u.rich_text(main, &key, &label)),
         Req::Focused { main } => Resp::Node(u.focused(main)),
     }
 }

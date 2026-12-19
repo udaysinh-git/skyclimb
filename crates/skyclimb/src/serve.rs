@@ -333,11 +333,18 @@ impl Server {
                 .call(Kind::Read, move |e| {
                     let mut s = e.snapshot(&window)?;
                     s.push_str(&e.notes_tail(&window));
+                    s.push_str(&e.skill_tail(&window));
                     Ok(s)
                 })
                 .await?;
             return Ok(CallToolResult::success(vec![ContentBlock::text(text)]));
         };
+        // "eN text": the field's text with its formatting and counts (a read, no picture).
+        if let Some(r) = crate::richtext::text_request(&img) {
+            let window = a.window.ok_or("window missing")?;
+            let text = self.call(Kind::Read, move |e| e.rich_text(&window, r)).await?;
+            return Ok(CallToolResult::success(vec![ContentBlock::text(text)]));
+        }
         let (text, pics) = self
             .call_parts(Kind::Read, move |e| e.pictures(a.window.as_deref(), &img, None, true))
             .await?;
@@ -355,8 +362,14 @@ impl Server {
             e.marks.end_turn();
             // A picture point: a coordinate click through the mouse-fallback path.
             if crate::extras::vision::capture_ref(&a.window).is_some() {
-                if a.op != "click" || a.target.is_some() {
-                    return Err("on a picture cN only click, with ref \"x,y\"".into());
+                if a.target.is_some() || !matches!(a.op.as_str(), "click" | "drag") {
+                    return Err("on a picture cN: click with ref \"x,y\", or drag with a gesture value".into());
+                }
+                if a.op == "drag" {
+                    let v = a
+                        .value
+                        .ok_or("value missing: a gesture (circle rN, line X,Y, path X,Y X,Y, hold MS)")?;
+                    return e.gesture_picture(&a.window, a.eref.as_deref(), &v, a.approval);
                 }
                 let at = a.eref.ok_or("ref missing: \"x,y\" in the picture")?;
                 return e.click_picture(&a.window, &at, a.value.as_deref(), a.approval);
@@ -389,6 +402,13 @@ impl Server {
             return self.call(Kind::Read, move |e| e.point(at_ms).map(|h| h.text)).await;
         }
         let window = a.window.ok_or("window missing (or give at:\"cursor\")")?;
+        // On a picture cN: a dot, a colour blob, the shapes or a pixel's colour, found locally.
+        if crate::extras::vision::capture_ref(&window).is_some() {
+            let q = a.name.ok_or("name missing: dot, shape, shapes, blob COLOUR or colour X,Y")?;
+            return self
+                .call(Kind::Read, move |_| crate::extras::vision::find_in_picture(&window, &q))
+                .await;
+        }
         let sel = crate::steps::Selector {
             role: a.role.map(|r| r.trim().to_ascii_lowercase()),
             name: a.name,
@@ -463,6 +483,11 @@ impl Server {
         input_schema = note_schema()
     )]
     async fn note(&self, Parameters(a): Parameters<NoteArgs>) -> Result<String, String> {
+        if a.op == "read"
+            && let Some(t) = a.app.as_deref().and_then(crate::skills::read)
+        {
+            return Ok(t);
+        }
         let kind = if a.op == "read" { Kind::Read } else { Kind::Write };
         self.call(kind, move |e| e.note(&a.op, a.app.as_deref(), a.text.as_deref())).await
     }

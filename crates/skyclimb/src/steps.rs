@@ -366,7 +366,11 @@ pub fn step(v: &Value) -> Result<Step, String> {
             if action == Action::Press
                 && let Some(v) = &value
             {
-                skyclimb_input::parse_chord(v).map_err(|e| format!("press value {}: {e}", short(v)))?;
+                // A key plan ("caret 12", "select 3+2 ctrl+b", "hold right 800") is checked where it
+                // runs, against the field's text; anything else must be one chord.
+                if !crate::keyplan::is_plan(v) {
+                    skyclimb_input::parse_chord(v).map_err(|e| format!("press value {}: {e}", short(v)))?;
+                }
             }
             let subject = match (subject(m)?, action) {
                 (Some(s), _) => s,

@@ -65,7 +65,10 @@ mod tests {
     const SAMPLES: &[(usize, &str)] = &[
         (16, "~e37 edit \"Location\" = \"Mumbai office 2nd f\""),
         (14, "~e8 checkbox \"Allow editing\" [on]->[off]"),
-        (32, "scrolled e30..e43 (table \"Files\") by 1 row | +e82 \"Interview questions\" @350,624 | -e27"),
+        (
+            32,
+            "scrolled e30..e43 (table \"Files\") by 1 row | +e82 \"Interview questions\" @350,624 | -e27",
+        ),
         (17, "s25 sprite red 41x65 @868,774 v+12,+4"),
     ];
 

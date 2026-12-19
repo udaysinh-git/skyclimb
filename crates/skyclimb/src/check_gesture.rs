@@ -38,10 +38,13 @@ struct Mcp {
 }
 
 impl Mcp {
-    fn start(exe: &Path, args: &[&str]) -> Result<Mcp, String> {
+    fn start(exe: &Path, args: &[&str], test_pid: u32) -> Result<Mcp, String> {
         let mut child = Command::new(exe)
             .arg("serve")
             .env("SKYCLIMB_PAIR", crate::check::check_pair())
+            // Confined to the test window's process, and the test run's own acting role, so the
+            // check's main engine does not make this one read-only.
+            .env("SKYCLIMB_TEST_ONLY_PID", test_pid.to_string())
             .env_remove("SKYCLIMB_POINTER")
             .env_remove("SKYCLIMB_APPROVALS")
             .env_remove("SKYCLIMB_MODE")
@@ -207,6 +210,7 @@ fn checks(exe: &Path, pid: u32) -> Result<(), String> {
     let mut c = Mcp::start(
         exe,
         &["--pointer", "off", "--approvals", "bypass", "--drag", "on", "--images", "on"],
+        pid,
     )?;
     let r = flows(&mut c, pid);
     c.stop();
@@ -280,16 +284,91 @@ fn flows(c: &mut Mcp, pid: u32) -> Result<(), String> {
         }
     }
 
+    // 1b. The dot found in the picture's own pixels, to under a picture pixel.
+    let (text, err, _) = c.tool("find", json!({"window":cap,"name":"dot"}))?;
+    println!("  {}", text.lines().next().unwrap_or_default());
+    let found = text
+        .split("centre ")
+        .nth(1)
+        .and_then(|s| s.split(':').next())
+        .and_then(|p| p.split_once(','))
+        .and_then(|(a, b)| Some((a.parse::<f64>().ok()?, b.parse::<f64>().ok()?)));
+    match found {
+        Some((fx, fy)) if !err => {
+            let off = (fx - ix).hypot(fy - iy);
+            println!("  dot at {fx:.2},{fy:.2}, the canvas says {ix:.2},{iy:.2}: {off:.2} picture px off");
+            want(&mut problems, &format!("find dot within 0.75 picture px ({off:.2})"), off <= 0.75);
+        }
+        _ => want(&mut problems, "find dot on the picture", false),
+    }
+
     // 2. Unicode typed into a field.
     println!();
     println!("[gesture] unicode typing");
     let (outline, _, _) = c.tool("snapshot", json!({"window": w}))?;
-    let field = element_ref(&outline, "Type here").ok_or("no Type here field in the outline")?;
+    let field = element_ref(&outline, "edit \"Type here").ok_or("no Type here field in the outline")?;
     let (_, err, _) = c.tool("act", json!({"window":w,"ref":field,"op":"type","value":UNICODE_TEXT}))?;
     want(&mut problems, "type into Type here", !err);
     let typed = testwin::probe_canvas(pid)?.typed;
     println!("  field holds {typed:?}");
     want(&mut problems, "the field holds exactly the typed text", typed == UNICODE_TEXT);
+
+    // 3. Key plans in the field: a found range deleted, text typed after a found word, a held
+    // shift selection replaced, and a held key that takes its time.
+    println!();
+    println!("[gesture] key plans");
+    type Change = Box<dyn Fn(&mut String)>;
+    let plans: [(&str, Change); 3] = [
+        ("select \"XXXV\" delete", Box::new(|s: &mut String| *s = s.replacen("XXXV", "", 1))),
+        ("caret after \"Paul\" type \"ok\"", Box::new(|s: &mut String| s.insert_str(4, "ok"))),
+        (
+            "caret 0, down shift, right x2, up shift, type \"Q\"",
+            Box::new(|s: &mut String| s.replace_range(0..2, "Q")),
+        ),
+    ];
+    for (plan, change) in plans {
+        // Each plan against what the field held just before it.
+        let mut expect = testwin::probe_canvas(pid)?.typed;
+        change(&mut expect);
+        let (text, err, wall) = c.tool("act", json!({"window":w,"ref":field,"op":"press","value":plan}))?;
+        let typed = testwin::probe_canvas(pid)?.typed;
+        println!("  {plan}: {:.0} ms, field holds {typed:?}", wall.as_secs_f64() * 1000.0);
+        if err {
+            println!("  {}", text.trim());
+        }
+        want(&mut problems, &format!("press {plan}"), !err && typed == expect);
+    }
+    let (text, err, wall) = c.tool("act", json!({"window":w,"ref":field,"op":"press","value":"hold right 300"}))?;
+    println!("  hold right 300: {:.0} ms", wall.as_secs_f64() * 1000.0);
+    want(
+        &mut problems,
+        "hold right 300 takes its 300 ms",
+        !err && wall >= Duration::from_millis(300),
+    );
+    if err {
+        println!("  {}", text.trim());
+    }
+    let (text, err, _) = c.tool("act", json!({"window":w,"ref":field,"op":"press","value":"caret 1 enter"}))?;
+    want(
+        &mut problems,
+        "a plan with enter is refused",
+        text.contains("own step") && text.contains("nothing was sent"),
+    );
+    let _ = err;
+
+    // 4. The field read back with its counts (and formatting, where the app gives it).
+    let r: u64 = field.trim_start_matches('e').parse().unwrap_or(0);
+    let (text, err, _) = c.tool("snapshot", json!({"window":w,"image":format!("e{r} text")}))?;
+    for l in text.lines().take(4) {
+        println!("  {l}");
+    }
+    let now = testwin::probe_canvas(pid)?.typed;
+    let seen = skyclimb_input::text::clusters(&now).len();
+    want(
+        &mut problems,
+        &format!("e{r} text counts {seen} seen characters"),
+        !err && (text.contains(&format!(" {seen} seen")) || text.contains("no text pattern")),
+    );
     if problems.is_empty() {
         Ok(())
     } else {

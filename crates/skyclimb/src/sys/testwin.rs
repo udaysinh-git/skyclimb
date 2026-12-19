@@ -169,6 +169,8 @@ const ID_COMMENT_BOX: i32 = 249;
 const ID_TAG0: i32 = 300;
 // The fifth review's fixtures (with `--r4`).
 const ID_NEXT: i32 = 250;
+/// Sent by the bind check: wParam 1 adds " (page 2)" to the window's title, 0 takes it off.
+pub const WM_RETITLE: u32 = 0x8000 + 0x5A;
 const ID_REPLY_PANE: i32 = 251;
 const ID_REPLY_BOX: i32 = 252;
 const ID_REPLY: i32 = 253;
@@ -428,6 +430,17 @@ extern "system" fn dialog_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_RETITLE => {
+                use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, SetWindowTextW};
+                let mut buf = [0u16; 256];
+                let n = GetWindowTextW(h, &mut buf).max(0) as usize;
+                let now = String::from_utf16_lossy(&buf[..n]);
+                let base = now.strip_suffix(" (page 2)").unwrap_or(&now);
+                let title = if wp.0 != 0 { format!("{base} (page 2)") } else { base.to_string() };
+                let w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+                let _ = SetWindowTextW(h, windows::core::PCWSTR(w.as_ptr()));
+                LRESULT(1)
+            }
             WM_COMMAND => {
                 let code = (wp.0 >> 16) & 0xffff;
                 match ((wp.0 & 0xffff) as i32, code) {
@@ -1395,7 +1408,6 @@ unsafe fn canvas_window(inst: windows::Win32::Foundation::HINSTANCE, main: HWND)
 /// What the canvas window of test process `pid` shows (read from another process): its window, the
 /// dot's screen point, the `Stroke:` line and the `Type here:` text. Read by `check_gesture`, which
 /// `check` runs once it is registered there (until then nothing in the build calls these).
-#[allow(dead_code)]
 pub struct CanvasState {
     pub hwnd: isize,
     pub dot: (i32, i32),
@@ -1403,7 +1415,6 @@ pub struct CanvasState {
     pub typed: String,
 }
 
-#[allow(dead_code)]
 pub fn probe_canvas(pid: u32) -> Result<CanvasState, String> {
     let w = super::win32::top_level_windows()
         .into_iter()

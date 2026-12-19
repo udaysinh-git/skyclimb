@@ -1095,10 +1095,29 @@ impl Run<'_> {
         }
         // R5-13: the chord as the keys that go down on the layout of the window now in front; the
         // same chord is classified, bound and sent.
-        let chord = if action == Action::Press {
-            self.gcfg.rechord(&mut gate, value)
+        // A key plan: parsed against the field's text now; the gate classifies its most
+        // consequential key and binds the whole plan's text.
+        let plan = if action == Action::Press && crate::keyplan::is_plan(value) {
+            if cur_node.password {
+                return Err(Stop::new(
+                    Mark::Failed,
+                    format!("{text}: refused: no key plans in a password field; nothing was sent"),
+                ));
+            }
+            let p = crate::keyplan::parse(value, cur_node.value.as_deref())
+                .map_err(|e| Stop::new(Mark::Failed, format!("{text}: {e}; nothing was sent")))?;
+            Some(p)
         } else {
             None
+        };
+        let chord = match (&plan, action == Action::Press) {
+            (Some(p), _) => {
+                let c = self.gcfg.rechord(&mut gate, &crate::keyplan::representative(p));
+                gate.value = approve::value_hash(Some(value.trim()));
+                c
+            }
+            (None, true) => self.gcfg.rechord(&mut gate, value),
+            (None, false) => None,
         };
         gate.title = win32::title(self.win.id.hwnd);
         // R5-1: the form and dialog read fresh now, after focus (one read, as Enter always had).
@@ -1124,6 +1143,16 @@ impl Run<'_> {
                     format!("{text}: refused: the chord has no key on this keyboard layout; nothing was sent"),
                 ));
             };
+            if let Some(p) = &plan {
+                let check = keys::focus_check(self.h, Some(key.clone()), Some(keys::Sig::press(&cur_node)));
+                return match self.keys.plan(fg, Some(control), p, check) {
+                    keys::Sent::Done(_) => {
+                        let text = format!("{text} ({})", crate::keyplan::summary(p));
+                        self.expect_after(Mark::Dispatched, text, expect, until)
+                    }
+                    other => Err(self.input_stop(other, &text, "keys pressed")),
+                };
+            }
             return match self.keys.press(
                 fg,
                 Some(control),
@@ -1373,7 +1402,19 @@ impl Run<'_> {
         };
         // R5-13: the chord again, on the layout of the window now in front: that exact chord is
         // classified, bound and sent.
-        let sent_chord = self.gcfg.rechord(&mut gate, chord);
+        let plan = if crate::keyplan::is_plan(chord) {
+            Some(crate::keyplan::parse(chord, None).map_err(|e| Stop::new(Mark::Failed, format!("{text}: {e}; nothing was sent")))?)
+        } else {
+            None
+        };
+        let sent_chord = match &plan {
+            Some(p) => {
+                let c = self.gcfg.rechord(&mut gate, &crate::keyplan::representative(p));
+                gate.value = approve::value_hash(Some(chord.trim()));
+                c
+            }
+            None => self.gcfg.rechord(&mut gate, chord),
+        };
         let bypass = self.gcfg.mode == approve::Mode::Bypass;
         let found = self.worker.focused(self.h, JOB_TIMEOUT);
         let unseen = match &found {
@@ -1398,6 +1439,15 @@ impl Run<'_> {
                         format!("{text}: the chord has no key on this keyboard layout; nothing was sent"),
                     ));
                 };
+                if let Some(p) = &plan {
+                    return match self.keys.plan(fg, None, p, keys::focus_check(self.h, None, None)) {
+                        keys::Sent::Done(_) => {
+                            let text = format!("{text} ({})", crate::keyplan::summary(p));
+                            self.expect_after(Mark::Dispatched, text, expect, until)
+                        }
+                        other => Err(self.input_stop(other, &text, "keys pressed")),
+                    };
+                }
                 return match self.keys.press(fg, None, &sent_chord, keys::focus_check(self.h, None, None)) {
                     keys::Sent::Done(_) => self.expect_after(Mark::Dispatched, text, expect, until),
                     other => Err(self.input_stop(other, &text, "keys pressed")),
@@ -1461,6 +1511,25 @@ impl Run<'_> {
                 format!("{text}: refused: the chord has no key on this keyboard layout; nothing was sent"),
             ));
         };
+        if plan.is_some() {
+            if focused.password {
+                return Err(Stop::new(
+                    Mark::Failed,
+                    format!("{text}: refused: no key plans in a password field; nothing was sent"),
+                ));
+            }
+            // Parsed again against the text of the field that has focus (for "select \"t\"").
+            let p = crate::keyplan::parse(chord, focused.value.as_deref())
+                .map_err(|e| Stop::new(Mark::Failed, format!("{text}: {e}; nothing was sent")))?;
+            let check = keys::focus_check(self.h, Some(want), Some(keys::Sig::press(&focused)));
+            return match self.keys.plan(fg, None, &p, check) {
+                keys::Sent::Done(_) => {
+                    let text = format!("{text} ({})", crate::keyplan::summary(&p));
+                    self.expect_after(Mark::Dispatched, text, expect, until)
+                }
+                other => Err(self.input_stop(other, &text, "keys pressed")),
+            };
+        }
         match self.keys.press(
             fg,
             None,

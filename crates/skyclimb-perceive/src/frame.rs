@@ -106,7 +106,7 @@ impl Frame {
 
     /// BGRA bytes of a region with alpha forced opaque (what a SoftwareBitmap wants).
     pub fn crop_bgra(&self, r: Rect, scale: i32) -> Vec<u8> {
-        let r = r.clamp_to(&self.bounds());
+        let r = r.clip_to(&self.bounds());
         let s = scale.max(1);
         let mut out = Vec::with_capacity((r.w * s * r.h * s * 4) as usize);
         for y in r.y..r.bottom() {
@@ -124,7 +124,7 @@ impl Frame {
     }
 
     pub fn crop(&self, r: Rect) -> Frame {
-        let r = r.clamp_to(&self.bounds());
+        let r = r.clip_to(&self.bounds());
         let mut f = Frame::new(r.w, r.h, 0);
         for y in 0..r.h {
             let src = self.row(r.y + y, r.x, r.right());
@@ -136,7 +136,7 @@ impl Frame {
 
     /// Copies region `r` from `src` (same size frame).
     pub fn blit_from(&mut self, src: &Frame, r: Rect) {
-        let r = r.clamp_to(&self.bounds()).clamp_to(&src.bounds());
+        let r = r.clip_to(&self.bounds()).clip_to(&src.bounds());
         for y in r.y..r.bottom() {
             let a = (y * self.w + r.x) as usize;
             let b = (y * src.w + r.x) as usize;
@@ -146,7 +146,7 @@ impl Frame {
 
     /// Paints `src` (a smaller frame) at x, y.
     pub fn paste(&mut self, src: &Frame, x: i32, y: i32) {
-        let r = Rect::new(x, y, src.w, src.h).clamp_to(&self.bounds());
+        let r = Rect::new(x, y, src.w, src.h).clip_to(&self.bounds());
         for yy in r.y..r.bottom() {
             for xx in r.x..r.right() {
                 let p = src.at(xx - x, yy - y);
@@ -156,7 +156,7 @@ impl Frame {
     }
 
     pub fn fill(&mut self, r: Rect, p: u32) {
-        let r = r.clamp_to(&self.bounds());
+        let r = r.clip_to(&self.bounds());
         for y in r.y..r.bottom() {
             let a = (y * self.w + r.x) as usize;
             self.px[a..a + r.w as usize].fill(p);
@@ -165,17 +165,13 @@ impl Frame {
 
     /// Applies a move to the mirror (the region's pixels shift; overlap handled).
     pub fn apply_move(&mut self, m: &Move) {
-        let src = m.src.clamp_to(&self.bounds());
-        let dst = src.translate(m.dx, m.dy).clamp_to(&self.bounds());
+        let src = m.src.clip_to(&self.bounds());
+        let dst = src.translate(m.dx, m.dy).clip_to(&self.bounds());
         if dst.is_empty() {
             return;
         }
         let src = dst.translate(-m.dx, -m.dy);
-        let rows: Box<dyn Iterator<Item = i32>> = if m.dy > 0 {
-            Box::new((0..dst.h).rev())
-        } else {
-            Box::new(0..dst.h)
-        };
+        let rows: Box<dyn Iterator<Item = i32>> = if m.dy > 0 { Box::new((0..dst.h).rev()) } else { Box::new(0..dst.h) };
         for i in rows {
             let s = ((src.y + i) * self.w + src.x) as usize;
             let d = ((dst.y + i) * self.w + dst.x) as usize;
@@ -186,7 +182,7 @@ impl Frame {
     /// FNV-1a over a region's pixels: equal regions give equal hashes (used to skip OCR when a
     /// dirty rect redraws the same pixels, such as a caret blink).
     pub fn region_hash(&self, r: Rect) -> u64 {
-        let r = r.clamp_to(&self.bounds());
+        let r = r.clip_to(&self.bounds());
         let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ ((r.w as u64) << 32 | r.h as u64);
         for y in r.y..r.bottom() {
             for &p in self.row(y, r.x, r.right()) {
@@ -199,7 +195,7 @@ impl Frame {
 
     /// Most common colour among the pixels on the border of `r` (the local background).
     pub fn border_mode(&self, r: Rect) -> u32 {
-        let r = r.clamp_to(&self.bounds());
+        let r = r.clip_to(&self.bounds());
         if r.is_empty() {
             return 0;
         }
@@ -282,14 +278,108 @@ pub fn tile_diff(a: &Frame, b: &Frame, tile: i32) -> Vec<Rect> {
     }
     out.append(&mut open);
     let bounds = b.bounds();
-    let mut v: Vec<Rect> = out.into_iter().map(|r| r.clamp_to(&bounds)).filter(|r| !r.is_empty()).collect();
+    let mut v: Vec<Rect> = out.into_iter().map(|r| r.clip_to(&bounds)).filter(|r| !r.is_empty()).collect();
     v.sort();
     v
+}
+
+/// A vertical scroll inside `r`: the dy that makes most non-blank rows of `cur` equal rows of
+/// `prev` shifted by dy (content moved by dy; negative is up), within `max_d`.
+pub fn find_scroll(prev: &Frame, cur: &Frame, r: Rect, max_d: i32) -> Option<i32> {
+    let r = r.clip_to(&prev.bounds()).clip_to(&cur.bounds());
+    if r.h < 48 || r.w < 32 {
+        return None;
+    }
+    let hash = |f: &Frame, y: i32| -> Option<u64> {
+        let row = f.row(y, r.x, r.right());
+        let first = row[0];
+        if row.iter().all(|&p| p == first) {
+            return None; // blank rows match at any shift
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &p in row {
+            h ^= (p & 0x00ff_ffff) as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Some(h)
+    };
+    let ph: Vec<Option<u64>> = (r.y..r.bottom()).map(|y| hash(prev, y)).collect();
+    let ch: Vec<Option<u64>> = (r.y..r.bottom()).map(|y| hash(cur, y)).collect();
+    let mut index: std::collections::HashMap<u64, Vec<i32>> = std::collections::HashMap::new();
+    for (i, h) in ph.iter().enumerate() {
+        if let Some(h) = h {
+            index.entry(*h).or_default().push(i as i32);
+        }
+    }
+    let mut votes: std::collections::HashMap<i32, u32> = std::collections::HashMap::new();
+    let mut rows = 0u32;
+    for (i, h) in ch.iter().enumerate() {
+        let Some(h) = h else { continue };
+        rows += 1;
+        if let Some(src) = index.get(h) {
+            for &j in src.iter().take(8) {
+                let d = i as i32 - j;
+                if d != 0 && d.abs() <= max_d {
+                    *votes.entry(d).or_default() += 1;
+                }
+            }
+        }
+    }
+    let (d, n) = votes.into_iter().max_by_key(|(d, n)| (*n, -d.abs()))?;
+    let same = ch.iter().zip(&ph).filter(|(a, b)| a.is_some() && a == b).count() as u32;
+    (n * 2 > rows && n > same).then_some(d)
+}
+
+/// Turns one large dirty rect into a move plus the strips that still need reading, when its
+/// content scrolled vertically. Rows that do not match after the shift stay dirty.
+pub fn split_scroll(prev: &Frame, cur: &Frame, r: Rect) -> Option<(Move, Vec<Rect>)> {
+    let dy = find_scroll(prev, cur, r, r.h * 3 / 4)?;
+    let src = if dy < 0 {
+        Rect::new(r.x, r.y - dy, r.w, r.h + dy)
+    } else {
+        Rect::new(r.x, r.y, r.w, r.h - dy)
+    };
+    let dst = src.translate(0, dy);
+    let mut dirty = r.subtract(&dst);
+    // Rows inside dst that differ from the shifted old rows.
+    let mut run: Option<i32> = None;
+    for y in dst.y..=dst.bottom() {
+        let differs = y < dst.bottom() && cur.row(y, r.x, r.right()) != prev.row(y - dy, r.x, r.right());
+        match (differs, run) {
+            (true, None) => run = Some(y),
+            (false, Some(s)) => {
+                dirty.push(Rect::new(r.x, s, r.w, y - s));
+                run = None;
+            }
+            _ => {}
+        }
+    }
+    Some((Move { src, dx: 0, dy }, crate::geom::merge(dirty, 0)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_is_found() {
+        let mut a = Frame::new(200, 300, pack(255, 255, 255));
+        for i in 0..20 {
+            a.fill(Rect::new(10 + (i * 7) % 50, 10 + i * 14, 60 + i, 8), pack(20, 20, (i * 10) as u8));
+        }
+        let mut b = a.clone();
+        b.apply_move(&Move {
+            src: Rect::new(0, 36, 200, 264),
+            dx: 0,
+            dy: -36,
+        });
+        b.fill(Rect::new(0, 264, 200, 36), pack(255, 255, 255));
+        b.fill(Rect::new(20, 280, 40, 8), pack(0, 0, 0));
+        let (m, dirty) = split_scroll(&a, &b, a.bounds()).expect("scroll");
+        assert_eq!(m.dy, -36);
+        assert!(dirty.iter().any(|d| d.contains(&Rect::new(20, 280, 40, 8))));
+        assert!(dirty.iter().map(|d| d.h).sum::<i32>() <= 40, "{dirty:?}");
+    }
 
     #[test]
     fn tile_diff_finds_changes() {

@@ -57,7 +57,11 @@ pub enum FeedEvent {
     Foreground(u32),
     /// A read of a window. `complete` as in `RefTable::assign`: refs missing from a complete read
     /// are gone.
-    Elements { win: u32, elements: Vec<UiaElement>, complete: bool },
+    Elements {
+        win: u32,
+        elements: Vec<UiaElement>,
+        complete: bool,
+    },
     /// One element changed (a property-changed event re-read by the engine).
     Changed { win: u32, element: UiaElement },
     /// Elements that left (structure-changed event).

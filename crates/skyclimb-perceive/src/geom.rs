@@ -48,7 +48,12 @@ impl Rect {
     }
 
     pub fn intersect(&self, o: &Rect) -> Option<Rect> {
-        let r = Rect::ltrb(self.x.max(o.x), self.y.max(o.y), self.right().min(o.right()), self.bottom().min(o.bottom()));
+        let r = Rect::ltrb(
+            self.x.max(o.x),
+            self.y.max(o.y),
+            self.right().min(o.right()),
+            self.bottom().min(o.bottom()),
+        );
         (!r.is_empty()).then_some(r)
     }
 
@@ -63,7 +68,12 @@ impl Rect {
         if o.is_empty() {
             return *self;
         }
-        Rect::ltrb(self.x.min(o.x), self.y.min(o.y), self.right().max(o.right()), self.bottom().max(o.bottom()))
+        Rect::ltrb(
+            self.x.min(o.x),
+            self.y.min(o.y),
+            self.right().max(o.right()),
+            self.bottom().max(o.bottom()),
+        )
     }
 
     pub fn inflate(&self, dx: i32, dy: i32) -> Rect {
@@ -74,7 +84,7 @@ impl Rect {
         Rect::new(self.x + dx, self.y + dy, self.w, self.h)
     }
 
-    pub fn clamp_to(&self, b: &Rect) -> Rect {
+    pub fn clip_to(&self, b: &Rect) -> Rect {
         self.intersect(b).unwrap_or_default()
     }
 

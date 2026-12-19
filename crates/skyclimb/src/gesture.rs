@@ -13,8 +13,8 @@
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use skyclimb_input::Status;
 use skyclimb_input::gesture::{self, Pt};
-use skyclimb_input::{Injector, Status, Target};
 
 use super::{CLICK_MAX_AGE, Capture, lookup};
 use crate::act::{Engine, GUIDE_REFUSAL};
@@ -134,25 +134,12 @@ impl Engine {
             return Err("the session is locked: synthetic input is impossible".into());
         }
         let (fg, _) = self.keys.foreground(hit.top, &[])?;
-        let stop = self.safety.stop.clone();
-        let mut inj = Injector::live();
-        inj.set_stop(stop.clone())
-            .set_policy(Box::new(|a| keys::policy_verdict(a.consequence(), keys::bypass_on())))
-            .set_restore_pointer(true)
-            .set_target(Target::Window(fg))
-            .set_point_check(Some(keys::point_check(keys::PointSig::of(&hit.node), None)))
-            .pin_generation(Some(self.gcfg.generation.load(Ordering::SeqCst)));
-        if let Some(m) = self.safety.monitor.as_ref() {
-            inj.attach(m);
-        }
-        {
-            let g = inj.guard_mut();
-            g.quiet_ms = 0;
-            g.allow_unknown_integrity = true;
-        }
-        keys::user_busy_wait(&stop);
-        let o = inj.gesture(&spec);
-        drop(inj);
+        let check = keys::point_check(keys::PointSig::of(&hit.node), None);
+        let o = match self.keys.gesture(fg, &spec, check) {
+            Ok(o) => o,
+            Err(keys::Sent::Refused(r)) => return Err(format!("refused: {r}; nothing was sent")),
+            Err(s) => return Err(format!("{s:?}")),
+        };
         let ms = o.elapsed_us / 1000;
         self.record(&[
             ("op", V::S("gesture")),

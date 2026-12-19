@@ -713,6 +713,12 @@ pub fn kill_children_on_exit() -> bool {
 }
 
 /// Local time as `YYYYMMDD-HHMMSS`.
+/// Local time now: (hour, minute, second).
+pub fn local_hms() -> (u16, u16, u16) {
+    let t = unsafe { GetLocalTime() };
+    (t.wHour, t.wMinute, t.wSecond)
+}
+
 pub fn local_timestamp() -> String {
     let t = unsafe { GetLocalTime() };
     format!(

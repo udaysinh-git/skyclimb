@@ -110,14 +110,25 @@ pub fn window_at(x: i32, y: i32) -> isize {
     unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPhysicalPoint(windows::Win32::Foundation::POINT { x, y }).0 as isize }
 }
 
-/// Retitles a window: the live bind check's "page change" on its own test window. Never used on
-/// anyone else's window.
+/// Asks the live bind check's own test window to retitle itself (its "page change"): adds " (page
+/// 2)" to its title, or takes it off. The window sets its own title, as a browser does on a new
+/// page, so the name change event comes from its process. Never used on anyone else's window.
 #[allow(dead_code)]
-pub fn retitle_test_window(h: isize, title: &str) -> bool {
-    let w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+pub fn retitle_test_window(h: isize, page2: bool) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW};
+    let mut out = 0usize;
     unsafe {
-        windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(HWND(h as *mut core::ffi::c_void), windows::core::PCWSTR(w.as_ptr()))
-            .is_ok()
+        SendMessageTimeoutW(
+            HWND(h as *mut core::ffi::c_void),
+            crate::sys::testwin::WM_RETITLE,
+            WPARAM(page2 as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            2000,
+            Some(&mut out),
+        )
+        .0 != 0
     }
 }
 
