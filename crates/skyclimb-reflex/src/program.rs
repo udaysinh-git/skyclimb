@@ -762,7 +762,14 @@ impl Program {
                     self.pause_for(PauseWhy::User, now, act);
                     return;
                 }
-                Err(ActError::Refused(_)) => self.stats.refused += 1,
+                Err(ActError::Refused(m)) => {
+                    // The first refusal's reason goes into the notes: a body that only ever gets
+                    // refused otherwise looks like one that never acts.
+                    if self.stats.refused == 0 && self.notes.len() < 20 {
+                        self.notes.push(clip(&format!("{} refused: {m}", a.short()), 200));
+                    }
+                    self.stats.refused += 1;
+                }
             }
         }
         if let Some(w) = out.wake {

@@ -242,6 +242,48 @@ fn windows_on(area: [i32; 4]) -> Vec<(Hwnd, [i32; 4])> {
         .collect()
 }
 
+/// The process a test run is limited to (`SKYCLIMB_TEST_ONLY_PID`), if any.
+fn test_only_pid() -> Option<u32> {
+    std::env::var("SKYCLIMB_TEST_ONLY_PID").ok().and_then(|v| v.trim().parse().ok())
+}
+
+/// A test run's picture of a display: everything that is not a visible part of a window of `pid`
+/// is painted black (other windows, the desktop, any overlay). Err when none of its windows is on
+/// that display, so nothing of the user's is ever sent.
+fn keep_only_pid(b: &mut Bitmap, area: [i32; 4], pid: u32) -> Result<(), String> {
+    let wins: Vec<([i32; 4], bool)> = win32::top_level_windows()
+        .into_iter()
+        .filter(|&h| {
+            let i = win32::info(h);
+            i.visible && !i.cloaked && !win32::is_minimized(h)
+        })
+        .filter_map(|h| {
+            let r = win32::frame_bounds(h).or_else(|| win32::window_rect(h))?;
+            overlaps(r, area).then(|| (r, win32::window_pid(h) == pid))
+        })
+        .collect();
+    if !wins.iter().any(|w| w.1) {
+        return Err("this test run pictures only its own windows, and none is on that display".into());
+    }
+    for y in 0..b.h {
+        let sy = area[1] + y as i32;
+        for x in 0..b.w {
+            let sx = area[0] + x as i32;
+            let ours = wins
+                .iter()
+                .find(|(r, _)| sx >= r[0] && sx < r[2] && sy >= r[1] && sy < r[3])
+                .is_some_and(|w| w.1);
+            if !ours {
+                let i = (y as usize * b.w as usize + x as usize) * 4;
+                b.px[i] = 0;
+                b.px[i + 1] = 0;
+                b.px[i + 2] = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The desktop is no window to bind a mark to.
 const NEVER_BIND: &[&str] = &["Progman", "WorkerW"];
 
@@ -478,6 +520,9 @@ impl Engine {
                 };
                 return Err(format!("capture came back blank ({why}); nothing sent"));
             }
+            if let Some(pid) = test_only_pid() {
+                keep_only_pid(&mut b, r, pid)?;
+            }
             let mut masked = 0;
             for m in before.iter().flat_map(|(_, v)| v) {
                 if png::mask(&mut b, [m[0] - r[0], m[1] - r[1], m[2] - r[0], m[3] - r[1]]) {
@@ -537,7 +582,16 @@ impl Engine {
     /// The worker's picture of a window or element, kept as a capture. Returns the bytes and how
     /// many password fields were masked.
     fn picture_of(&mut self, window: &str, what: &str, max: u32) -> Result<(Capture, Vec<u8>, u32), String> {
-        let (shot, target, crop, h) = self.window_shot(window, what, max)?;
+        // Always PNG from the worker, so `find` gets the exact pixels; a large picture is made a
+        // JPEG here when the caller takes one (a JPEG cannot be read back for `find`).
+        let (mut shot, target, crop, h) = self.window_shot(window, what, max & !JPEG_OK)?;
+        let pixels = png::decode(&shot.png);
+        if max & JPEG_OK != 0
+            && let Some(b) = &pixels
+            && b.w as u64 * b.h as u64 > PNG_MAX_PIXELS
+        {
+            shot.png = crate::extras::jpeg::encode(b, JPEG_QUALITY);
+        }
         let wr = win32::window_rect(target).unwrap_or(crop);
         // The crop clipped to the window, as the worker clipped it.
         let src = [crop[0].max(wr[0]), crop[1].max(wr[1]), 0, 0];
@@ -554,7 +608,7 @@ impl Engine {
             frame,
             at: Instant::now(),
         });
-        if let Some(b) = png::decode(&shot.png) {
+        if let Some(b) = pixels {
             keep_pixels(cap.id, b);
         }
         Ok((cap, shot.png, shot.masked))

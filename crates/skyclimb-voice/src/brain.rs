@@ -42,8 +42,9 @@ pub const PERCEIVE: &str = "The user has started speaking. Before the instructio
 list the windows and snapshot the foreground window. Do not act. Reply with: ready.";
 
 /// `desk` closes and arranges windows (pre-parsed close commands), `find` resolves what the
-/// user points at, `draw` shows guide-mode steps.
-pub const TOOLS: &[&str] = &["windows", "snapshot", "act", "batch", "desk", "find", "draw"];
+/// user points at, `draw` shows guide-mode steps, `note` reads app notes and the skills the
+/// prompt points to.
+pub const TOOLS: &[&str] = &["windows", "snapshot", "act", "batch", "desk", "find", "draw", "note"];
 
 /// The control pipe our session's server gets, so the pop-up reaches its own server.
 pub fn pipe_name() -> String {
