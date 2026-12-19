@@ -415,7 +415,7 @@ mod tests {
         assert_eq!(k("knight"), k("nite"));
         assert_eq!(k("Bhavesh"), k("bavesh"));
         assert_eq!(k("jack kim"), k("jackim"));
-        assert_eq!(k("Neev"), k("neeve"));
+        assert_eq!(k("Zeev"), k("zeeve"));
         assert_eq!(k("portfolio26"), k("portfolio twenty six"));
         assert_eq!(k("skyclimb"), k("skyclim"));
         assert_ne!(k("bomber"), k("bommer"));

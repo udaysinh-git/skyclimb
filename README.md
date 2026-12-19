@@ -547,3 +547,9 @@ A guide returns at once with an id (`GUIDE g2`) and the plan, then follows you. 
 ### M0 bench
 
 `skyclimb bench`, `skyclimb snapshot --launch <target>` and `skyclimb mutate-demo` measure UI Automation read strategies on apps the bench launches itself. Each run writes `runs/<timestamp>-bench.jsonl`; outline text and window titles are never logged. What the bench will and will not touch: it reads only the windows it launched itself and closes them with `WM_CLOSE`, and it skips an app that keeps a single window (File Explorer, Settings) when that app is already running. By default (`--profile scratch`) the browser and VS Code start with throwaway profiles in the temp folder, so your profile, tabs and restored sessions never load into a bench window. `--profile own` (or `SKYCLIMB_BENCH_PROFILE=own`) starts them with your real profile instead, prints a line saying so, and skips them when they are already running; it still reads and closes only the new window. The product itself always uses your own profile: `desk launch` and "open ..." by voice start apps the normal way. The throwaway profiles exist only for the bench.
+
+## Licence
+
+skyclimb's own code is under the MIT licence (see `LICENSE`). The word list in `crates/skyclimb-vocab/src/data` comes from SCOWL and keeps its own licence, in `SCOWL-LICENSE.txt` beside it.
+
+Nothing else is bundled. The speech model, the wake phrase model, the voice model and every reply voice are downloaded on your request from their publishers and stay under their publishers' licences; check a voice's licence before using it commercially. The optional icon detector for the screen store uses OmniParser's detection weights, which are AGPL-3.0; it is fetched only by `skyclimb-perceive models fetch`, and skyclimb works without it.

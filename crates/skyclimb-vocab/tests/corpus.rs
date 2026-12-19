@@ -33,7 +33,7 @@ fn owner_list() -> Vec<Word> {
         ("Siddharth", Kind::Name, &[][..]),
         ("Aishwarya", Kind::Name, &[][..]),
         ("Venkatesh", Kind::Name, &[][..]),
-        ("Neev", Kind::Project, &[][..]),
+        ("Zeev", Kind::Project, &[][..]),
         ("Namuchi", Kind::Project, &[][..]),
         ("agentdeck", Kind::Project, &["agent deck"][..]),
         ("Tether", Kind::Project, &[][..]),

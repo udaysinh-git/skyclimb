@@ -338,7 +338,7 @@ mod tests {
         assert_eq!(spelled("double you e b").as_deref(), Some("Web"));
         assert_eq!(spelled("S as in Sierra H R E Y A S").as_deref(), Some("Shreyas"));
         assert_eq!(spelled("p for papa r i y a").as_deref(), Some("Priya"));
-        assert_eq!(spelled("small n e e v").as_deref(), Some("neev"));
+        assert_eq!(spelled("small z e e v").as_deref(), Some("zeev"));
         assert_eq!(spelled("UDAY SINH").as_deref(), Some("Udaysinh"));
         assert_eq!(spelled("x ray y z").as_deref(), Some("Xyz"));
         assert_eq!(spelled("p o r t f o l i o 2 6").as_deref(), Some("Portfolio26"));
@@ -383,6 +383,6 @@ mod tests {
         assert_eq!(list[0].word, "UdaySinh");
         assert_eq!(list[0].sounds_like, vec!["uday singh"]);
         assert_eq!(with_known_case("Udaysinh", &list), "UdaySinh");
-        assert_eq!(with_known_case("Neev", &list), "Neev");
+        assert_eq!(with_known_case("Zeev", &list), "Zeev");
     }
 }

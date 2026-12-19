@@ -671,7 +671,7 @@ mod tests {
             Word::new("portfolio26").with_auto(true).with_kind(Kind::Project),
             Word::new("Shreyas").with_kind(Kind::Name),
             Word::new("Vikram").with_kind(Kind::Name),
-            Word::new("Neev").with_kind(Kind::Project),
+            Word::new("Zeev").with_kind(Kind::Project),
         ])
     }
 
@@ -688,8 +688,8 @@ mod tests {
             ("send it to sreyas", "send it to Shreyas"),
             ("open the portfolio 26 folder", "open the portfolio26 folder"),
             ("open uday singh's profile", "open UdaySinh's profile"),
-            ("open neave", "open Neev"),
-            ("open neev", "open neev"),
+            ("open zeave", "open Zeev"),
+            ("open zeev", "open zeev"),
             ("open discord", "open discord"),
         ] {
             assert_eq!(correct(heard, &l).text, want, "{heard}");
