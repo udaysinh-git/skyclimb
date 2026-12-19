@@ -1,6 +1,6 @@
 [package]
 name = "skyclimb"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 license = "Apache-2.0"
 description = "MCP server that reads Windows apps through UI Automation as text outlines and acts on them by ref"

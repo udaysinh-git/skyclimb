@@ -1,6 +1,6 @@
 [package]
 name = "skyclimb-ui"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 license = "Apache-2.0"
 description = "Hand-painted widgets and the settings window for the skyclimb voice pop-up"

@@ -1,6 +1,6 @@
 [package]
 name = "skyclimb-vocab"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 license = "Apache-2.0"
 description = "My words for skyclimb: a personal word list, a phonetic correction pass after speech recognition, spelling by voice, seeding from this computer, hot words and model context"

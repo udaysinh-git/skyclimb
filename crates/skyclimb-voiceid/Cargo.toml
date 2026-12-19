@@ -1,6 +1,6 @@
 [package]
 name = "skyclimb-voiceid"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 license = "Apache-2.0"
 description = "Local speaker verification for skyclimb: tells the enrolled owner's voice from other audio"

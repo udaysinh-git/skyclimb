@@ -1,6 +1,6 @@
 [package]
 name = "skyclimb-ramble"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 license = "Apache-2.0"
 description = "Understands rambling speech for skyclimb: repairs, filler, free phrasings of instant commands, early hints and a condensed model request"

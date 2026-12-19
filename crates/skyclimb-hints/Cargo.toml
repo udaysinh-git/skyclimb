@@ -1,6 +1,6 @@
 [package]
 name = "skyclimb-hints"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 license = "Apache-2.0"
 description = "Pure logic for skyclimb's spoken hint layer: which controls get numbered tags, their reading order, labels, placement, the spoken-number resolver and the 3 x 3 pointing grid"
