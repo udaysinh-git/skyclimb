@@ -1665,10 +1665,14 @@ mod tests {
         ]);
         let mut f = frame_with(&[(Rect::new(110, 60, 5, 5), pack(0, 0, 0))]);
         live.on_frame((0, 0), &f, &[], 10);
-        let g = live.last_wake().seq;
-        let wk = live.wait(g, Duration::from_secs(2)).expect("text read");
-        assert_eq!(wk.kind, WakeKind::Text);
-        let t = w.text().unwrap();
+        // The read runs on another thread and may finish before or after this line, so wait for
+        // its result and not for a wake numbered after "now".
+        let until = Instant::now() + Duration::from_secs(5);
+        while w.text().is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(live.last_wake().kind, WakeKind::Text);
+        let t = w.text().expect("text read");
         assert_eq!(t.text, "Level 15");
         assert_eq!(t.capture_us, 10);
         assert_eq!(t.phrases[0].0.x, 110);
