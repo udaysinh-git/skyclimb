@@ -7,6 +7,8 @@ description = "Voice pop-up for skyclimb: streams speech into a warm headless Cl
 publish = false
 
 [dependencies]
+# "stop watching" and the like end the engine's reflex programs.
+skyclimb-reflex = { path = "../skyclimb-reflex" }
 # My words: correction pass, spelling by voice, seeding, model context, hot words.
 skyclimb-vocab = { path = "../skyclimb-vocab" }
 # Instant local commands (window layout, focus, launch, undo) and the window operations they use.

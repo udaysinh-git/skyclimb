@@ -35,6 +35,8 @@ use serde_json::{Value, json};
 
 #[path = "check_bind.rs"]
 mod bind;
+#[path = "check_dino.rs"]
+pub(crate) mod dino;
 #[path = "check_extras.rs"]
 mod extras;
 #[path = "check_features.rs"]
@@ -45,8 +47,12 @@ mod gesture;
 mod guide;
 #[path = "check_hang.rs"]
 mod hang;
+#[path = "check_reflex.rs"]
+mod reflex;
 #[path = "check_safety.rs"]
 mod safety;
+#[path = "check_screen.rs"]
+mod screen;
 
 use crate::apps;
 use crate::mutate;
@@ -543,6 +549,21 @@ pub fn run(o: Opts) -> Result<(), String> {
         }
         if first && want("bind") {
             flows.push(("bind", bind::run(&exe)));
+        }
+        // The screen store: only when asked by name (its capture threads watch the test window).
+        if first && o.flows.iter().any(|x| x == "screen") {
+            flows.push(("screen", screen::run(&exe)));
+        }
+        // Reflex programs act on the arena on their own: only when asked by name.
+        if first && o.flows.iter().any(|x| x == "reflex") {
+            flows.push(("reflex", reflex::run(&exe)));
+        }
+        // The runner rule on the dino stand-in: about a minute per seed, only when asked by name.
+        if first && o.flows.iter().any(|x| x == "dino") {
+            flows.push(("dino", dino::run(&exe)));
+        }
+        if first && o.flows.iter().any(|x| x == "chrome-dino") {
+            flows.push(("chrome-dino", dino::run_chrome(&exe)));
         }
         // Moves the real pointer: only when asked by name.
         if first && o.flows.iter().any(|x| x == "gesture") {

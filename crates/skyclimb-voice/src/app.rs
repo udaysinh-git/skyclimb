@@ -213,6 +213,8 @@ pub enum ListenCmd {
 
 /// Recogniser delay used to date a pointing word when the recogniser gives no word times: the
 /// median from speech start to first words measured by `bench` on the saved clips.
+/// Longest wait for the screen block when the words are ready before it.
+const SCREEN_WAIT: Duration = Duration::from_millis(300);
 const PARTIAL_DELAY: Duration = Duration::from_millis(360);
 /// How long a clause waits for the engine's `point` answer before it goes without it.
 const POINT_WAIT: Duration = Duration::from_millis(700);
@@ -584,6 +586,8 @@ struct Core {
     brain_ready: bool,
     primed: bool,
     perceiving: bool,
+    /// The screen store's block for the next text to the model (`screenctx`).
+    screen: crate::screenctx::ScreenCtx,
     input_started: bool,
     input_done: Option<Instant>,
     clauses: Vec<Clause>,
@@ -788,6 +792,7 @@ impl Core {
             brain_ready: false,
             primed: false,
             perceiving: false,
+            screen: Default::default(),
             input_started: false,
             wake: Wake::default(),
             input_done: None,
@@ -979,6 +984,7 @@ pub fn run(o: CoreOpts, tx: Sender<Ev>, rx: Receiver<Ev>, popup: Option<PopupHan
             match Brain::spawn(&cfg, tx.clone()) {
                 Ok(b) => {
                     c.brain = Some(Box::new(b));
+                    c.screen.reset();
                     c.side.cfg = Some(cfg.clone());
                     c.brain_spawned = Some(t);
                     timing::event("brain_spawned", Instant::now(), json!({ "model": cfg.model }));
@@ -2767,6 +2773,10 @@ impl Core {
         if !self.o.perceive || !self.primed || self.busy() {
             return;
         }
+        // With screen reading on, the first request already carries a first look.
+        if self.screen_pipe().is_some() {
+            return;
+        }
         if let Some(b) = self.brain.as_mut()
             && b.send(PERCEIVE).is_ok()
         {
@@ -3156,6 +3166,10 @@ impl Core {
             speech_start: Some(start),
             ..Rec::default()
         };
+        // What is on screen, asked for now so it is ready when the words go to the model.
+        if let Some(pipe) = self.screen_pipe() {
+            self.screen.request(&pipe);
+        }
         if self.o.instant {
             self.settle_waiting_clause();
             let busy = self.task_running();
@@ -3455,6 +3469,29 @@ impl Core {
                 }
                 Answer::Unclear => {}
             }
+        }
+        // "stop watching", "stop that one", "stop r2": the engine's reflex programs end, nothing else
+        // stops (a bare "stop" is never one of these).
+        if let Some(sel) = skyclimb_reflex::voice::parse(text)
+            && let ControlChoice::Pipe(name) = &self.o.control
+        {
+            let msg = format!("reflex stop {}", sel_word(&sel));
+            let reply = crate::control::exchange(name, &msg).into_result();
+            timing::event("reflex_stop", now, json!({ "ok": reply.is_ok() }));
+            let said = match reply {
+                Ok(r) if r.starts_with("no running program") => "Nothing is being watched.".to_string(),
+                Ok(r) => format!(
+                    "Stopped watching: {} program(s).",
+                    r.lines().filter(|l| l.contains("ended")).count().max(1)
+                ),
+                Err(_) => "I could not reach the engine to stop watching.".to_string(),
+            };
+            self.voice.note(&said);
+            rec.path = "reflex_stop";
+            rec.fire = Some(now);
+            rec.done = Some(Instant::now());
+            self.finish(std::mem::take(rec));
+            return true;
         }
         let Some(c) = phrases::control(text) else { return false };
         if let Ctl::MaybeVoice(w) = &c
@@ -4936,7 +4973,36 @@ impl Core {
         });
     }
 
+    /// The engine's control pipe when screen reading is on.
+    fn screen_pipe(&self) -> Option<String> {
+        match &self.o.control {
+            ControlChoice::Pipe(name) if self.ui_set.screen_reading => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    /// The text for the main session: the words, then the screen block asked for at clause start
+    /// (waited for briefly). Only its size and timing are logged.
+    fn with_screen(&mut self, words: &str) -> String {
+        if self.screen_pipe().is_none() {
+            return words.to_string();
+        }
+        let b = self.screen.take(SCREEN_WAIT);
+        let (tokens, took, empty, got) = match &b {
+            Some(b) => (b.text.len() / 4, b.took.as_micros() as u64, b.empty, true),
+            None => (0, 0, false, false),
+        };
+        let out = self.screen.for_main(words, b);
+        timing::event(
+            "screen_block",
+            Instant::now(),
+            json!({ "got": got, "tokens_est": tokens, "fetch_us": took, "empty": empty, "added": out.len() > words.len() }),
+        );
+        out
+    }
+
     fn send(&mut self, mut c: Clause) {
+        let to_model = self.with_screen(&c.text);
         let Some(b) = self.brain.as_mut() else {
             if !self.o.console_transcripts {
                 self.set_status(&format!("Heard: {}", c.text));
@@ -4946,7 +5012,7 @@ impl Core {
             self.finish(rec);
             return;
         };
-        match b.send(&c.text) {
+        match b.send(&to_model) {
             Ok(()) => {
                 let now = Instant::now();
                 timing::event(
@@ -5401,8 +5467,13 @@ impl Core {
 
     /// Starts `text` as a task of its own in session `slot`. False when that session is gone.
     fn start_side(&mut self, slot: u32, text: String, mut rec: Rec, qid: Option<u32>, fg: isize, routed: bool) -> bool {
+        // A side session starts from a full look at the screen (it has seen no earlier block).
+        let to_model = match self.screen_pipe().and_then(|p| crate::screenctx::fetch(&p, 0)) {
+            Some(b) => format!("{text}\n{}", b.text),
+            None => text.clone(),
+        };
         let Some(link) = self.side.links.get_mut(&slot) else { return false };
-        if let Err(e) = link.send(&text) {
+        if let Err(e) = link.send(&to_model) {
             timing::event("side_send_failed", Instant::now(), json!({ "slot": slot, "detail": e }));
             self.close_side(slot, "send failed");
             return false;
@@ -6212,6 +6283,17 @@ pub fn play_samples(audio: &[f32], tx: &Sender<Ev>) {
         }
     }
     let _ = tx.send(Ev::InputDone);
+}
+
+/// A reflex selection as the engine's `reflex stop` takes it.
+fn sel_word(s: &skyclimb_reflex::runtime::Select) -> String {
+    use skyclimb_reflex::runtime::Select;
+    match s {
+        Select::All => "all".into(),
+        Select::Last => "last".into(),
+        Select::Id(n) => format!("r{n}"),
+        Select::Name(n) => n.clone(),
+    }
 }
 
 #[cfg(test)]

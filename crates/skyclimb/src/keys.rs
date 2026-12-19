@@ -322,6 +322,18 @@ pub fn point_check(src: PointSig, dst: Option<PointSig>) -> PointCheck {
 }
 
 /// Bypass ("Never ask", the default) is on: set with `bypass_extras` whenever the level changes.
+/// The reflex runtime's own injector, built the way `Keys::new` builds the engine's: the same stop
+/// signal, policy and takeover monitor (and so the same own-window guard). No pointer restore: a
+/// program that moves the pointer means it.
+pub fn reflex_injector(stop: StopSignal, monitor: Option<&TakeoverMonitor>) -> Injector {
+    let mut inj = Injector::live();
+    inj.set_stop(stop).set_policy(policy()).set_restore_pointer(false);
+    if let Some(m) = monitor {
+        inj.attach(m);
+    }
+    inj
+}
+
 pub fn bypass_on() -> bool {
     BYPASS.load(std::sync::atomic::Ordering::Relaxed)
 }

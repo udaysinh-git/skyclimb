@@ -206,6 +206,12 @@ pub struct Settings {
     /// Which model takes a task: "auto" sends short tasks that name the control to the quick model
     /// and keeps the main model for the rest; "main" always uses the main model.
     pub model_route: String,
+    /// The live screen store in the engine: each spoken request carries what is on screen and what
+    /// the last action changed, so the model need not look first. Off: nothing is captured.
+    pub screen_reading: bool,
+    /// Apps (exe names) the screen store never reads, on top of its defaults (password managers,
+    /// credential prompts, UAC, the lock screen).
+    pub screen_exclude: Vec<String>,
 
     // Safety (engine flags).
     pub approvals: Approvals,
@@ -284,6 +290,8 @@ impl Default for Settings {
             parallel_tasks: 1,
             quick_model: "sonnet".into(),
             model_route: "auto".into(),
+            screen_reading: true,
+            screen_exclude: Vec::new(),
             // The owner's decision: everything on, bypass included; each is a plain toggle.
             approvals: Approvals::Bypass,
             drag: true,
@@ -342,6 +350,8 @@ pub enum Field {
     ParallelTasks,
     QuickModel,
     ModelRoute,
+    ScreenReading,
+    ScreenExclude,
     Approvals,
     Drag,
     Images,
@@ -375,7 +385,15 @@ impl Field {
         use Field::*;
         matches!(
             self,
-            Stt | SpeechModel | ClaudeModel | Mode | UnpairedControl | Pointer | PointerInCapture | Hotwords
+            Stt | SpeechModel
+                | ClaudeModel
+                | Mode
+                | UnpairedControl
+                | Pointer
+                | PointerInCapture
+                | Hotwords
+                | ScreenReading
+                | ScreenExclude
         )
     }
 
@@ -408,6 +426,8 @@ impl Field {
             ParallelTasks => "parallel_tasks",
             QuickModel => "quick_model",
             ModelRoute => "model_route",
+            ScreenReading => "screen_reading",
+            ScreenExclude => "screen_exclude",
             Approvals => "approvals",
             Drag => "drag",
             Images => "images",
@@ -579,6 +599,17 @@ impl Settings {
             "main" | "always" | "always opus" => "main".into(),
             _ => "auto".into(),
         };
+        // Exe names only: lower case, no paths, no duplicates, a sane number.
+        let mut ex: Vec<String> = Vec::new();
+        for a in &self.screen_exclude {
+            let a = a.trim().to_ascii_lowercase();
+            let a = a.rsplit(['\\', '/']).next().unwrap_or_default().to_string();
+            if !a.is_empty() && a.len() <= 80 && !a.contains(',') && !ex.contains(&a) {
+                ex.push(a);
+            }
+        }
+        ex.truncate(50);
+        self.screen_exclude = ex;
         for h in [&mut self.hotkey_talk, &mut self.hotkey_type, &mut self.hotkey_stop] {
             if h.eq_ignore_ascii_case("none") {
                 *h = "none".into();
@@ -683,6 +714,8 @@ pub const ALL_FIELDS: &[Field] = {
         ParallelTasks,
         QuickModel,
         ModelRoute,
+        ScreenReading,
+        ScreenExclude,
         Approvals,
         Drag,
         Images,

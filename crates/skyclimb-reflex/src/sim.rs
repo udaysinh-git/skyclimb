@@ -334,7 +334,11 @@ impl Field {
                         return Vec::new();
                     }
                     let n = if self.sel > 0 { self.sel } else { 1 };
-                    let start = if self.sel == 0 && chord == "backspace" { self.caret.saturating_sub(1) } else { self.caret };
+                    let start = if self.sel == 0 && chord == "backspace" {
+                        self.caret.saturating_sub(1)
+                    } else {
+                        self.caret
+                    };
                     let end = (start + n).min(self.text.len());
                     self.sel = 0;
                     self.caret = start;
@@ -758,7 +762,10 @@ impl World for DinoWorld {
                     self.cleared,
                     self.jumps
                 ),
-                None => format!("{} obstacles cleared, {} jumps, top speed {:.0} px/s", self.cleared, self.jumps, self.v),
+                None => format!(
+                    "{} obstacles cleared, {} jumps, top speed {:.0} px/s",
+                    self.cleared, self.jumps, self.v
+                ),
             },
         )
     }
@@ -1000,7 +1007,11 @@ impl World for FollowWorld {
         let share = self.inside as f64 / self.n.max(1) as f64;
         (
             share > 0.9,
-            format!("pointer {:.1} px from the target centre on average, inside it {:.0}% of the time", mean, share * 100.0),
+            format!(
+                "pointer {:.1} px from the target centre on average, inside it {:.0}% of the time",
+                mean,
+                share * 100.0
+            ),
         )
     }
 }
@@ -1217,7 +1228,10 @@ impl World for ReactionWorld {
 
     fn outcome(&self) -> (bool, String) {
         match self.clicked {
-            Some(c) if !self.early => (true, format!("reaction {:.1} ms (a person: about 273 ms)", (c - self.at) as f64 / 1e3)),
+            Some(c) if !self.early => (
+                true,
+                format!("reaction {:.1} ms (a person: about 273 ms)", (c - self.at) as f64 / 1e3),
+            ),
             _ => (false, format!("clicked {:?}, early {}", self.clicked, self.early)),
         }
     }

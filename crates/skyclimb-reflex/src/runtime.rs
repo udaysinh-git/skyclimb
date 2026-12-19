@@ -120,7 +120,10 @@ impl Core {
             life % 60
         );
         if p.needs_input() {
-            line.push_str(&format!(", acts only while {} is in front and pauses while the user uses it", p.scope.label));
+            line.push_str(&format!(
+                ", acts only while {} is in front and pauses while the user uses it",
+                p.scope.label
+            ));
         }
         line.push('.');
         for w in warn {
@@ -202,7 +205,10 @@ impl Core {
 
     /// Removes and returns the reports `sel` waits for, if those programs have all ended.
     fn take_ended(&mut self, sel: &Select, ids: &[u32]) -> Option<Vec<Summary>> {
-        let running = self.programs.iter().any(|p| ids.contains(&p.id) || matches!(sel, Select::Name(n) if p.name.eq_ignore_ascii_case(n)));
+        let running = self
+            .programs
+            .iter()
+            .any(|p| ids.contains(&p.id) || matches!(sel, Select::Name(n) if p.name.eq_ignore_ascii_case(n)));
         if running {
             return None;
         }
@@ -417,7 +423,9 @@ impl Runtime {
         // Evaluate at once, and start the ticker.
         g.poke = true;
         if r.is_ok() {
-            self.sh.period_us.store(1_000_000 / g.core.tick_hz().max(1) as u64, Ordering::SeqCst);
+            self.sh
+                .period_us
+                .store(1_000_000 / g.core.tick_hz().max(1) as u64, Ordering::SeqCst);
             self.sh.active.store(true, Ordering::SeqCst);
         }
         drop(g);
@@ -454,7 +462,7 @@ impl Runtime {
         }
         self.sh.ended.notify_all();
         if let Some(h) = &self.sh.hooks.on_end {
-            v.iter().for_each(|s| h(s));
+            v.iter().for_each(h);
         }
         if let (Some(h), Some(st)) = (&self.sh.hooks.on_status, status) {
             h(&st);
@@ -509,7 +517,12 @@ impl Runtime {
                     mine.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; ")
                 );
             }
-            g = self.sh.ended.wait_timeout(g, left).map(|(g, _)| g).unwrap_or_else(|p| p.into_inner().0);
+            g = self
+                .sh
+                .ended
+                .wait_timeout(g, left)
+                .map(|(g, _)| g)
+                .unwrap_or_else(|p| p.into_inner().0);
         }
     }
 
@@ -669,7 +682,7 @@ fn run(sh: Arc<Shared>, stop: Option<StopSignal>) {
         if !ended.is_empty() {
             sh.ended.notify_all();
             if let Some(h) = &sh.hooks.on_end {
-                ended.iter().for_each(|s| h(s));
+                ended.iter().for_each(h);
             }
         }
         if let Some(h) = &sh.hooks.on_status {

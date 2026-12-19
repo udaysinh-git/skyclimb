@@ -310,6 +310,29 @@ pub fn find_in_picture(cap: &str, query: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// A screen point as a point on an identity "picture" of its display (picture pixel = screen
+/// pixel), kept like a capture, so a `vN` or `sN` from the screen store is clicked or drawn on by
+/// the picture path with all its fences. Returns the capture id and the point in it.
+pub fn identity_point(x: i32, y: i32) -> Result<(String, i32, i32), String> {
+    let mons = displays()?;
+    let (i, r) = mons
+        .iter()
+        .enumerate()
+        .find(|(_, r)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+        .ok_or_else(|| format!("{x},{y} is on no display"))?;
+    let cap = keep(Capture {
+        id: 0,
+        src: *r,
+        w: (r[2] - r[0]) as u32,
+        h: (r[3] - r[1]) as u32,
+        display: i,
+        hwnd: 0,
+        frame: [0; 4],
+        at: Instant::now(),
+    });
+    Ok((format!("c{}", cap.id), x - r[0], y - r[1]))
+}
+
 /// A kept capture by `cN`.
 pub fn lookup(s: &str) -> Result<Capture, String> {
     let n = capture_ref(s).ok_or_else(|| format!("{s:?} is not a picture id cN"))?;

@@ -298,8 +298,13 @@ impl Server {
 }
 
 /// Pending lines for the result (marks gone, steps the user did, control messages), as `note:` lines.
+/// The caption task slot of reflex programs' status line (the pop-up uses 1 to 8).
+const REFLEX_TASK: u8 = 9;
+
 fn notes(e: &Engine) -> String {
-    let v: Vec<String> = e.notes.lock().map(|mut n| std::mem::take(&mut *n)).unwrap_or_default();
+    let mut v: Vec<String> = e.notes.lock().map(|mut n| std::mem::take(&mut *n)).unwrap_or_default();
+    // Reflex programs' end reports.
+    v.extend(crate::reflex_glue::take_reports());
     v.iter().map(|n| format!("note: {n}\n")).collect()
 }
 
@@ -360,6 +365,20 @@ impl Server {
     async fn act(&self, Parameters(a): Parameters<ActArgs>) -> Result<String, String> {
         self.call(Kind::Act, move |e| {
             e.marks.end_turn();
+            // A screen store id (vN text or icon, sN sprite): its centre, through the picture path.
+            if let Some(at) = a.eref.as_deref().and_then(crate::screen::point_of) {
+                let (x, y) = at?;
+                if a.target.is_some() || !matches!(a.op.as_str(), "click" | "drag") {
+                    return Err("on a vN or sN: op click, or drag with a gesture value".into());
+                }
+                let (cap, px, py) = crate::extras::vision::identity_point(x, y)?;
+                let at = format!("{px},{py}");
+                if a.op == "drag" {
+                    let v = a.value.ok_or("value missing: a gesture (circle rN, line X,Y, hold MS)")?;
+                    return e.gesture_picture(&cap, Some(&at), &v, a.approval);
+                }
+                return e.click_picture(&cap, &at, a.value.as_deref(), a.approval);
+            }
             // A picture point: a coordinate click through the mouse-fallback path.
             if crate::extras::vision::capture_ref(&a.window).is_some() {
                 if a.target.is_some() || !matches!(a.op.as_str(), "click" | "drag") {
@@ -429,6 +448,32 @@ impl Server {
             return self.call(kind, move |e| e.guide_do(Some(&id), &what, a.approval, false)).await;
         }
         let window = a.window.ok_or("window missing")?;
+        // A reflex program (`watch`): armed or run off the engine lock, since `wait` blocks.
+        let watching = |s: &serde_json::Value| s.get("op").and_then(|v| v.as_str()) == Some("watch");
+        if a.steps.iter().any(watching) {
+            let [step] = a.steps.as_slice() else {
+                return Err("watch must be the only step of its batch".into());
+            };
+            if self.stop.is_set() {
+                return Err("STOPPED by user".into());
+            }
+            let value = step.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let engine = self.engine.clone();
+            return tokio::task::spawn_blocking(move || {
+                let mut out = crate::reflex_glue::command(&value, || {
+                    // Held only to resolve wN or cN.
+                    let mut e = engine.lock().map_err(|_| "engine unavailable".to_string())?;
+                    e.reflex_scope(&window)
+                })?;
+                if let Ok(e) = engine.try_lock() {
+                    out.push('\n');
+                    out.push_str(&notes(&e));
+                }
+                Ok(out.trim_end().to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        }
         let mode = match a.mode.as_deref().unwrap_or("run") {
             "run" => None,
             "guide" => Some(crate::guide::Mode::Guide),
@@ -615,6 +660,7 @@ impl Control {
     /// resume must carry.
     fn stop_now(&self) -> String {
         self.stop.trip_and_release(StopSource::Programmatic);
+        crate::reflex_glue::stop_all();
         let g = self.stop.generation();
         let n = crate::queue::stop_running();
         if n > 0 {
@@ -868,6 +914,44 @@ impl Control {
                     }
                     _ => "testpoint X Y PID".into(),
                 }
+            }
+            // The screen store's block for the pop-up's context: `scene 0` a first look at the window
+            // in front, `scene N` what changed since seq N. Only its size and time are logged.
+            // Reflex programs: `reflex stop SEL` (the pop-up's "stop watching") and `reflex list`.
+            ("reflex", Some(_)) => {
+                if !(rest.starts_with("stop") || rest == "list") {
+                    return "refused: reflex takes stop SEL or list".into();
+                }
+                let out = crate::reflex_glue::command(rest, || Err("arming is a tool call".into())).unwrap_or_else(|e| format!("error: {e}"));
+                match (rest == "list", crate::reflex_glue::latency_line()) {
+                    // First: a pipe reader may take only the first line.
+                    (true, Some(l)) => format!("{l}; {out}"),
+                    _ => out,
+                }
+            }
+            ("scene", Some("memory")) => {
+                let (mb, det) = crate::screen::memory();
+                format!("working set {mb:.1} MB, detector {}", if det { "loaded" } else { "not loaded" })
+            }
+            ("scene", _) => {
+                let since = arg.and_then(|a| a.parse::<u64>().ok()).unwrap_or(0);
+                let t = std::time::Instant::now();
+                let mut engine = self.lock_briefly().ok();
+                if let Some(e) = engine.as_deref_mut() {
+                    let _ = crate::screen::prepare(e);
+                }
+                let (text, tokens, empty) = crate::screen::scene_text(since);
+                if let Some(e) = engine.as_deref_mut() {
+                    e.record(&[
+                        ("op", crate::log::V::S("scene")),
+                        ("since", crate::log::V::U(since)),
+                        ("tokens", crate::log::V::U(tokens as u64)),
+                        ("empty", crate::log::V::U(u64::from(empty))),
+                        ("us", crate::log::V::U(t.elapsed().as_micros() as u64)),
+                    ]);
+                }
+                // One line on the pipe: `%`, line breaks and returns escaped (the pop-up's `pipe_text`).
+                text.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A")
             }
             // The user's words for the task starting now: only whether they mention the clipboard
             // is kept (a paste they asked for runs without a question at "Only the dangerous ones").
@@ -1298,6 +1382,8 @@ pub fn run(o: ServeOpts) -> Result<(), String> {
     let guide = o.cfg.guide;
     let engine = Engine::new(log, o.cfg)?;
     crate::cursor::start(engine.cursor.clone());
+    // The live screen store (off with SKYCLIMB_PERCEIVE=off): capture threads, memory only.
+    crate::screen::start();
     eprintln!("skyclimb: approvals {}{}", mode.name(), if guide { ", guide mode" } else { "" });
     if let Ok(l) = crate::link::lock(&engine.worker) {
         match l.mode() {
@@ -1371,6 +1457,11 @@ pub fn run(o: ServeOpts) -> Result<(), String> {
     let hub_secret = pair.clone();
     let hotkey_works = engine.safety.hotkey_error.is_none() && !crate::safety::stop_key_off(&engine.safety.settings.stop_chord);
     let raw_works = engine.safety.monitor.is_some();
+    let reflex_parts = (
+        crate::keys::reflex_injector(engine.safety.stop.clone(), engine.safety.monitor.as_ref()),
+        engine.safety.stop.clone(),
+        engine.safety.monitor.as_ref().map(|m| m.activity()),
+    );
     let control = Control {
         store: engine.gcfg.store.clone(),
         prompts: engine.gcfg.prompts.clone(),
@@ -1386,6 +1477,29 @@ pub fn run(o: ServeOpts) -> Result<(), String> {
         pair,
         unpaired_control: o.unpaired_control,
     };
+    // Reflex programs: their own injector (same stop, policy and takeover monitor), a status caption
+    // in task slot 9.
+    {
+        let captions = control.captions.clone();
+        let (inj, stop, activity) = reflex_parts;
+        crate::reflex_glue::start_global(control.engine.clone(), inj, stop, activity, move |text: &str| {
+            let ov = captions.overlay();
+            if text.is_empty() {
+                captions.clear_task(ov.as_ref(), REFLEX_TASK);
+            } else if let Some(ov) = ov {
+                captions.show(
+                    &ov,
+                    crate::caption::Line {
+                        kind: skyclimb_overlay::ReplyKind::Status,
+                        bar: None,
+                        at: None,
+                        task: REFLEX_TASK,
+                        text: text.to_string(),
+                    },
+                );
+            }
+        });
+    }
     // A stop revokes every approval, waiting or granted, and takes the request off the pop-up.
     let (stop_rx, store, prompts, gen_of) = (
         control.stop.subscribe(),
@@ -1497,6 +1611,7 @@ pub fn run(o: ServeOpts) -> Result<(), String> {
     });
     // Do not wait long on a blocking task that may be stuck behind a hung provider.
     rt.shutdown_timeout(Duration::from_secs(1));
+    crate::screen::stop();
     // Nothing stays held, and a clipboard a paste swapped out goes back, however the session ended.
     skyclimb_input::emergency_release();
     skyclimb_input::clipboard::restore_pending();

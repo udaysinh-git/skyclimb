@@ -474,7 +474,8 @@ fn fire_rule_deletes_from_the_end_and_keeps_the_egg() {
 #[test]
 fn wake_note_vars_and_report() {
     let mut r = Rig::new(scene());
-    r.arm("var n = 0\nevery 100ms do set n = n + 1, note 'n is {n}' max 3\non n >= 3 do wake 'counted {n}'").unwrap();
+    r.arm("var n = 0\nevery 100ms do set n = n + 1, note 'n is {n}' max 3\non n >= 3 do wake 'counted {n}'")
+        .unwrap();
     let ended = r.run_to(1000);
     assert_eq!(ended[0].end, End::Woke("counted 3".into()));
     let line = ended[0].line();
@@ -485,7 +486,7 @@ fn wake_note_vars_and_report() {
 #[test]
 fn wait_action_delays_the_rest() {
     let mut r = Rig::new(scene());
-    r.arm("on exists(e5) do press a, wait 300ms, press b").unwrap();
+    r.arm("on exists(e5) do press a, wait 300ms, press b once").unwrap();
     let ended = r.run_to(1000);
     let log = r.rec.log.lock().unwrap().clone();
     assert_eq!(log.len(), 2);
@@ -522,7 +523,8 @@ fn blob_velocity_is_tracked_between_frames() {
         vel: (0.0, 0.0),
     });
     let mut r = Rig::new(sc);
-    r.arm("let o = blob(#535353 in all)\non o.vx < -400 do wake 'fast {round(o.vx)}'").unwrap();
+    r.arm("let o = blob(#535353 in all)\non o.vx < -400 do wake 'fast {round(o.vx)}'")
+        .unwrap();
     // 600 px/s to the left: 10 px per 16.7 ms frame.
     let mut ended = Vec::new();
     for k in 0..30 {
@@ -545,7 +547,13 @@ fn blob_velocity_is_tracked_between_frames() {
 // The thread
 
 fn thread_rt(feed: &SceneFeed, rec: &Rec, stop: Option<skyclimb_input::StopSignal>) -> Runtime {
-    Runtime::start(Limits::default(), Box::new(feed.sensors()), Box::new(rec.clone()), stop, Hooks::default())
+    Runtime::start(
+        Limits::default(),
+        Box::new(feed.sensors()),
+        Box::new(rec.clone()),
+        stop,
+        Hooks::default(),
+    )
 }
 
 #[test]
@@ -638,4 +646,72 @@ fn cancel_by_voice_selection() {
     let sel = crate::voice::parse("stop watching the dino").unwrap();
     let ended = r.core.cancel(&sel, "voice", r.t, &mut r.rec);
     assert_eq!(ended[0].name, "dino");
+}
+
+// ------------------------------------------------------------------------------------------------
+// Simulated runs of the worked examples
+
+#[test]
+fn every_worked_example_succeeds_in_the_simulator() {
+    let cfg = crate::sim::SimConfig::default();
+    for e in crate::examples::all() {
+        let r = crate::examples::evaluate(&e, 3, &cfg);
+        assert_eq!(r.ok, r.runs, "{}: {}", e.name, r.detail);
+        assert_eq!(r.missed, 0, "{}: {}", e.name, r.detail);
+        if let Some(p50) = crate::sim::percentile(&r.latencies_us, 0.5) {
+            assert!(p50 < 30_000, "{}: median {p50} us", e.name);
+        }
+    }
+}
+
+#[test]
+fn tick_only_still_meets_the_target_at_60_hz() {
+    let cfg = crate::sim::SimConfig {
+        event_wake: false,
+        ..crate::sim::SimConfig::default()
+    };
+    let mut all = Vec::new();
+    for name in ["fire", "dino", "button", "reaction"] {
+        let e = crate::examples::all().into_iter().find(|e| e.name == name).unwrap();
+        let r = crate::examples::evaluate(&e, 3, &cfg);
+        assert_eq!(r.ok, r.runs, "{}: {}", e.name, r.detail);
+        all.extend(r.latencies_us);
+    }
+    assert!(crate::sim::percentile(&all, 0.5).unwrap() < 30_000);
+}
+
+#[test]
+fn the_dino_needs_the_reflex_layer() {
+    // The same rule with the input landing 100 ms late (a fast local model in the loop) crashes.
+    let e = crate::examples::all().into_iter().find(|e| e.name == "dino").unwrap();
+    let cfg = crate::sim::SimConfig {
+        extra_delay_us: 100_000,
+        ..crate::sim::SimConfig::default()
+    };
+    let r = crate::examples::evaluate(&e, 3, &cfg);
+    assert_eq!(r.ok, 0, "{}", r.detail);
+}
+
+#[test]
+fn feeding_pauses_while_the_user_types_and_catches_up() {
+    // The user types from 99 s to 106 s; the feed due at 100 s waits for 1.5 s of quiet after it.
+    // (A burst longer than the 10 s of slack in a 50 s period would starve the caterpillar.)
+    let mut w = crate::sim::FeedWorld::new(Some((99_000_000, 106_000_000)));
+    let cfg = crate::sim::SimConfig {
+        duration_us: 200_000_000,
+        step_us: 1000,
+        ..crate::sim::SimConfig::default()
+    };
+    let run = crate::sim::run(&mut w, crate::examples::FEED, &cfg);
+    assert!(run.ok, "{}", run.detail);
+    let feeds: Vec<u64> = run
+        .actions
+        .iter()
+        .filter(|(_, a)| matches!(a, Act::Type { .. }))
+        .map(|(t, _)| *t / 1000)
+        .collect();
+    assert!(feeds.iter().all(|t| !(99_000..107_500).contains(t)), "{feeds:?}");
+    assert!(feeds.iter().any(|t| (107_500..108_000).contains(t)), "{feeds:?}");
+    let s = run.summary.unwrap();
+    assert!(s.stats.paused_user_us > 7_000_000, "{:?}", s.stats);
 }

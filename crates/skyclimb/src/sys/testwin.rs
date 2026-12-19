@@ -1405,6 +1405,457 @@ unsafe fn canvas_window(inst: windows::Win32::Foundation::HINSTANCE, main: HWND)
     }
 }
 
+// The arena (`SKYCLIMB_TEST_ARENA=1`): a separate window "skyclimb test arena" for the screen store
+// and the reflex layer. A custom-drawn area (no UI Automation inside) shows ClearType text
+// ("Score N  Time S") and a dark block that slides left; a space press while the block is past the
+// line counts as a reaction, timed from the first frame painted with the block past it. An `Inbox`
+// edit gets `#` (to be deleted) and `@` (to be kept) appended in turn; a `Claim` button enables
+// after a delay. Every reaction time goes into the read-only `Results` edit, which `probe_arena`
+// reads.
+pub const ARENA_TITLE: &str = "skyclimb test arena";
+pub const ARENA_CLASS: &str = "SkyclimbTestArenaMain";
+/// The custom-drawn area's size; the block reacts at `ARENA_LINE` (client x of its left edge).
+pub const ARENA_W: i32 = 480;
+pub const ARENA_H: i32 = 240;
+pub const ARENA_LINE: i32 = 140;
+/// The block: side and colour (0x00BBGGRR, #303030), and its speed.
+pub const BLOCK_SIDE: i32 = 32;
+pub const BLOCK_RGB: u32 = 0x0030_3030;
+const BLOCK_PX_S: f64 = 260.0;
+const ID_ARENA: i32 = 410;
+const ID_INBOX: i32 = 411;
+const ID_CLAIM: i32 = 412;
+const ID_RESULTS: i32 = 413;
+const TIMER_FRAME: usize = 41;
+const TIMER_MARK: usize = 42;
+const TIMER_CLAIM: usize = 43;
+/// Markers appended to the inbox at most (keeps the test bounded).
+const MARKS_MAX: u32 = 60;
+
+#[derive(Default)]
+struct Arena {
+    /// When the block starts at the right edge (None: between passes).
+    pass: Option<std::time::Instant>,
+    /// Wait until the next pass starts.
+    next_pass: Option<std::time::Instant>,
+    /// When the first frame with the block past the line was painted.
+    crossed: Option<std::time::Instant>,
+    block_ms: Vec<u32>,
+    missed: u32,
+    score: u32,
+    start: Option<std::time::Instant>,
+    /// When each `#` still in the inbox was appended, oldest first.
+    marks: std::collections::VecDeque<std::time::Instant>,
+    marker_ms: Vec<u32>,
+    appended: u32,
+    kept: u32,
+    claim_on: Option<std::time::Instant>,
+    claim_ms: Vec<u32>,
+    seed: u64,
+    hud: String,
+    last_x: Option<i32>,
+}
+
+static ARENA: std::sync::Mutex<Option<Arena>> = std::sync::Mutex::new(None);
+
+fn arena<R>(f: impl FnOnce(&mut Arena) -> R) -> R {
+    let mut g = ARENA.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(Arena::default))
+}
+
+impl Arena {
+    fn rand_ms(&mut self, lo: u64, hi: u64) -> u64 {
+        self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        lo + (self.seed >> 33) % (hi - lo + 1)
+    }
+    /// The block's left edge now, if a pass is on.
+    fn block_x(&self, now: std::time::Instant) -> Option<i32> {
+        let t = now.checked_duration_since(self.pass?)?.as_secs_f64();
+        Some(ARENA_W - (t * BLOCK_PX_S) as i32)
+    }
+    fn hud_text(&self, now: std::time::Instant) -> String {
+        let secs = self.start.map_or(0, |s| now.duration_since(s).as_secs());
+        format!("Score {}  Time {secs}", self.score)
+    }
+    fn results(&self, inbox: &str) -> String {
+        let list = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+        let lost = self.kept.saturating_sub(inbox.matches('@').count() as u32);
+        format!(
+            "block {} | missed {} | marker {} | waiting {} | lost {} | claim {}",
+            list(&self.block_ms),
+            self.missed,
+            list(&self.marker_ms),
+            self.marks.len(),
+            lost,
+            list(&self.claim_ms)
+        )
+    }
+}
+
+fn ms_since(t: std::time::Instant) -> u32 {
+    t.elapsed().as_millis().min(u32::MAX as u128) as u32
+}
+
+fn dlg_text(parent: HWND, id: i32) -> String {
+    let mut buf = [0u16; 2048];
+    let n = unsafe { GetDlgItemTextW(parent, id, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n.min(buf.len())])
+}
+
+fn arena_results(main: HWND) {
+    let inbox = dlg_text(main, ID_INBOX);
+    let t = wide(&arena(|a| a.results(&inbox)));
+    unsafe {
+        let _ = SetDlgItemTextW(main, ID_RESULTS, PCWSTR(t.as_ptr()));
+    }
+}
+
+/// The custom-drawn area: the HUD text and the block; a space press is a reaction.
+extern "system" fn arena_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use windows::Win32::Graphics::Gdi::{
+        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, InvalidateRect, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode,
+        SetTextColor, TRANSPARENT, TextOutW,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{GetParent, WM_GETDLGCODE, WM_KEYDOWN};
+    unsafe {
+        match msg {
+            WM_LBUTTONDOWN => {
+                let _ = SetFocus(Some(h));
+                LRESULT(0)
+            }
+            // Keys come here, not to dialog navigation.
+            WM_GETDLGCODE => LRESULT(0x0004), // DLGC_WANTALLKEYS
+            WM_KEYDOWN if wp.0 == 0x20 => {
+                let hit = arena(|a| {
+                    let c = a.crossed.take()?;
+                    a.block_ms.push(ms_since(c));
+                    a.score += 10;
+                    a.pass = None;
+                    let gap = a.rand_ms(500, 1300);
+                    a.next_pass = Some(std::time::Instant::now() + std::time::Duration::from_millis(gap));
+                    Some(())
+                });
+                if hit.is_some() {
+                    let _ = InvalidateRect(Some(h), None, true);
+                    if let Ok(p) = GetParent(h) {
+                        arena_results(p);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_FRAME => {
+                let now = std::time::Instant::now();
+                let (dirty, missed) = arena(|a| {
+                    let mut missed = false;
+                    if a.pass.is_none() && a.next_pass.is_some_and(|t| now >= t) {
+                        a.pass = Some(now);
+                        a.next_pass = None;
+                        a.crossed = None;
+                    }
+                    if let Some(x) = a.block_x(now)
+                        && x < -BLOCK_SIDE
+                    {
+                        a.missed += 1;
+                        a.pass = None;
+                        a.crossed = None;
+                        let gap = a.rand_ms(500, 1300);
+                        a.next_pass = Some(now + std::time::Duration::from_millis(gap));
+                        missed = true;
+                    }
+                    let hud = a.hud_text(now);
+                    let x = a.block_x(now);
+                    let dirty = hud != a.hud || x != a.last_x;
+                    (dirty, missed)
+                });
+                if dirty {
+                    let _ = InvalidateRect(Some(h), None, false);
+                }
+                if missed && let Ok(p) = GetParent(h) {
+                    arena_results(p);
+                }
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(h, &mut ps);
+                let now = std::time::Instant::now();
+                let (hud, x) = arena(|a| {
+                    a.hud = a.hud_text(now);
+                    a.last_x = a.block_x(now);
+                    (a.hud.clone(), a.last_x)
+                });
+                let white = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
+                FillRect(
+                    dc,
+                    &RECT {
+                        left: 0,
+                        top: 0,
+                        right: ARENA_W,
+                        bottom: ARENA_H,
+                    },
+                    white,
+                );
+                let _ = DeleteObject(HGDIOBJ(white.0));
+                // The reaction line, light grey.
+                let grey = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00D0_D0D0));
+                FillRect(
+                    dc,
+                    &RECT {
+                        left: ARENA_LINE,
+                        top: 60,
+                        right: ARENA_LINE + 1,
+                        bottom: ARENA_H,
+                    },
+                    grey,
+                );
+                let _ = DeleteObject(HGDIOBJ(grey.0));
+                let font = CreateFontW(
+                    -22,
+                    0,
+                    0,
+                    0,
+                    400,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    0,
+                    w!("Segoe UI"),
+                );
+                let old = SelectObject(dc, HGDIOBJ(font.0));
+                let _ = SetBkMode(dc, TRANSPARENT);
+                let _ = SetTextColor(dc, windows::Win32::Foundation::COLORREF(0x0020_2020));
+                let t: Vec<u16> = hud.encode_utf16().collect();
+                let _ = TextOutW(dc, 12, 10, &t);
+                SelectObject(dc, old);
+                let _ = DeleteObject(HGDIOBJ(font.0));
+                if let Some(x) = x {
+                    let b = CreateSolidBrush(windows::Win32::Foundation::COLORREF(BLOCK_RGB));
+                    FillRect(
+                        dc,
+                        &RECT {
+                            left: x,
+                            top: 120,
+                            right: x + BLOCK_SIDE,
+                            bottom: 120 + BLOCK_SIDE,
+                        },
+                        b,
+                    );
+                    let _ = DeleteObject(HGDIOBJ(b.0));
+                }
+                let _ = EndPaint(h, &ps);
+                // The first frame painted with the block past the line starts the reaction clock.
+                arena(|a| {
+                    if a.crossed.is_none() && x.is_some_and(|x| x < ARENA_LINE) {
+                        a.crossed = Some(std::time::Instant::now());
+                    }
+                });
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(h, msg, wp, lp),
+        }
+    }
+}
+
+/// The arena window: the inbox's markers, the claim button, the results.
+extern "system" fn arena_main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_TIMER if wp.0 == TIMER_MARK => {
+                let Ok(e) = GetDlgItem(Some(h), ID_INBOX) else { return LRESULT(0) };
+                let c = arena(|a| {
+                    if a.appended >= MARKS_MAX {
+                        return None;
+                    }
+                    a.appended += 1;
+                    // Two to delete, then one to keep.
+                    if a.appended % 3 == 0 {
+                        a.kept += 1;
+                        Some('@')
+                    } else {
+                        a.marks.push_back(std::time::Instant::now());
+                        Some('#')
+                    }
+                });
+                if let Some(c) = c {
+                    let n = dlg_text(h, ID_INBOX).encode_utf16().count();
+                    let t = wide(&c.to_string());
+                    // At the end, without moving the caret: kept selection is put back.
+                    let (mut s0, mut s1) = (0u32, 0u32);
+                    SendMessageW(
+                        e,
+                        0x00B0, // EM_GETSEL
+                        Some(WPARAM(&mut s0 as *mut u32 as usize)),
+                        Some(LPARAM(&mut s1 as *mut u32 as isize)),
+                    );
+                    SendMessageW(e, 0x00B1, Some(WPARAM(n)), Some(LPARAM(n as isize))); // EM_SETSEL
+                    SendMessageW(e, 0x00C2, Some(WPARAM(0)), Some(LPARAM(t.as_ptr() as isize))); // EM_REPLACESEL
+                    SendMessageW(e, 0x00B1, Some(WPARAM(s0 as usize)), Some(LPARAM(s1 as isize)));
+                }
+                arena_results(h);
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_CLAIM => {
+                let _ = KillTimer(Some(h), TIMER_CLAIM);
+                if let Ok(b) = GetDlgItem(Some(h), ID_CLAIM) {
+                    let _ = EnableWindow(b, true);
+                    arena(|a| a.claim_on = Some(std::time::Instant::now()));
+                }
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                let id = (wp.0 & 0xFFFF) as i32;
+                let code = (wp.0 >> 16) & 0xFFFF;
+                if id == ID_INBOX && code == 0x0300 {
+                    // EN_CHANGE: each `#` gone is a reaction, timed from when it was appended.
+                    let have = dlg_text(h, ID_INBOX).matches('#').count();
+                    arena(|a| {
+                        while a.marks.len() > have {
+                            if let Some(t) = a.marks.pop_front() {
+                                a.marker_ms.push(ms_since(t));
+                            }
+                        }
+                    });
+                    arena_results(h);
+                } else if id == ID_CLAIM && code == 0 {
+                    let gap = arena(|a| {
+                        if let Some(t) = a.claim_on.take() {
+                            a.claim_ms.push(ms_since(t));
+                        }
+                        a.rand_ms(1500, 2500)
+                    });
+                    if let Ok(b) = GetDlgItem(Some(h), ID_CLAIM) {
+                        let _ = EnableWindow(b, false);
+                    }
+                    SetTimer(Some(h), TIMER_CLAIM, gap as u32, None);
+                    arena_results(h);
+                }
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(h, msg, wp, lp),
+        }
+    }
+}
+
+/// The arena window beside the test window (only with `SKYCLIMB_TEST_ARENA=1`).
+unsafe fn arena_window(inst: windows::Win32::Foundation::HINSTANCE, main: HWND) -> Result<(), String> {
+    unsafe {
+        let class = wide(ARENA_CLASS);
+        for (name, proc_, brush) in [
+            (
+                PCWSTR(class.as_ptr()),
+                arena_main_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+                16isize,
+            ),
+            (w!("SkyclimbTestArena"), arena_proc, 6),
+        ] {
+            let c = WNDCLASSW {
+                lpfnWndProc: Some(proc_),
+                hInstance: inst,
+                lpszClassName: name,
+                hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(brush as *mut core::ffi::c_void),
+                ..Default::default()
+            };
+            if RegisterClassW(&c) == 0 {
+                return Err("RegisterClassW (arena) failed".into());
+            }
+        }
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(main, &mut rc);
+        let title = wide(ARENA_TITLE);
+        // Topmost: nothing of the owner's can cover it while the store reads it.
+        let h = CreateWindowExW(
+            WS_EX_TOPMOST,
+            PCWSTR(class.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_CAPTION | WS_SYSMENU,
+            rc.right + 8,
+            rc.top,
+            ARENA_W + 40,
+            ARENA_H + 190,
+            None,
+            None,
+            Some(inst),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(7, |d| d.as_nanos() as u64);
+        arena(|a| {
+            a.seed = seed | 1;
+            a.start = Some(std::time::Instant::now());
+            a.next_pass = Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
+        });
+        child(
+            h,
+            w!("SkyclimbTestArena"),
+            "Arena",
+            WS_BORDER.0,
+            ID_ARENA,
+            (10, 10, ARENA_W, ARENA_H),
+        );
+        label(h, "Inbox:", 414, (10, ARENA_H + 26, 50, 20));
+        child(
+            h,
+            w!("EDIT"),
+            "",
+            (ES_AUTOHSCROLL as u32) | WS_BORDER.0,
+            ID_INBOX,
+            (62, ARENA_H + 24, 300, 24),
+        );
+        button(h, "Claim", ID_CLAIM, (380, ARENA_H + 22, 100, 28));
+        if let Ok(b) = GetDlgItem(Some(h), ID_CLAIM) {
+            let _ = EnableWindow(b, false);
+        }
+        label(h, "Results:", 415, (10, ARENA_H + 62, 60, 20));
+        child(
+            h,
+            w!("EDIT"),
+            "",
+            (ES_MULTILINE as u32) | (ES_READONLY as u32) | (ES_AUTOVSCROLL as u32) | WS_BORDER.0,
+            ID_RESULTS,
+            (10, ARENA_H + 84, ARENA_W, 56),
+        );
+        if let Ok(a) = GetDlgItem(Some(h), ID_ARENA) {
+            SetTimer(Some(a), TIMER_FRAME, 8, None);
+        }
+        SetTimer(Some(h), TIMER_MARK, 1500, None);
+        SetTimer(Some(h), TIMER_CLAIM, 2500, None);
+        arena_results(h);
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        Ok(())
+    }
+}
+
+/// The arena's `Results` line of test process `pid` (read from another process).
+pub fn probe_arena(pid: u32) -> Result<(isize, String), String> {
+    let w = super::win32::top_level_windows()
+        .into_iter()
+        .find(|&w| super::win32::window_pid(w) == pid && super::win32::class_name(w) == ARENA_CLASS)
+        .ok_or("no arena window for that process (start the test window with SKYCLIMB_TEST_ARENA=1)")?;
+    let h = HWND(w as *mut core::ffi::c_void);
+    let Ok(c) = (unsafe { GetDlgItem(Some(h), ID_RESULTS) }) else {
+        return Err("no results field".into());
+    };
+    let mut buf = [0u16; 2048];
+    let n = unsafe {
+        SendMessageW(
+            c,
+            windows::Win32::UI::WindowsAndMessaging::WM_GETTEXT,
+            Some(WPARAM(buf.len())),
+            Some(LPARAM(buf.as_mut_ptr() as isize)),
+        )
+    }
+    .0
+    .clamp(0, buf.len() as isize) as usize;
+    Ok((w, String::from_utf16_lossy(&buf[..n])))
+}
+
 /// What the canvas window of test process `pid` shows (read from another process): its window, the
 /// dot's screen point, the `Stroke:` line and the `Type here:` text. Read by `check_gesture`, which
 /// `check` runs once it is registered there (until then nothing in the build calls these).
@@ -1766,6 +2217,14 @@ pub fn run(title: &str, at: Option<(i32, i32)>, hang_ms: Option<u64>, topmost: b
         tools_window(inst.into(), h);
         if std::env::var_os("SKYCLIMB_TEST_CANVAS").is_some_and(|v| v == "1") {
             canvas_window(inst.into(), h)?;
+        }
+        if std::env::var_os("SKYCLIMB_TEST_ARENA").is_some_and(|v| v == "1") {
+            arena_window(inst.into(), h)?;
+        }
+        if std::env::var_os("SKYCLIMB_TEST_DINO").is_some_and(|v| v == "1") {
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(h, &mut rc);
+            super::testdino::open(inst.into(), rc)?;
         }
         if let Some(ms) = hang_ms {
             HANG_MS.store(ms, Ordering::Relaxed);

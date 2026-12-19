@@ -10,6 +10,8 @@
 //! - [`act`]: actions and the [`act::Actuator`] over skyclimb's guarded injector.
 //! - [`program`]: one program's evaluation, limits and report.
 //! - [`runtime`]: many programs, the scheduler thread, STOP, wait and the `watch` command.
+//! - [`perceive`]: the sensor source over the live screen store (skyclimb-perceive), and a
+//!   simulator that runs programs against the real store fed with synthetic frames.
 //! - [`sim`]: a deterministic simulator with scripted worlds for the worked examples.
 //! - [`voice`]: spoken cancel phrases.
 //!
@@ -20,6 +22,7 @@ pub mod act;
 pub mod bench;
 pub mod examples;
 pub mod lang;
+pub mod perceive;
 pub mod program;
 pub mod runtime;
 pub mod sense;
@@ -27,7 +30,7 @@ pub mod sim;
 pub mod value;
 pub mod voice;
 
-pub use act::{Act, ActError, Actuator, FieldHooks, FieldTarget, InjectorActuator, NoHooks};
+pub use act::{Act, ActError, Actuator, FieldHooks, FieldTarget, Focus, InjectorActuator, NoHooks};
 pub use program::{End, Limits, Summary, UserPolicy};
 pub use runtime::{Armed, Core, Hooks, Poke, Runtime, Select};
 pub use sense::{Caps, Element, FeedSensors, Pixels, Scene, SceneFeed, SceneSensors, Scope, ScopeState, Sensors, Sprite, WinKey, Window};

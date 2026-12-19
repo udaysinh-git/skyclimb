@@ -2179,6 +2179,8 @@ dependencies = [
  "skyclimb-hints",
  "skyclimb-input",
  "skyclimb-overlay",
+ "skyclimb-perceive",
+ "skyclimb-reflex",
  "skyclimb-winops",
  "tokio",
  "windows 0.101.0",
@@ -2240,6 +2242,7 @@ name = "skyclimb-reflex"
 version = "0.0.1"
 dependencies = [
  "skyclimb-input",
+ "skyclimb-perceive",
 ]
 
 [[package]]
@@ -2283,6 +2286,7 @@ dependencies = [
  "skyclimb-hints",
  "skyclimb-intent",
  "skyclimb-ramble",
+ "skyclimb-reflex",
  "skyclimb-speak",
  "skyclimb-ui",
  "skyclimb-vocab",

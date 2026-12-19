@@ -194,12 +194,7 @@ impl Scene {
     }
 }
 
-const ROLE_ALIASES: &[(&str, &str)] = &[
-    ("field", "edit"),
-    ("item", "listitem"),
-    ("link", "hyperlink"),
-    ("tab", "tabitem"),
-];
+const ROLE_ALIASES: &[(&str, &str)] = &[("field", "edit"), ("item", "listitem"), ("link", "hyperlink"), ("tab", "tabitem")];
 
 fn role_ok(want: &str, have: &str) -> bool {
     let want = ROLE_ALIASES.iter().find(|(a, _)| *a == want).map(|(_, b)| *b).unwrap_or(want);
@@ -221,6 +216,18 @@ fn element_thing(e: &Element) -> Thing {
     }
 }
 
+/// The colour of `blob(bg ...)`: whatever differs from the region's own background.
+pub const BG: u32 = 0x0100_0000;
+
+/// The most common colour among `px` (sampled), as 0xRRGGBB.
+pub fn dominant(px: impl Iterator<Item = u32>) -> u32 {
+    let mut counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    for p in px.step_by(3) {
+        *counts.entry(p & 0x00ff_ffff).or_insert(0) += 1;
+    }
+    counts.into_iter().max_by_key(|&(c, n)| (n, c)).map(|(c, _)| c).unwrap_or(0)
+}
+
 /// Channel distance within `tol`.
 pub fn color_near(p: u32, c: u32, tol: u32) -> bool {
     let d = |s: u32| (((p >> s) & 0xFF) as i32 - ((c >> s) & 0xFF) as i32).unsigned_abs();
@@ -235,10 +242,22 @@ pub fn pixel_blobs(px: &Pixels, color: u32, tol: u32, r: Rect, min: u32, mark: &
     let n = (r.w * r.h) as usize;
     mark.clear();
     mark.resize(n, 0);
+    let bg = (color & BG != 0).then(|| {
+        dominant(
+            (0..r.h)
+                .flat_map(|y| (0..r.w).map(move |x| (x, y)))
+                .map(|(x, y)| px.at(r.x + x, r.y + y)),
+        )
+    });
     // 0: not the colour, 1: the colour and not visited, 2: visited.
     for y in 0..r.h {
         for x in 0..r.w {
-            if color_near(px.at(r.x + x, r.y + y), color, tol) {
+            let p = px.at(r.x + x, r.y + y);
+            let hit = match bg {
+                Some(b) => !color_near(p, b, tol),
+                None => color_near(p, color, tol),
+            };
+            if hit {
                 mark[(y * r.w + x) as usize] = 1;
             }
         }
@@ -286,7 +305,8 @@ pub fn pixel_blobs(px: &Pixels, color: u32, tol: u32, r: Rect, min: u32, mark: &
 pub fn sprite_blobs(sprites: &[Sprite], color: u32, tol: u32, r: Rect, min: u32) -> Vec<Thing> {
     let mut parts: Vec<(Rect, (f64, f64))> = sprites
         .iter()
-        .filter(|s| color_near(s.color, color, tol))
+        // Sprites are what stands out from the background, whatever their colour.
+        .filter(|s| color & BG != 0 || color_near(s.color, color, tol))
         .filter_map(|s| s.rect.intersect(&r).map(|c| (c, s.vel)))
         .collect();
     // Join touching boxes until nothing changes (a handful of boxes: quadratic is fine).
@@ -394,9 +414,7 @@ impl Sensors for SceneSensors {
             ElemRef::Named { role, name } => {
                 let want = name.to_lowercase();
                 let ok = |e: &&Element| {
-                    self.in_scope(s, e.win)
-                        && role.as_deref().is_none_or(|r| role_ok(r, &e.role))
-                        && e.name.to_lowercase().contains(&want)
+                    self.in_scope(s, e.win) && role.as_deref().is_none_or(|r| role_ok(r, &e.role)) && e.name.to_lowercase().contains(&want)
                 };
                 els.iter()
                     .filter(ok)
@@ -511,7 +529,10 @@ impl Sensors for SceneSensors {
     }
 
     fn key_down(&mut self, key: &str) -> Option<bool> {
-        self.scene.caps.keys.then(|| self.scene.keys_down.iter().any(|k| k.eq_ignore_ascii_case(key)))
+        self.scene
+            .caps
+            .keys
+            .then(|| self.scene.keys_down.iter().any(|k| k.eq_ignore_ascii_case(key)))
     }
 
     fn user_input_ago_ms(&mut self) -> Option<u64> {

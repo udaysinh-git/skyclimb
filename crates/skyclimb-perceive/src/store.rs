@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::feed::{FeedEvent, UiaElement, UiaWindow};
-use crate::geom::Rect;
+use crate::geom::{Rect, subtract_all};
 use crate::privacy::Settings;
 use crate::scene::{self, Id, Rendered, Scroll, Snap, View, WinView, st};
 
@@ -58,6 +58,17 @@ pub struct Found {
     pub src: Src,
 }
 
+/// What the sprite tracker knows about a sprite beyond its box and colour name.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Motion {
+    /// Mean colour, 0xRRGGBB.
+    pub rgb: u32,
+    /// Pixels per second, smoothed over frames.
+    pub vel: (f32, f32),
+    /// Capture time of the frame it was last seen in (store clock, microseconds).
+    pub seen_us: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 struct Win {
     info: UiaWindow,
@@ -92,7 +103,20 @@ pub struct Store {
     scrolls: Vec<(u64, Scroll)>,
     /// Ids changed since the last `take_touched`.
     touched: Vec<Id>,
+    motion: std::collections::HashMap<Id, Motion>,
+    /// Windows fed with a number another window already had: never described, always masked.
+    extra: Vec<UiaWindow>,
+    /// Allow-list mode: only the visible parts of these windows are analysed.
+    allow: Option<Vec<u32>>,
+    /// Window masks for the current windows (see `window_masks`).
+    win_masks: Vec<Rect>,
 }
+
+/// A window for mask building: rect, z, masked, allowed.
+type WinMask = (Rect, u32, bool, bool);
+
+/// Far beyond any desktop: the area an allow list subtracts its windows from.
+const EVERYWHERE: Rect = Rect::new(-100_000, -100_000, 200_000, 200_000);
 
 fn uia_state(e: &UiaElement) -> u16 {
     let mut s = 0;
@@ -215,15 +239,86 @@ impl Store {
 
     /// Screen areas whose pixels are never analysed and never described: skyclimb's own windows,
     /// excluded apps, password fields.
+    ///
+    /// Window masks follow the z order (`UiaWindow::z`, 0 on top):
+    /// - normal mode: a masked window (own, excluded, or fed with a number already taken) is
+    ///   masked where it is visible, that is minus the parts of unmasked windows above it;
+    /// - allow-list mode ([`Store::set_allow`]): everything is masked except the parts of allowed
+    ///   windows that no other window covers. Windows the engine did not list, the desktop and
+    ///   every other app are never read.
     pub fn masks(&self) -> Vec<Rect> {
-        let mut m: Vec<Rect> = self
-            .wins
-            .values()
-            .filter(|w| (w.info.own || w.excluded) && !w.info.minimized)
-            .map(|w| w.info.rect)
-            .collect();
+        let mut m = self.win_masks.clone();
         m.extend(self.els.values().filter(|e| e.state & st::PASSWORD != 0).map(|e| e.rect));
         m
+    }
+
+    /// Allow-list mode: only the visible parts of windows `wN` in `wins` are analysed (test runs).
+    /// None returns to normal mode.
+    pub fn set_allow(&mut self, wins: Option<Vec<u32>>) {
+        if self.allow != wins {
+            self.allow = wins;
+            self.dirty = true;
+            self.window_masks();
+            self.drop_masked();
+            self.commit();
+        }
+    }
+
+    pub fn allow(&self) -> Option<&[u32]> {
+        self.allow.as_deref()
+    }
+
+    /// Recomputes the window masks from the windows, their z order and the allow list.
+    fn window_masks(&mut self) {
+        // (rect, z, masked, allowed)
+        let mut all: Vec<WinMask> = Vec::new();
+        for (n, w) in &self.wins {
+            if w.info.minimized {
+                continue;
+            }
+            let masked = w.info.own || w.excluded;
+            let allowed = !masked && self.allow.as_ref().is_none_or(|a| a.contains(n));
+            all.push((w.info.rect, w.info.z, masked, allowed));
+        }
+        for w in &self.extra {
+            if !w.minimized {
+                all.push((w.rect, w.z, true, false));
+            }
+        }
+        let above =
+            |z: u32, keep: &dyn Fn(&WinMask) -> bool| -> Vec<Rect> { all.iter().filter(|o| o.1 < z && keep(o)).map(|o| o.0).collect() };
+        let mut out = Vec::new();
+        match &self.allow {
+            None => {
+                for w in all.iter().filter(|w| w.2) {
+                    // Unmasked windows on top of it show their own pixels.
+                    out.extend(subtract_all(&[w.0], &above(w.1, &|o| !o.2)));
+                }
+            }
+            Some(_) => {
+                let mut visible = Vec::new();
+                for w in all.iter().filter(|w| w.3) {
+                    visible.extend(subtract_all(&[w.0], &above(w.1, &|o| !o.3)));
+                }
+                out = subtract_all(&[EVERYWHERE], &visible);
+            }
+        }
+        self.win_masks = out;
+    }
+
+    /// Pixel elements under a mask go.
+    fn drop_masked(&mut self) {
+        let masks = self.masks();
+        let hit: Vec<Id> = self
+            .els
+            .values()
+            .filter(|e| e.src != Src::Uia && masks.iter().any(|m| m.overlaps(&e.rect)))
+            .map(|e| e.id)
+            .collect();
+        for id in hit {
+            self.els.remove(&id);
+            self.touch(id);
+        }
     }
 
     /// True when UIA already describes the text in `r`: it lies inside an element of a text-bearing
@@ -293,7 +388,14 @@ impl Store {
 
     fn set_windows(&mut self, list: Vec<UiaWindow>) {
         let mut next: BTreeMap<u32, Win> = BTreeMap::new();
+        let mut extra: Vec<UiaWindow> = Vec::new();
         for info in list {
+            if next.contains_key(&info.n) {
+                // A number already taken (two own windows fed as w0, say): keep it as a mask
+                // instead of letting it replace the first.
+                extra.push(info);
+                continue;
+            }
             let excluded = self.settings.excluded(&info.app);
             let old = self.wins.remove(&info.n);
             let w = match old {
@@ -320,6 +422,11 @@ impl Store {
             self.dirty = true;
         }
         self.wins = next;
+        if self.extra != extra {
+            self.extra = extra;
+            self.dirty = true;
+        }
+        self.window_masks();
         if self.fg.is_some_and(|f| !self.wins.contains_key(&f)) {
             self.fg = None;
         }
@@ -597,9 +704,61 @@ impl Store {
     }
 
     pub fn remove(&mut self, id: Id) {
+        self.motion.remove(&id);
         if self.els.remove(&id).is_some() {
             self.touch(id);
         }
+    }
+
+    /// Records a sprite's mean colour and velocity in pixels per second (not a change).
+    pub fn set_motion(&mut self, id: Id, m: Motion) {
+        self.motion.insert(id, m);
+    }
+
+    /// Mean colour and velocity of sprite `sN`, while it exists.
+    pub fn motion(&self, id: &Id) -> Option<Motion> {
+        if !self.els.contains_key(id) {
+            return None;
+        }
+        self.motion.get(id).copied()
+    }
+
+    /// The element with keyboard focus in window `wN` (from `Focus` events and `focused` in reads).
+    pub fn focus_of(&self, win: u32) -> Option<u64> {
+        self.wins.get(&win).and_then(|w| w.focus)
+    }
+
+    /// True for the UIA element that has keyboard focus in its window.
+    pub fn is_focused(&self, id: &Id) -> bool {
+        match id {
+            Id::E { win, r } => self.focus_of(*win) == Some(*r),
+            _ => false,
+        }
+    }
+
+    /// A value-changed event: sets element `eN`'s value without a full read. Password fields keep
+    /// no value. Returns true when it changed.
+    pub fn set_value(&mut self, win: u32, r: u64, value: Option<String>) -> bool {
+        let id = Id::E { win, r };
+        let Some(e) = self.els.get_mut(&id) else { return false };
+        let value = if e.state & st::PASSWORD != 0 {
+            None
+        } else {
+            value.filter(|v| !v.is_empty())
+        };
+        if e.value == value {
+            return false;
+        }
+        e.value = value;
+        self.touch(id);
+        true
+    }
+
+    /// Windows as the engine fed them, with exclusion and focus, top of the z order first.
+    pub fn window_list(&self) -> Vec<(UiaWindow, bool, Option<u64>)> {
+        let mut v: Vec<(UiaWindow, bool, Option<u64>)> = self.wins.values().map(|w| (w.info.clone(), w.excluded, w.focus)).collect();
+        v.sort_by_key(|(w, _, _)| w.z);
+        v
     }
 
     /// A region scrolled or moved: elements centred in `src` shift by dx, dy; pixel elements that

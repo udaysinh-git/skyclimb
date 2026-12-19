@@ -116,6 +116,8 @@ pub enum Pred {
     ColourPresent { rgb: (u8, u8, u8), tol: i32, min_px: u32 },
     /// Anything in the region changed since the watch was armed (counts changes).
     Changed,
+    /// A sprite whose mean colour is within `tol` (each channel) of `rgb` overlaps the region.
+    SpriteRgb { rgb: (u8, u8, u8), tol: i32 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -259,6 +261,16 @@ fn eval_one(a: &Armed, store: &Store, frame: Option<(&Frame, (i32, i32))>, touch
                     .elements()
                     .filter(|e| e.src == Src::Sprite && e.rect.overlaps(&r))
                     .find(|e| colour.as_deref().is_none_or(|c| e.role == c))
+            });
+            (hit.is_some(), hit.map(|e| e.id.label()).unwrap_or_default())
+        }
+        Pred::SpriteRgb { rgb, tol } => {
+            let want = pack(rgb.0, rgb.1, rgb.2);
+            let hit = region_rect.and_then(|r| {
+                store
+                    .elements()
+                    .filter(|e| e.src == Src::Sprite && e.rect.overlaps(&r))
+                    .find(|e| store.motion(&e.id).is_some_and(|m| dist(m.rgb, want) <= *tol))
             });
             (hit.is_some(), hit.map(|e| e.id.label()).unwrap_or_default())
         }

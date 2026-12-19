@@ -29,8 +29,10 @@ mod pointer;
 mod prompt;
 mod queue;
 mod ready;
+mod reflex_glue;
 mod richtext;
 mod safety;
+mod screen;
 mod serve;
 mod session;
 mod skills;
@@ -88,7 +90,7 @@ usage:
                                   only stop and status); --drag on: the drag step works (both ends
                                   are checked like clicks). The other six are off by default.
                                   --test-control exists only in builds with the test-control feature
-  skyclimb mcp-check [--only calc,charmap,testwin,features,hang,extras,guide,safety,bind,gesture] [--baseline <old skyclimb.exe>] [--notepad]
+  skyclimb mcp-check [--only calc,charmap,testwin,features,hang,extras,guide,safety,bind,gesture,screen,reflex,dino] [--baseline <old skyclimb.exe>] [--notepad]
                     [--pointer off,instant,fast] [--gap-ms N] [--in-process]
                                   drive `serve` over MCP: Calculator (batch vs acts, once per pointer
                                   mode, default off), Character Map, the test window; --baseline times
@@ -105,6 +107,7 @@ usage:
   skyclimb dpi-check [--unaware]  compare UIA and window rects of a Calculator it launches
   skyclimb notes list | show <app> | clear <app> | clear --all
                                   the notes the agent keeps per app, in %LOCALAPPDATA%\\skyclimb\\notes
+  skyclimb models [status | fetch | import <file>]   the screen store's optional icon detector
   skyclimb windows [--titles]
   skyclimb snapshot --hwnd <h> [--strategy subtree|children|walker] [--budget N] [--deadline-ms N]
   skyclimb snapshot --launch <target> [--strategy ...]   launch a bench target, print its outline, close it
@@ -428,6 +431,35 @@ fn run() -> Result<(), String> {
             )
         }
         "notes" => notes::cli(&a.0),
+        // Test builds only: one message on a control pipe and its reply (benchmarks ask for scenes).
+        #[cfg(feature = "test-control")]
+        "pipe-send" => {
+            let (Some(name), Some(msg)) = (a.0.first(), a.0.get(1)) else {
+                return Err("usage: skyclimb pipe-send PIPE MESSAGE".into());
+            };
+            crate::sys::pipe::set_pair(std::env::var("SKYCLIMB_PAIR").ok());
+            let r = crate::sys::pipe::send_long(name, msg, 1 << 20)?;
+            println!("{}", r.replace("%0A", "\n").replace("%0D", "\r").replace("%25", "%"));
+            Ok(())
+        }
+        // The screen store's optional icon detector: status, or fetch the pinned file (the user asks).
+        "models" => {
+            use skyclimb_perceive::models;
+            match a.0.first().map(String::as_str) {
+                Some("fetch") => models::fetch().map(|p| println!("ok: {}", p.display())),
+                Some("import") => {
+                    let src = a.0.get(1).ok_or("models import <file>")?;
+                    models::import(std::path::Path::new(src)).map(|p| println!("ok: {}", p.display()))
+                }
+                _ => {
+                    match models::best() {
+                        Some(p) => println!("detector model: installed ({})", p.display()),
+                        None => println!("detector model: not installed (skyclimb models fetch, about 77 MB)"),
+                    }
+                    Ok(())
+                }
+            }
+        }
         "windows" => cmd_windows(&a),
         "snapshot" => cmd_snapshot(&a),
         "bench" => {

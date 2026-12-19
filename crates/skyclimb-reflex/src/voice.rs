@@ -4,7 +4,9 @@
 
 use crate::runtime::Select;
 
-const NUMBERS: &[&str] = &["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+const NUMBERS: &[&str] = &[
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+];
 
 /// What a spoken phrase asks for, if it is about reflex programs. A bare "stop" is not: that stays
 /// the emergency STOP (which also ends every program).
@@ -14,7 +16,10 @@ pub fn parse(phrase: &str) -> Option<Select> {
         .chars()
         .map(|c| if c.is_alphanumeric() || c == ' ' { c } else { ' ' })
         .collect();
-    let words: Vec<&str> = p.split_whitespace().filter(|w| !matches!(*w, "please" | "the" | "now" | "skyclimb")).collect();
+    let words: Vec<&str> = p
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "please" | "the" | "now" | "skyclimb"))
+        .collect();
     let rest = match words.as_slice() {
         ["stop" | "cancel" | "end" | "quit", rest @ ..] => rest,
         _ => return None,
@@ -22,15 +27,27 @@ pub fn parse(phrase: &str) -> Option<Select> {
     let watchy = |w: &str| {
         matches!(
             w,
-            "watching" | "watcher" | "watchers" | "watch" | "program" | "programs" | "reflex" | "reflexes" | "timer" | "timers" | "rule" | "rules"
+            "watching"
+                | "watcher"
+                | "watchers"
+                | "watch"
+                | "program"
+                | "programs"
+                | "reflex"
+                | "reflexes"
+                | "timer"
+                | "timers"
+                | "rule"
+                | "rules"
         )
     };
     match rest {
         // "stop watching", "stop all watchers", "stop the timers"
         [] => None,
-        ["that" | "this", "one"] | ["that" | "this", "watcher" | "program" | "timer" | "reflex"] | ["the", "last", "one"] | ["last", "one"] => {
-            Some(Select::Last)
-        }
+        ["that" | "this", "one"]
+        | ["that" | "this", "watcher" | "program" | "timer" | "reflex"]
+        | ["the", "last", "one"]
+        | ["last", "one"] => Some(Select::Last),
         [w] if watchy(w) => Some(Select::All),
         ["all", w] | ["every", w] if watchy(w) => Some(Select::All),
         ["all", "the", w] if watchy(w) => Some(Select::All),

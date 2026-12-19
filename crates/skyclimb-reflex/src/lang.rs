@@ -72,9 +72,19 @@ pub enum Sensor {
     /// A window or dialog whose title contains this text (in the armed window's app).
     Dialog(String),
     /// Pixels of one colour (within `tol` per channel) in a region, joined into blobs.
-    Blob { color: u32, tol: u32, region: Region, min: u32, pick: Pick, site: usize },
+    Blob {
+        color: u32,
+        tol: u32,
+        region: Region,
+        min: u32,
+        pick: Pick,
+        site: usize,
+    },
     /// The first element or blob whose centre is in the region (anything that appeared there).
-    Thing { region: Region, site: usize },
+    Thing {
+        region: Region,
+        site: usize,
+    },
     /// Share of pixels in the region that differ from when the program was armed (0 to 1).
     Diff(Region),
     /// A key the user holds down right now.
@@ -222,19 +232,47 @@ pub enum Pos {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     /// A chord; with a field, focus must be on it (the engine focuses it first when it is not).
-    Press { chord: String, field: Option<ElemRef> },
+    Press {
+        chord: String,
+        field: Option<ElemRef>,
+    },
     Down(String),
     Up(String),
     /// Held while the rule's condition holds (or for `for_ms`), then released.
-    Hold { chord: String, for_ms: Option<u64> },
-    Type { text: Expr, field: Option<ElemRef> },
-    Click { pos: Pos, button: Btn, count: u32 },
+    Hold {
+        chord: String,
+        for_ms: Option<u64>,
+    },
+    Type {
+        text: Expr,
+        field: Option<ElemRef>,
+    },
+    Click {
+        pos: Pos,
+        button: Btn,
+        count: u32,
+    },
     Move(Pos),
-    Scroll { dx: i32, dy: i32, at: Option<Pos> },
-    Gesture { spec: String, at: Option<Pos> },
-    Caret { field: ElemRef, index: Expr, select: Expr },
+    Scroll {
+        dx: i32,
+        dy: i32,
+        at: Option<Pos>,
+    },
+    Gesture {
+        spec: String,
+        at: Option<Pos>,
+    },
+    Caret {
+        field: ElemRef,
+        index: Expr,
+        select: Expr,
+    },
     /// Select and delete each occurrence (or the first) of `needle` in the field's value.
-    Delete { needle: Expr, field: ElemRef, all: bool },
+    Delete {
+        needle: Expr,
+        field: ElemRef,
+        all: bool,
+    },
     Wait(u64),
     Set(usize, Expr),
     Stop(Option<Expr>),
@@ -245,7 +283,10 @@ pub enum Action {
 impl Action {
     /// Sends input to the window (so it needs the window in front and pauses on user input).
     pub fn injects(&self) -> bool {
-        !matches!(self, Action::Wait(_) | Action::Set(..) | Action::Stop(_) | Action::Wake(_) | Action::Note(_))
+        !matches!(
+            self,
+            Action::Wait(_) | Action::Set(..) | Action::Stop(_) | Action::Wake(_) | Action::Note(_)
+        )
     }
 
     /// Writes into a field (refused for password fields).
@@ -351,7 +392,9 @@ struct Lexed {
     at: usize,
 }
 
-const SYMS: &[&str] = &["<=", ">=", "==", "!=", "&&", "||", "(", ")", ",", ".", "+", "-", "*", "/", "<", ">", "=", "!", "{", "}"];
+const SYMS: &[&str] = &[
+    "<=", ">=", "==", "!=", "&&", "||", "(", ")", ",", ".", "+", "-", "*", "/", "<", ">", "=", "!", "{", "}",
+];
 
 fn unit_ms(u: &str) -> Option<f64> {
     Some(match u {
@@ -415,7 +458,7 @@ fn lex(src: &str) -> Result<Vec<Lexed>, (usize, String)> {
                 3 => {
                     let v = u32::from_str_radix(&hex, 16).map_err(|_| (at, format!("bad colour #{hex}")))?;
                     let (r, g, bl) = ((v >> 8) & 0xF, (v >> 4) & 0xF, v & 0xF);
-                    (r * 17) << 16 | (g * 17) << 8 | bl * 17
+                    ((r * 17) << 16) | ((g * 17) << 8) | (bl * 17)
                 }
                 _ => return Err((at, format!("bad colour #{hex}: write #rrggbb or #rgb"))),
             };
@@ -426,10 +469,15 @@ fn lex(src: &str) -> Result<Vec<Lexed>, (usize, String)> {
                     k += 1;
                 }
                 let t: String = b[j + 1..k].iter().collect();
-                tol = t.parse().map_err(|_| (at, "a colour tolerance is a whole number: #535353~30".to_string()))?;
+                tol = t
+                    .parse()
+                    .map_err(|_| (at, "a colour tolerance is a whole number: #535353~30".to_string()))?;
                 j = k;
             }
-            out.push(Lexed { tok: Tok::Color(rgb, tol.min(255)), at });
+            out.push(Lexed {
+                tok: Tok::Color(rgb, tol.min(255)),
+                at,
+            });
             i = j;
         } else if c.is_ascii_digit() || (c == '.' && b.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
             let mut j = i;
@@ -484,13 +532,34 @@ fn lex(src: &str) -> Result<Vec<Lexed>, (usize, String)> {
 // Parser
 
 const ROLES: &[&str] = &[
-    "button", "edit", "field", "text", "link", "hyperlink", "checkbox", "radio", "tab", "tabitem", "item", "listitem",
-    "menuitem", "menu", "combobox", "image", "slider", "group", "pane", "document", "heading", "cell", "treeitem",
+    "button",
+    "edit",
+    "field",
+    "text",
+    "link",
+    "hyperlink",
+    "checkbox",
+    "radio",
+    "tab",
+    "tabitem",
+    "item",
+    "listitem",
+    "menuitem",
+    "menu",
+    "combobox",
+    "image",
+    "slider",
+    "group",
+    "pane",
+    "document",
+    "heading",
+    "cell",
+    "treeitem",
 ];
 
 const ACTIONS: &[&str] = &[
-    "press", "key", "down", "up", "release", "hold", "type", "click", "move", "scroll", "gesture", "caret", "delete",
-    "wait", "set", "stop", "wake", "note",
+    "press", "key", "down", "up", "release", "hold", "type", "click", "move", "scroll", "gesture", "caret", "delete", "wait", "set",
+    "stop", "wake", "note",
 ];
 
 const MODS: &[&str] = &["every", "cooldown", "once", "until", "for", "max", "after", "now"];
@@ -562,7 +631,11 @@ impl P<'_> {
     }
 
     fn expect_sym(&mut self, s: &str, what: &str) -> R<()> {
-        if self.eat_sym(s) { Ok(()) } else { self.err(format!("expected '{s}' {what}")) }
+        if self.eat_sym(s) {
+            Ok(())
+        } else {
+            self.err(format!("expected '{s}' {what}"))
+        }
     }
 
     fn ident(&mut self, what: &str) -> R<String> {
@@ -846,7 +919,11 @@ impl P<'_> {
             "value" => Expr::Sensor(Sensor::Value(self.elem()?)),
             "exists" | "el" | "element" | "find" => {
                 let e = self.elem()?;
-                if w == "exists" { Expr::Sensor(Sensor::Exists(e)) } else { Expr::Elem(e) }
+                if w == "exists" {
+                    Expr::Sensor(Sensor::Exists(e))
+                } else {
+                    Expr::Elem(e)
+                }
             }
             "enabled" => Expr::Sensor(Sensor::Enabled(self.elem()?)),
             "checked" => Expr::Sensor(Sensor::Checked(self.elem()?)),
@@ -915,9 +992,20 @@ impl P<'_> {
 
     /// `blob(#rrggbb[~tol] [in REGION] [min N] [largest|leftmost|rightmost|top|bottom|nearest])`.
     fn blob(&mut self) -> R<Expr> {
-        let Some(Tok::Color(color, tol)) = self.next() else {
-            self.i -= 1;
-            return self.err("blob(#rrggbb~tol in x,y,w,h): start with the colour");
+        // `bg [TOL]`: anything that stands out from the region's own background (follows a page
+        // that inverts, like a game's night mode).
+        let (color, tol) = if self.eat_word("bg") || self.eat_word("background") {
+            let tol = match self.peek() {
+                Some(Tok::Num(_)) => self.number("tolerance")?.clamp(1.0, 255.0) as u32,
+                _ => 40,
+            };
+            (crate::sense::BG, tol)
+        } else {
+            let Some(Tok::Color(color, tol)) = self.next() else {
+                self.i -= 1;
+                return self.err("blob(#rrggbb~tol in x,y,w,h) or blob(bg 40 in x,y,w,h): start with the colour");
+            };
+            (color, tol)
         };
         let (mut region, mut min, mut pick) = (Region::All, 4, Pick::Largest);
         loop {
@@ -945,7 +1033,14 @@ impl P<'_> {
             }
         }
         let site = self.site();
-        Ok(Expr::Sensor(Sensor::Blob { color, tol, region, min, pick, site }))
+        Ok(Expr::Sensor(Sensor::Blob {
+            color,
+            tol,
+            region,
+            min,
+            pick,
+            site,
+        }))
     }
 
     /// A string; `{expr}` parts are evaluated when used, `{{` is a brace.
@@ -1030,7 +1125,8 @@ impl P<'_> {
     }
 
     fn action(&mut self) -> R<Action> {
-        let w = self.ident("an action: press, down, up, hold, type, click, move, scroll, gesture, caret, delete, wait, set, stop, wake, note")?;
+        let w =
+            self.ident("an action: press, down, up, hold, type, click, move, scroll, gesture, caret, delete, wait, set, stop, wake, note")?;
         Ok(match w.as_str() {
             "press" | "key" => {
                 let chord = self.chord()?;
@@ -1041,12 +1137,20 @@ impl P<'_> {
             "up" | "release" => Action::Up(self.chord()?),
             "hold" => {
                 let chord = self.chord()?;
-                let for_ms = if self.eat_word("for") { Some(self.duration("hold ... for")?) } else { None };
+                let for_ms = if self.eat_word("for") {
+                    Some(self.duration("hold ... for")?)
+                } else {
+                    None
+                };
                 Action::Hold { chord, for_ms }
             }
             "type" => {
                 let text = self.add()?;
-                let field = if self.eat_word("in") || self.eat_word("into") { Some(self.elem()?) } else { None };
+                let field = if self.eat_word("in") || self.eat_word("into") {
+                    Some(self.elem()?)
+                } else {
+                    None
+                };
                 Action::Type { text, field }
             }
             "click" => {
@@ -1063,7 +1167,11 @@ impl P<'_> {
                     }
                 }
                 self.eat_word("at");
-                Action::Click { pos: self.pos()?, button, count }
+                Action::Click {
+                    pos: self.pos()?,
+                    button,
+                    count,
+                }
             }
             "move" => {
                 self.eat_word("to");
@@ -1071,7 +1179,11 @@ impl P<'_> {
             }
             "scroll" => {
                 let dir = self.ident("a direction: up, down, left, right")?;
-                let n = if matches!(self.peek(), Some(Tok::Num(_))) { self.number("notches")? as i32 } else { 3 };
+                let n = if matches!(self.peek(), Some(Tok::Num(_))) {
+                    self.number("notches")? as i32
+                } else {
+                    3
+                };
                 let (dx, dy) = match dir.as_str() {
                     "up" => (0, n),
                     "down" => (0, -n),
@@ -1090,12 +1202,11 @@ impl P<'_> {
                     self.i -= 1;
                     return self.err("gesture \"circle r100\" [at POS]: the gesture text in quotes");
                 };
-                skyclimb_input::gesture::parse(&spec, Some(skyclimb_input::Pt::new(0.0, 0.0)))
-                    .map_err(|e| ParseError {
-                        stmt: self.stmt,
-                        near: spec.clone(),
-                        msg: e,
-                    })?;
+                skyclimb_input::gesture::parse(&spec, Some(skyclimb_input::Pt::new(0.0, 0.0))).map_err(|e| ParseError {
+                    stmt: self.stmt,
+                    near: spec.clone(),
+                    msg: e,
+                })?;
                 let at = if self.eat_word("at") { Some(self.pos()?) } else { None };
                 Action::Gesture { spec, at }
             }
@@ -1315,7 +1426,11 @@ pub fn parse(src: &str) -> Result<Program, ParseError> {
                 if !p.done() {
                     return p.err("extra words after the value");
                 }
-                p.slots.push(Slot { name, expr, var: w == "var" });
+                p.slots.push(Slot {
+                    name,
+                    expr,
+                    var: w == "var",
+                });
             }
             "when" | "on" | "while" | "if" => {
                 let cond = p.expr()?;
@@ -1468,7 +1583,9 @@ mod tests {
 
     #[test]
     fn hold_and_vars() {
-        let p = ok("var n = 0; let car = blob(#1e88e5 in 0,200,1000,80); when car.x + car.vx * car.vx / 1600 < 800 do hold right; on car and abs(car.vx) < 5 and t > 1 do wake 'stopped at {car.x}', set n = n + 1");
+        let p = ok(
+            "var n = 0; let car = blob(#1e88e5 in 0,200,1000,80); when car.x + car.vx * car.vx / 1600 < 800 do hold right; on car and abs(car.vx) < 5 and t > 1 do wake 'stopped at {car.x}', set n = n + 1",
+        );
         assert_eq!(p.slots.len(), 2);
         assert!(p.slots[0].var && !p.slots[1].var);
     }

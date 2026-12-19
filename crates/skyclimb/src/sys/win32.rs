@@ -515,6 +515,22 @@ pub fn client_to_screen(h: Hwnd, x: i32, y: i32) -> Option<(i32, i32)> {
     }
 }
 
+/// The screen point of a window's client-area origin (read only).
+#[allow(dead_code)]
+pub fn client_origin(h: Hwnd) -> Option<(i32, i32)> {
+    let mut p = POINT { x: 0, y: 0 };
+    unsafe {
+        windows::Win32::Graphics::Gdi::ClientToScreen(hwnd(h), &mut p)
+            .as_bool()
+            .then_some((p.x, p.y))
+    }
+}
+
+/// The window under a screen point (read only).
+pub fn window_from_point(x: i32, y: i32) -> Hwnd {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(POINT { x, y }).0 as isize }
+}
+
 /// The real pointer position (read only).
 pub fn cursor_pos() -> Option<(i32, i32)> {
     let mut p = POINT::default();

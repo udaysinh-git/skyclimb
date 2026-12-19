@@ -12,6 +12,9 @@
 //!   elements as `vN`, sprites as `sN`; a sequence number and snapshots for deltas.
 //! - `scene`: the text format (full and delta) with budgets; `tokens`: the estimate.
 //! - `query`: `find`, and `watch` handles that a reflex loop polls at frame rate.
+//! - `live`: what a frame-rate consumer reads without the store lock: watched regions with
+//!   colour, blob, hash and pixel features, text regions read off the capture thread, sprites
+//!   with RGB and pixels per second, a UIA snapshot with focus and change events, and wake-ups.
 //! - `privacy`: settings, masks and exclusions. Memory only; nothing is written to disk.
 
 pub mod capture;
@@ -22,6 +25,7 @@ pub mod feed;
 pub mod frame;
 pub mod geom;
 pub mod grow;
+pub mod live;
 pub mod models;
 pub mod ocr;
 pub mod perceive;
@@ -38,6 +42,7 @@ pub mod tokens;
 pub use feed::{FeedEvent, UiaElement, UiaWindow};
 pub use frame::{Frame, Move, Update};
 pub use geom::Rect;
+pub use live::{ColourQuery, Features, Live, Place, RegionSpec, RegionWatch, TextOpts, Wake, WakeKind};
 pub use perceive::{IconDetector, Perceiver};
 pub use privacy::Settings;
 pub use query::{Find, Hit, Pred, Region, Watch, WatchSpec, WatchState};

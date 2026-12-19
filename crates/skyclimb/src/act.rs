@@ -377,6 +377,7 @@ pub(crate) fn new_window_outline(worker: &mut Link, session: &mut Session, n: u3
     };
     let lines = outline::lines(&acq.nodes);
     let (refs, _) = win.refs.assign(&lines, !acq.partial);
+    crate::screen::feed_read(win.n, win.id.hwnd, &lines, &refs, &acq.nodes, !acq.partial);
     win.rev += 1;
     win.last = Some(ref_lines(&lines, &refs));
     win.revalidate = false;
@@ -651,6 +652,7 @@ impl Engine {
         if out.is_empty() {
             out.push_str("no windows\n");
         }
+        let _ = crate::screen::feed_windows(&mut self.session);
         self.record(&[
             ("op", V::S("windows")),
             ("lines", V::U(count)),
@@ -672,6 +674,7 @@ impl Engine {
         acq.partial |= thin.is_some();
         let lines = outline::lines(&acq.nodes);
         let (refs, _) = win.refs.assign(&lines, !acq.partial);
+        crate::screen::feed_read(win.n, win.id.hwnd, &lines, &refs, &acq.nodes, !acq.partial);
         win.rev += 1;
         win.last = Some(ref_lines(&lines, &refs));
         win.revalidate = false;
@@ -1053,6 +1056,7 @@ impl Engine {
         };
 
         let (refs, _) = win.refs.assign(&lines, !acq.partial);
+        crate::screen::feed_read(win.n, win.id.hwnd, &lines, &refs, &acq.nodes, !acq.partial);
         let cur = ref_lines(&lines, &refs);
         let prev: Option<Vec<RefLine>> = win.last.take();
         win.rev += 1;

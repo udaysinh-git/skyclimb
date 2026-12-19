@@ -151,6 +151,11 @@ pub fn framed(msg: &str) -> String {
 
 /// One message and its one-line reply on pipe `name`, within SERVER_WAIT.
 pub fn exchange(name: &str, msg: &str) -> Delivery {
+    exchange_up_to(name, msg, 4096)
+}
+
+/// `exchange` with a reply of up to `limit` bytes (the screen store's scene).
+pub fn exchange_up_to(name: &str, msg: &str, limit: usize) -> Delivery {
     let mut f = match open_engine(name) {
         Ok(f) => f,
         Err(e) => return Delivery::NotWritten(e),
@@ -163,7 +168,7 @@ pub fn exchange(name: &str, msg: &str) -> Delivery {
             Delivery::NotWritten(e)
         };
     }
-    match read_line(&mut f, deadline, &mut Vec::new(), 4096) {
+    match read_line(&mut f, deadline, &mut Vec::new(), limit) {
         Ok(r) => Delivery::Complete(r.trim().to_string()),
         Err(e) => Delivery::WrittenAwaitingReply(e),
     }

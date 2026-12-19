@@ -78,7 +78,10 @@ pub struct Frame {
 
 impl Default for Frame {
     fn default() -> Self {
-        Frame { origin: (0, 0), scale: 1.0 }
+        Frame {
+            origin: (0, 0),
+            scale: 1.0,
+        }
     }
 }
 
@@ -97,10 +100,7 @@ impl Frame {
     }
 
     pub fn from_screen(&self, x: i32, y: i32) -> (f64, f64) {
-        (
-            (x - self.origin.0) as f64 / self.scale,
-            (y - self.origin.1) as f64 / self.scale,
-        )
+        ((x - self.origin.0) as f64 / self.scale, (y - self.origin.1) as f64 / self.scale)
     }
 
     pub fn rect_from_screen(&self, r: Rect) -> Rect {
@@ -271,7 +271,10 @@ mod tests {
 
     #[test]
     fn frame_round_trip() {
-        let f = Frame { origin: (100, 50), scale: 2.0 };
+        let f = Frame {
+            origin: (100, 50),
+            scale: 2.0,
+        };
         assert_eq!(f.to_screen(10.0, 10.0), (120, 70));
         assert_eq!(f.from_screen(120, 70), (10.0, 10.0));
         let r = Rect::new(1, 2, 3, 4);

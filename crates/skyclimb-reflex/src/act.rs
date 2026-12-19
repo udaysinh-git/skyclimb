@@ -19,19 +19,40 @@ pub struct FieldTarget {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
-    Press { chord: String, field: Option<FieldTarget> },
+    Press {
+        chord: String,
+        field: Option<FieldTarget>,
+    },
     Down(String),
     Up(String),
-    Type { text: String, field: Option<FieldTarget> },
+    Type {
+        text: String,
+        field: Option<FieldTarget>,
+    },
     /// Screen pixels.
-    Click { at: (i32, i32), button: Btn, count: u32 },
-    Move { at: (i32, i32) },
-    Scroll { at: (i32, i32), dx: i32, dy: i32 },
+    Click {
+        at: (i32, i32),
+        button: Btn,
+        count: u32,
+    },
+    Move {
+        at: (i32, i32),
+    },
+    Scroll {
+        at: (i32, i32),
+        dx: i32,
+        dy: i32,
+    },
     Gesture(GestureSpec),
     /// Caret `index` grapheme steps into the field, then `select` steps selected. `expect`: the
     /// text the selection must hold (the actuator re-reads the field when it can and refuses on a
     /// mismatch, so a stale index never deletes the wrong character).
-    Caret { field: FieldTarget, index: usize, select: usize, expect: Option<String> },
+    Caret {
+        field: FieldTarget,
+        index: usize,
+        select: usize,
+        expect: Option<String>,
+    },
 }
 
 impl Act {
@@ -64,11 +85,22 @@ pub trait Actuator: Send {
     fn act(&mut self, scope: &Scope, a: &Act) -> Result<(), ActError>;
 }
 
+/// Where keyboard focus is relative to a field an action writes into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    /// Focus is on the field.
+    Ready,
+    /// Focus is elsewhere in the window: click the field's centre first.
+    ClickFirst,
+}
+
 /// Engine hooks the injector cannot do alone: focus the field (UIA SetFocus or a click) and check
 /// it is no password field; re-read a field to confirm `expect`; check what is under a point
 /// (never one of skyclimb's own windows).
 pub trait FieldHooks: Send {
-    fn focus(&mut self, scope: &Scope, field: &FieldTarget) -> Result<(), String>;
+    /// Ok(Focus::Ready) when focus is on the field, Ok(Focus::ClickFirst) when the field should be
+    /// clicked first, Err to refuse (a password field, a field gone).
+    fn focus(&mut self, scope: &Scope, field: &FieldTarget) -> Result<Focus, String>;
     /// The field's value now, when it can be read (never for password fields).
     fn read(&mut self, scope: &Scope, field: &FieldTarget) -> Option<String>;
     fn point_ok(&mut self, scope: &Scope, at: (i32, i32)) -> Result<(), String>;
@@ -78,8 +110,8 @@ pub trait FieldHooks: Send {
 pub struct NoHooks;
 
 impl FieldHooks for NoHooks {
-    fn focus(&mut self, _: &Scope, _: &FieldTarget) -> Result<(), String> {
-        Ok(())
+    fn focus(&mut self, _: &Scope, _: &FieldTarget) -> Result<Focus, String> {
+        Ok(Focus::Ready)
     }
     fn read(&mut self, _: &Scope, _: &FieldTarget) -> Option<String> {
         None
@@ -109,9 +141,7 @@ pub fn outcome(o: Outcome) -> Result<(), ActError> {
         Status::Stopped => Err(ActError::Stopped),
         Status::Refused(r) | Status::Partial { reason: r, .. } => Err(match r {
             RefuseReason::UserActive { .. } | RefuseReason::ModifiersDown { .. } => ActError::Busy(why(&r)),
-            RefuseReason::WrongForeground { .. } | RefuseReason::NoForeground | RefuseReason::WrongFocus { .. } => {
-                ActError::Busy(why(&r))
-            }
+            RefuseReason::WrongForeground { .. } | RefuseReason::NoForeground | RefuseReason::WrongFocus { .. } => ActError::Busy(why(&r)),
             _ => ActError::Refused(why(&r)),
         }),
     }
@@ -148,9 +178,20 @@ impl<H: FieldHooks> InjectorActuator<H> {
 
     fn field(&mut self, scope: &Scope, f: &Option<FieldTarget>) -> Result<(), ActError> {
         if let Some(f) = f {
-            self.hooks.focus(scope, f).map_err(ActError::Refused)?;
+            self.focus(scope, f)?;
         }
         Ok(())
+    }
+
+    /// Focus on the field, clicking its centre when focus is elsewhere.
+    fn focus(&mut self, scope: &Scope, f: &FieldTarget) -> Result<(), ActError> {
+        match self.hooks.focus(scope, f).map_err(ActError::Refused)? {
+            Focus::Ready => Ok(()),
+            Focus::ClickFirst => {
+                let p = self.point(scope, f.rect.center())?;
+                outcome(self.inj.click(p, Button::Left, 1))
+            }
+        }
     }
 
     fn point(&mut self, scope: &Scope, at: (i32, i32)) -> Result<Point, ActError> {
@@ -194,16 +235,11 @@ impl<H: FieldHooks> Actuator for InjectorActuator<H> {
                 select,
                 expect,
             } => {
-                self.hooks.focus(scope, field).map_err(ActError::Refused)?;
+                self.focus(scope, field)?;
                 if let (Some(want), Some(now)) = (expect, self.hooks.read(scope, field)) {
                     let cl = skyclimb_input::text::clusters(&now);
                     let chars: Vec<char> = now.chars().collect();
-                    let got: String = cl
-                        .iter()
-                        .skip(*index)
-                        .take(*select)
-                        .flat_map(|r| chars[r.clone()].iter())
-                        .collect();
+                    let got: String = cl.iter().skip(*index).take(*select).flat_map(|r| chars[r.clone()].iter()).collect();
                     if &got != want {
                         return Err(ActError::Refused(format!(
                             "the field changed: \"{got}\" at {index}, not \"{want}\""
@@ -225,14 +261,18 @@ mod tests {
     struct Reads(String);
 
     impl FieldHooks for Reads {
-        fn focus(&mut self, _: &Scope, _: &FieldTarget) -> Result<(), String> {
-            Ok(())
+        fn focus(&mut self, _: &Scope, _: &FieldTarget) -> Result<Focus, String> {
+            Ok(Focus::Ready)
         }
         fn read(&mut self, _: &Scope, _: &FieldTarget) -> Option<String> {
             Some(self.0.clone())
         }
         fn point_ok(&mut self, _: &Scope, at: (i32, i32)) -> Result<(), String> {
-            if at.0 > 1000 { Err("over skyclimb's own window".into()) } else { Ok(()) }
+            if at.0 > 1000 {
+                Err("over skyclimb's own window".into())
+            } else {
+                Ok(())
+            }
         }
     }
 

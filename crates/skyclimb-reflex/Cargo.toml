@@ -16,3 +16,4 @@ path = "src/main.rs"
 
 [dependencies]
 skyclimb-input = { path = "../skyclimb-input" }
+skyclimb-perceive = { path = "../skyclimb-perceive", default-features = false }

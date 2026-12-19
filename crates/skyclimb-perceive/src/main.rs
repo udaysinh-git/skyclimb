@@ -4,11 +4,15 @@
 //! skyclimb-perceive bench [--detector] [--uia]   synthetic sequences, timings, tokens, memory, threads
 //! skyclimb-perceive scene                        prints the scenes and deltas of the synthetic sequences
 //! skyclimb-perceive selftest                     short capture self-test on a window of its own (x >= 2560)
+//! skyclimb-perceive torture [--partial] [--gdi] [--overlap] [--odd] [--secs N]
+//!                                                capture torture test: a moving scene of its own (x >= 2560)
 //! skyclimb-perceive models status|fetch|import <file>
 //! ```
 //!
 //! Benchmarks and scenes use synthetic frames only. The self-test captures nothing but the small
 //! window it creates, for under 10 s, and never saves or prints pixels.
+
+mod torture;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,8 +36,12 @@ fn main() {
         Some("bench") => bench(&args[1..]),
         Some("scene") => scenes(),
         Some("selftest") => selftest(),
+        Some("torture") => torture::run(&args[1..]),
         Some("models") => models_cmd(&args[1..]),
-        _ => Err("usage: skyclimb-perceive bench [--detector] [--uia] | scene | selftest | models status|fetch|import <file>".into()),
+        _ => Err(
+            "usage: skyclimb-perceive bench [--detector] [--uia] | scene | selftest | torture [--partial] [--gdi] [--overlap] [--odd] [--secs N] | models status|fetch|import <file>"
+                .into(),
+        ),
     };
     if let Err(e) = r {
         eprintln!("error: {e}");

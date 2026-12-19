@@ -427,7 +427,14 @@ impl Program {
                 .rules
                 .iter()
                 .zip(&self.rules)
-                .map(|(r, s)| (clip(&r.src, 60), s.fired, s.last_fire_us.map(|l| ended.saturating_sub(l)), s.retired))
+                .map(|(r, s)| {
+                    (
+                        clip(&r.src, 60),
+                        s.fired,
+                        s.last_fire_us.map(|l| ended.saturating_sub(l)),
+                        s.retired,
+                    )
+                })
                 .collect(),
             values: self
                 .ast
@@ -466,8 +473,12 @@ impl Program {
                 self.close_pause(now);
                 self.pause = Some((why, now));
                 // Nothing stays held while the user has the keyboard or the window is away.
-                let held: Vec<(usize, Vec<String>)> =
-                    self.rules.iter_mut().enumerate().map(|(i, r)| (i, std::mem::take(&mut r.held))).collect();
+                let held: Vec<(usize, Vec<String>)> = self
+                    .rules
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, r)| (i, std::mem::take(&mut r.held)))
+                    .collect();
                 for (_, keys) in held {
                     for k in keys {
                         let _ = act.act(&self.scope, &Act::Up(k));
@@ -1147,8 +1158,7 @@ impl<'a> Ev<'a> {
                             keep = Some((t.rect, frame_us));
                         } else if let Some((pr, pt)) = prev {
                             if frame_us > pt {
-                                let similar = (t.rect.w - pr.w).abs() <= (pr.w / 3).max(6)
-                                    && (t.rect.h - pr.h).abs() <= (pr.h / 3).max(6);
+                                let similar = (t.rect.w - pr.w).abs() <= (pr.w / 3).max(6) && (t.rect.h - pr.h).abs() <= (pr.h / 3).max(6);
                                 let dt = (frame_us - pt) as f64 / 1e6;
                                 let (cx, cy) = t.rect.center();
                                 let (px, py) = pr.center();
@@ -1182,7 +1192,9 @@ impl<'a> Ev<'a> {
             }
             Sensor::Diff(region) => {
                 let Some(rect) = self.region(region) else { return Ok(Value::None) };
-                let Some(now) = self.s.pixels(&self.p.scope, rect) else { return Ok(Value::None) };
+                let Some(now) = self.s.pixels(&self.p.scope, rect) else {
+                    return Ok(Value::None);
+                };
                 match self.p.diff_base.get(&rect) {
                     None => {
                         self.p.diff_base.insert(rect, now);
@@ -1336,7 +1348,9 @@ impl<'a> Ev<'a> {
                 Step::Send(vec![Act::Gesture(spec)])
             }
             Action::Caret { field, index, select } => {
-                let Some((f, _)) = self.field_target(field)? else { return Ok(Step::Noop) };
+                let Some((f, _)) = self.field_target(field)? else {
+                    return Ok(Step::Noop);
+                };
                 let (Value::Num(i), Value::Num(n)) = (self.eval(index)?, self.eval(select)?) else {
                     return Ok(Step::Noop);
                 };
@@ -1348,7 +1362,9 @@ impl<'a> Ev<'a> {
                 }])
             }
             Action::Delete { needle, field, all } => {
-                let Some((f, t)) = self.field_target(field)? else { return Ok(Step::Noop) };
+                let Some((f, t)) = self.field_target(field)? else {
+                    return Ok(Step::Noop);
+                };
                 let needle = self.eval(needle)?.show();
                 let value = t.value.clone().unwrap_or_default();
                 if needle.is_empty() {
@@ -1617,8 +1633,14 @@ mod tests {
     fn compare_and_arith() {
         assert_eq!(binop(BinOp::Lt, Value::Num(1.0), Value::Num(2.0)).unwrap(), Value::Bool(true));
         assert_eq!(binop(BinOp::Lt, Value::None, Value::Num(2.0)).unwrap(), Value::Bool(false));
-        assert_eq!(binop(BinOp::Eq, Value::Str("12".into()), Value::Num(12.0)).unwrap(), Value::Bool(true));
-        assert_eq!(binop(BinOp::Add, Value::Str("n=".into()), Value::Num(3.0)).unwrap(), Value::Str("n=3".into()));
+        assert_eq!(
+            binop(BinOp::Eq, Value::Str("12".into()), Value::Num(12.0)).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            binop(BinOp::Add, Value::Str("n=".into()), Value::Num(3.0)).unwrap(),
+            Value::Str("n=3".into())
+        );
         assert_eq!(binop(BinOp::Div, Value::Num(1.0), Value::Num(0.0)).unwrap(), Value::None);
         assert!(binop(BinOp::Lt, Value::Thing(Box::default()), Value::Num(1.0)).is_err());
         assert_eq!(call(Func::Num, &[Value::Str("SCORE 510".into())]).unwrap(), Value::Num(510.0));

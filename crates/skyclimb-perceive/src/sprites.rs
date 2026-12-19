@@ -1,5 +1,6 @@
 //! Sprites in a canvas: colour blobs on a learned background, tracked across frames with stable
-//! ids and a velocity in pixels per frame. Only dirty regions are looked at after the first frame.
+//! ids, a velocity in pixels per frame and, from the frames' capture times, a smoothed velocity in
+//! pixels per second. Only dirty regions are looked at after the first frame.
 
 use crate::frame::{Frame, rgb};
 use crate::geom::{Rect, merge};
@@ -9,6 +10,8 @@ pub struct Blob {
     pub rect: Rect,
     pub count: u32,
     pub colour: &'static str,
+    /// Mean colour of the blob's pixels, 0xRRGGBB.
+    pub rgb: u32,
 }
 
 impl Blob {
@@ -28,9 +31,42 @@ pub struct Track {
     pub n: u32,
     pub colour: &'static str,
     pub rect: Rect,
+    /// Pixels per frame (what scenes print).
     pub vel: (f32, f32),
     pub last: u64,
+    /// Mean colour, 0xRRGGBB.
+    pub rgb: u32,
+    /// Pixels per second from capture times, smoothed.
+    pub vel_s: (f32, f32),
+    /// Capture time of the frame it was last seen in, microseconds on the store clock.
+    pub seen_us: u64,
 }
+
+impl Track {
+    /// Where the box will be at `t_us` (store clock) if it keeps its velocity.
+    pub fn predict(&self, t_us: u64) -> Rect {
+        predict_rect(self.rect, self.vel_s, self.seen_us, t_us)
+    }
+}
+
+/// `r`, seen at `seen_us`, moved on at `vel` pixels per second until `t_us`.
+pub fn predict_rect(r: Rect, vel: (f32, f32), seen_us: u64, t_us: u64) -> Rect {
+    let dt = (t_us as i64 - seen_us as i64) as f32 / 1e6;
+    r.translate((vel.0 * dt).round() as i32, (vel.1 * dt).round() as i32)
+}
+
+/// Exponential smoothing with a 40 ms time constant: one 60 Hz frame moves a velocity about 30%
+/// of the way to the newest measurement.
+pub fn smooth(old: (f32, f32), raw: (f32, f32), dt_s: f32, fresh: bool) -> (f32, f32) {
+    if fresh {
+        return raw;
+    }
+    let a = (dt_s / (dt_s + 0.04)).clamp(0.05, 1.0);
+    (old.0 + (raw.0 - old.0) * a, old.1 + (raw.1 - old.1) * a)
+}
+
+/// Frame period assumed when no capture time is given (60 Hz).
+pub const FRAME_US: u64 = 16_667;
 
 /// What one frame did to the sprites.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -173,10 +209,12 @@ impl Tracker {
                         continue;
                     }
                     let k = n as i64;
+                    let (mr, mg, mb) = ((sr / k) as i32, (sg / k) as i32, (sb / k) as i32);
                     out.push(Blob {
                         rect: Rect::ltrb(l, t, r + 1, b + 1),
                         count: n,
-                        colour: colour_name((sr / k) as i32, (sg / k) as i32, (sb / k) as i32),
+                        colour: colour_name(mr, mg, mb),
+                        rgb: (mr as u32) << 16 | (mg as u32) << 8 | mb as u32,
                     });
                 }
             }
@@ -234,6 +272,12 @@ impl Tracker {
 
     /// The first frame: every blob in the canvas.
     pub fn first(&mut self, f: &Frame, next_id: &mut dyn FnMut() -> u32) -> Changes {
+        let t = (self.frame + 1) * FRAME_US;
+        self.first_at(f, t, next_id)
+    }
+
+    /// The first frame, captured at `t_us` (store clock).
+    pub fn first_at(&mut self, f: &Frame, t_us: u64, next_id: &mut dyn FnMut() -> u32) -> Changes {
         let canvas = self.canvas;
         let blobs = self.blobs(f, &[canvas]);
         self.frame += 1;
@@ -246,6 +290,9 @@ impl Tracker {
                 rect: b.rect,
                 vel: (0.0, 0.0),
                 last: self.frame,
+                rgb: b.rgb,
+                vel_s: (0.0, 0.0),
+                seen_us: t_us,
             };
             ch.put.push(t.clone());
             self.tracks.push(t);
@@ -256,6 +303,12 @@ impl Tracker {
 
     /// One frame with these dirty regions (frame pixels).
     pub fn update(&mut self, f: &Frame, dirty: &[Rect], next_id: &mut dyn FnMut() -> u32) -> Changes {
+        let t = (self.frame + 1) * FRAME_US;
+        self.update_at(f, dirty, t, next_id)
+    }
+
+    /// One frame captured at `t_us` (store clock) with these dirty regions (frame pixels).
+    pub fn update_at(&mut self, f: &Frame, dirty: &[Rect], t_us: u64, next_id: &mut dyn FnMut() -> u32) -> Changes {
         self.frame += 1;
         let regions: Vec<Rect> = dirty.iter().filter_map(|d| d.inflate(1, 1).intersect(&self.canvas)).collect();
         let mut ch = Changes::default();
@@ -307,6 +360,13 @@ impl Tracker {
             } else {
                 (t.vel.0 * 0.5 + v.0 * 0.5, t.vel.1 * 0.5 + v.1 * 0.5)
             };
+            if t_us > t.seen_us {
+                let dts = (t_us - t.seen_us) as f32 / 1e6;
+                let raw = ((nx - ox) as f32 / dts, (ny - oy) as f32 / dts);
+                t.vel_s = smooth(t.vel_s, raw, dts, t.vel_s == (0.0, 0.0));
+                t.seen_us = t_us;
+            }
+            t.rgb = b.rgb;
             t.last = self.frame;
             if t.rect != b.rect {
                 t.rect = b.rect;
@@ -334,6 +394,9 @@ impl Tracker {
                 rect: b.rect,
                 vel: (0.0, 0.0),
                 last: self.frame,
+                rgb: b.rgb,
+                vel_s: (0.0, 0.0),
+                seen_us: t_us,
             };
             ch.put.push(t.clone());
             self.tracks.push(t);
@@ -383,6 +446,15 @@ mod tests {
         }
         let r = tr.tracks.iter().find(|t| t.n == red).expect("red kept its id");
         assert!((r.vel.0 - 6.0).abs() < 0.6 && (r.vel.1 + 2.0).abs() < 0.6, "{:?}", r.vel);
+        // Without capture times frames are 1/60 s apart: 6 px per frame is 360 px per second.
+        assert!(
+            (r.vel_s.0 - 360.0).abs() < 36.0 && (r.vel_s.1 + 120.0).abs() < 24.0,
+            "{:?}",
+            r.vel_s
+        );
+        assert_eq!(r.rgb, 0xdc2828);
+        let ahead = r.predict(r.seen_us + 500_000);
+        assert!((ahead.x - r.rect.x - 180).abs() <= 18, "{ahead:?}");
         let p = tr.tracks.iter().find(|t| t.n == purple).expect("purple kept its id");
         assert!((p.vel.0 + 4.0).abs() < 0.6, "{:?}", p.vel);
         assert_eq!(tr.tracks.len(), 2);

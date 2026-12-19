@@ -93,6 +93,7 @@ pub enum Ctl {
     ClaudeModel,
     Mode,
     Perceive,
+    ScreenReading,
     UnloadAfter,
     QueueFile,
     Approvals,
@@ -700,6 +701,7 @@ impl Ui {
             Ctl::EyesFree => s.eyes_free,
             Ctl::Sounds => s.sounds,
             Ctl::Perceive => s.perceive,
+            Ctl::ScreenReading => s.screen_reading,
             Ctl::QueueFile => s.queue_file,
             Ctl::Drag => s.drag,
             Ctl::Images => s.images,
@@ -802,6 +804,7 @@ impl Ui {
                     Ctl::EyesFree => &mut s.eyes_free,
                     Ctl::Sounds => &mut s.sounds,
                     Ctl::Perceive => &mut s.perceive,
+                    Ctl::ScreenReading => &mut s.screen_reading,
                     Ctl::QueueFile => &mut s.queue_file,
                     Ctl::Drag => &mut s.drag,
                     Ctl::Images => &mut s.images,
@@ -1145,6 +1148,14 @@ impl Ui {
                     Ctl::Perceive,
                     "Read the screen first",
                     "Looks at the screen when listening starts, so it has context.",
+                );
+                self.toggle_row(
+                    l,
+                    Ctl::ScreenReading,
+                    "Keep up with the screen",
+                    &format!(
+                        "Each request carries what is on screen and what changed, read on this PC only. Apps in screen_exclude are never read.{restart}"
+                    ),
                 );
                 self.drop_row(
                     l,

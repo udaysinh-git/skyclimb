@@ -81,8 +81,8 @@ fn create(wide: &[u16], first: bool) -> Option<Pipe> {
             flags,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             MAX_INSTANCES,
-            1024,
-            1024,
+            BUFFER,
+            BUFFER,
             0,
             None,
         )
@@ -103,12 +103,18 @@ fn available(h: HANDLE) -> Option<u32> {
     unsafe { PeekNamedPipe(h, None, 0, None, Some(&mut n), None) }.ok().map(|_| n)
 }
 
-/// Writes all of `bytes` by `deadline`, or fails. The handle must be in non-blocking mode.
+/// The pipe's buffer each way.
+const BUFFER: u32 = 1024;
+
+/// Writes all of `bytes` by `deadline`, or fails. The handle must be in non-blocking mode. Each
+/// write is at most one buffer: a larger non-blocking write is never taken in part, so a reply
+/// longer than the buffer would never go.
 fn write_by(h: HANDLE, bytes: &[u8], deadline: Instant) -> Result<(), String> {
     let mut at = 0;
     while at < bytes.len() {
         let mut w = 0u32;
-        match unsafe { WriteFile(h, Some(&bytes[at..]), Some(&mut w), None) } {
+        let end = (at + BUFFER as usize).min(bytes.len());
+        match unsafe { WriteFile(h, Some(&bytes[at..end]), Some(&mut w), None) } {
             Ok(()) => at += w as usize,
             Err(e) if e.code() == ERROR_NO_DATA.to_hresult() => return Err("pipe closed".into()),
             Err(e) => return Err(e.to_string()),
@@ -384,6 +390,17 @@ pub fn send(name: &str, msg: &str) -> Result<String, String> {
     let deadline = Instant::now() + SERVER_WAIT;
     write_by(h, framed(msg).as_bytes(), deadline)?;
     read_line_by(h, deadline).map(|s| s.trim().to_string())
+}
+
+/// `send` with a reply of up to `max` bytes (the screen store's scenes, for `mcp-check`).
+#[allow(dead_code)]
+pub fn send_long(name: &str, msg: &str, max: usize) -> Result<String, String> {
+    use std::os::windows::io::AsRawHandle;
+    let f = open_checked(name)?;
+    let h = HANDLE(f.as_raw_handle());
+    let deadline = Instant::now() + SERVER_WAIT;
+    write_by(h, framed(msg).as_bytes(), deadline)?;
+    read_line_buf(h, deadline, &mut Vec::new(), max).map(|s| s.trim().to_string())
 }
 
 /// Client side, for `mcp-check` and tools: sends `msg` (`guide subscribe`) and passes every line the

@@ -14,7 +14,10 @@ const USAGE: &str = "skyclimb-reflex: reflex programs, offline
   bench [--n N]          wall-clock latency of the runtime thread (synthetic feed, no input)";
 
 fn arg<T: std::str::FromStr>(args: &[String], name: &str) -> Option<T> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok())
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse().ok())
 }
 
 fn main() {
@@ -53,7 +56,11 @@ fn main() {
             }
         }
         Some("sim") => {
-            let which = args.get(1).filter(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| "all".into());
+            let which = args
+                .get(1)
+                .filter(|a| !a.starts_with("--"))
+                .cloned()
+                .unwrap_or_else(|| "all".into());
             let seeds: u64 = arg(&args, "--seeds").unwrap_or(20);
             let cfg = SimConfig {
                 tick_hz: arg(&args, "--hz").unwrap_or(60),
@@ -85,8 +92,12 @@ fn main() {
                 sim::ms(sim::percentile(&all_lat, 0.9)),
                 sim::ms(all_lat.iter().max().copied()),
                 all_lat.len(),
-                sim::percentile(&evals, 0.5).map(|n| format!("{:.1}", n as f64 / 1e3)).unwrap_or("-".into()),
-                sim::percentile(&evals, 0.99).map(|n| format!("{:.1}", n as f64 / 1e3)).unwrap_or("-".into()),
+                sim::percentile(&evals, 0.5)
+                    .map(|n| format!("{:.1}", n as f64 / 1e3))
+                    .unwrap_or("-".into()),
+                sim::percentile(&evals, 0.99)
+                    .map(|n| format!("{:.1}", n as f64 / 1e3))
+                    .unwrap_or("-".into()),
             );
         }
         Some("bench") => {

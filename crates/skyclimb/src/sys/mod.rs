@@ -4,6 +4,7 @@
 pub mod capture;
 pub mod job;
 pub mod pipe;
+pub mod testdino;
 pub mod testwin;
 pub mod uia;
 pub mod win32;

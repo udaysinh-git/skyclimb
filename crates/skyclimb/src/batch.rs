@@ -327,6 +327,7 @@ impl Run<'_> {
     fn view_of(&mut self, acq: &crate::sys::uia::Acquired, complete: bool) -> (View, Vec<outline::Line>, Vec<u64>) {
         let lines = outline::lines(&acq.nodes);
         let (refs, _) = self.win.refs.assign(&lines, complete && !acq.partial);
+        crate::screen::feed_read(self.win.n, self.h, &lines, &refs, &acq.nodes, complete && !acq.partial);
         let mut v = View::build(&lines, &acq.nodes, &refs, complete && !acq.partial);
         v.partial = acq.partial;
         (v, lines, refs)
@@ -1792,6 +1793,7 @@ impl Engine {
         drop(link);
         let lines = outline::lines(&acq.nodes);
         let (refs, _) = win.refs.assign(&lines, !acq.partial);
+        crate::screen::feed_read(win.n, h, &lines, &refs, &acq.nodes, !acq.partial);
         let view = View::build(&lines, &acq.nodes, &refs, !acq.partial);
         // Later act and batch diffs need a baseline; keep the one the agent saw if there is one.
         if win.last.is_none() {

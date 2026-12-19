@@ -64,6 +64,18 @@ pub fn engine_args(s: &Settings) -> Vec<String> {
     a
 }
 
+/// Environment for `skyclimb serve`: the screen store switch and its excluded apps.
+pub fn engine_env(s: &Settings) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    if !s.screen_reading {
+        v.push(("SKYCLIMB_PERCEIVE".to_string(), "off".to_string()));
+    }
+    if !s.screen_exclude.is_empty() {
+        v.push(("SKYCLIMB_PERCEIVE_EXCLUDE".to_string(), s.screen_exclude.join(",")));
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +193,23 @@ mod tests {
         for f in flags(&popup_args(&all)) {
             assert!(POPUP_MAIN.contains(&format!("\"{f}\"")), "pop-up does not read {f}");
         }
+    }
+
+    #[test]
+    fn screen_reading_goes_to_the_engine_as_env() {
+        assert!(engine_env(&Settings::default()).is_empty());
+        let mut s = Settings {
+            screen_reading: false,
+            screen_exclude: vec!["  C:\\Apps\\KeePass.EXE ".into(), "keepass.exe".into(), "".into()],
+            ..Settings::default()
+        };
+        s.sanitize();
+        assert_eq!(
+            engine_env(&s),
+            vec![
+                ("SKYCLIMB_PERCEIVE".to_string(), "off".to_string()),
+                ("SKYCLIMB_PERCEIVE_EXCLUDE".to_string(), "keepass.exe".to_string()),
+            ]
+        );
     }
 }

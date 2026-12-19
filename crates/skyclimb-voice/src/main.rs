@@ -35,6 +35,7 @@ mod pool;
 mod popup;
 mod release;
 mod score;
+mod screenctx;
 mod segment;
 mod settings;
 mod shots;
@@ -1236,6 +1237,7 @@ fn run() -> Result<(), String> {
             // file yet: everything on).
             if let (Some(s), app::BrainChoice::Claude(cfg)) = (&ui_settings, &mut opts.brain) {
                 cfg.server_args.extend(session_engine_args(s));
+                cfg.server_env.extend(skyclimb_ui::flags::engine_env(s));
             }
             // The loosening options confirmed in the settings window of the pop-up that restarted
             // this one (see `startup`).

@@ -41,6 +41,12 @@ features = [
 skyclimb-overlay = { path = "../skyclimb-overlay" }
 skyclimb-input = { path = "../skyclimb-input" }
 skyclimb-winops = { path = "../skyclimb-winops" }
+# The live screen store: scenes and deltas for the pop-up's context block, vN/sN ids. The icon
+# detector feature links the ONNX Runtime that sherpa-onnx ships (about 16 MB); the model file
+# loads only when installed and a window with few UI Automation elements is looked at.
+skyclimb-perceive = { path = "../skyclimb-perceive" }
+# Reflex programs the model arms in one batch step (`watch`), run at frame rate.
+skyclimb-reflex = { path = "../skyclimb-reflex" }
 # Number hints and the pointing grid: pure logic (which controls get tags, labels, the spoken
 # number resolver). The overlay draws them; every action goes through the act path.
 skyclimb-hints = { path = "../skyclimb-hints" }

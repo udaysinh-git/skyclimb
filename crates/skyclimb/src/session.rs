@@ -188,6 +188,11 @@ impl Session {
         n
     }
 
+    /// The window registered for this handle, if any.
+    pub fn by_hwnd(&mut self, h: Hwnd) -> Option<&mut Win> {
+        self.wins.iter_mut().find(|w| w.id.hwnd == h)
+    }
+
     pub fn win(&mut self, name: &str) -> Result<&mut Win, String> {
         let n: u32 = name
             .trim()
