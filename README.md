@@ -4,6 +4,8 @@
 
 skyclimb lets you drive Windows with your voice. Start it and talk: "put Excel on the left", "show numbers", "click 7", "dictate", "set the subject to quarterly report and export it as a PDF", "show me how to export this". Simple commands run at once on your machine; everything else goes to an agent that works in your apps or walks you through the steps with marks drawn on screen. Nothing has to be pressed. The bar, the tray icon and the hotkeys are there when you would rather click or type.
 
+It also works where there are no controls to read. The agent can take a picture of a window and act on it, draw a circle or a path with the mouse, edit text at an exact character, and arm small rules that run on your machine many times a second, fast enough to play Chrome's dinosaur game.
+
 It has two parts:
 
 - `skyclimb.exe` is the engine and an MCP server. It reads windows through UI Automation, acts on them by reference, draws marks and guides on screen, asks you before consequential steps and stops when you say so. Any MCP client can use it on its own.
@@ -254,9 +256,57 @@ Notes: the agent keeps short facts per app (`note` tool) in `%LOCALAPPDATA%\skyc
 
 Drawing: the agent can put boxes, arrows, numbered badges and short explanations on any window to answer a question, and lights the badge it is talking about.
 
+## Pictures, gestures and watch rules
+
+A canvas, a game, a drawing or a custom-drawn app has no controls for UI Automation to list. For those the agent works from pictures and from a running description of the screen. Everything in this section is reached through the eight existing tools; the new forms are values of their existing parameters.
+
+### Pictures
+
+`snapshot` with `image` returns a picture: `window`, one element (`e7`), `screen`, `screen 2` or `screen all`. It is scaled to 1280 px, about 1,200 tokens. Each picture has an id (`c1`, `c2`), and `act` and `draw` take positions on it, so "circle the red button" is one picture and one mark. Password fields are kept out of pictures (see Safety model and its limits).
+
+`find` on a picture locates things in its pixels without asking the model to estimate them: `dot`, `shape`, `shapes`, `blob red`, `blob #535353` or `colour X,Y`. Centres were within 0.1 px on anti-aliased discs in the unit tests.
+
+`snapshot` with `image "e7 text"` reads a text field back with its character count (as seen, and in UTF-16 units), its digits and their sum, the local time and the ranges that are bold, italic or in another font or size.
+
+### Gestures
+
+`act` on a picture takes a timed, smooth pointer movement in one call: `circle r300`, `arc`, `line`, `path`, `curve`, `bezier`, `hold`. On the test window a circle came out 99.7 to 99.9 percent round in about 760 ms.
+
+### Editing text at a position
+
+`press` takes a short plan in place of a single key: `caret 12`, `caret after "Paul"`, `select 3+2 ctrl+b`, `select "XXXV" delete`, `type "ok"`, `hold right 300`, `down shift, right x3, up shift`. Positions count characters as you see them, so a flag or a family emoji is one. Only keys that move, erase, type or format are allowed in a plan (Enter, Alt, the Windows key, paste and function keys are not), and plans do not run in password fields. Typing handles emoji and combined characters without splitting them.
+
+### Keeping up with the screen
+
+The engine keeps a description of what is on screen and updates only what changed: it copies changed regions, reads text in them with the Windows recogniser, tracks moving shapes and merges in the controls apps expose. Each request to the agent starts with that description, and after its first look the agent gets only the changes. On the test window a first look took 29 ms and the change after a click 12 ms. The store alone used 12 MB, or 64 MB with the optional icon detector loaded.
+
+Turn it off in Settings, Agent, "Keep up with the screen". Apps listed in `screen_exclude` in the settings file are never read, and neither are password fields or skyclimb's own windows. Nothing it reads leaves the machine except as part of a request to the model.
+
+### Watch rules
+
+A model turn takes seconds, which is too slow for anything that moves. So the agent can arm a rule in one step, `{"op":"watch","value":"..."}` inside `batch`, and the engine then runs it locally on every new frame:
+
+```
+when has(value(e5), "🔥") do delete all "🔥" in e5
+let car = blob(#1e88e5~40 in 0,200,1000,80); when car.x < 788 do hold right
+```
+
+A rule reacts to text appearing, a colour or shape entering a region, a control becoming enabled or a value changing, and answers with keys, clicks or a note that wakes the agent. `watch "list"` shows what is armed and `watch "stop all"` ends it.
+
+Limits that always apply: at most 8 programs, a cap on actions per second, 5 minutes of life unless the agent asks for more (60 at most), and a program ends when it keeps firing with no effect. It acts only while its window is in front and pauses when your own input conflicts with it: a key while that window is in front, or a click, wheel or pointer inside it. "Stop" ends every rule and releases held keys.
+
+Runner games have a built-in player, armed with `watch "runner restart for 5m"`. It measures the frame rate, page scale and ground speed, simulates the jump, ducks under birds and reads the score. On the real Chrome dinosaur game (240 Hz display, page at 1.5x, dark mode) recorded games scored 2816, 8002, 619, 6904, 7361 and 651, and one watched game passed 17,000. From the screen changing to a key going out took about 5 ms, and from the key to the jump about 30 ms.
+
+What has not been shown yet:
+
+- The rule language has passed in simulation and on the test window. On a real site it has not been needed so far: in one run of neal.fun's Password Game the agent reached rule 20 in 22 model requests and 96 s by editing the text itself.
+- The dinosaur result comes from the built-in player. A new fast game needs its own timing worked out, and the agent cannot yet write such a player by itself.
+- Drawing a circle on a real site and the other picture-driven tasks have only run on the test window.
+- A game with kernel anti-cheat running blocks injected mouse movement for every program, and Windows will not bring a window forward while you are using another one.
+
 ## Privacy
 
-Everything runs on your machine except the model calls Claude Code makes to Anthropic. With the default recogniser, speech is recognised locally and audio is never written to disk or sent anywhere. If you choose the optional ElevenLabs recogniser, your microphone audio is streamed to ElevenLabs while it listens. skyclimb has no telemetry and makes no network calls of its own apart from that recogniser when you choose it and the one-time speech model download from huggingface.co.
+Everything runs on your machine except the model calls Claude Code makes to Anthropic. With the default recogniser, speech is recognised locally and audio is never written to disk or sent anywhere. If you choose the optional ElevenLabs recogniser, your microphone audio is streamed to ElevenLabs while it listens. With "Keep up with the screen" on, the engine reads the text of windows on screen on your machine; what it reads goes to the model with your requests and is not stored. skyclimb has no telemetry and makes no network calls of its own apart from that recogniser when you choose it and the one-time speech model download from huggingface.co.
 
 What is written locally: a timing log in `%LOCALAPPDATA%\skyclimb\voice\timing.jsonl` (times, counts and the names of paths and tools; what you said only with `--debug-transcripts`; never the model's replies, tool results, screen text or approval questions; errors are written as a short code such as `timeout` or `auth`, never their text), approval decisions in `%LOCALAPPDATA%\skyclimb\approvals.jsonl` (op, role, ids and the decision; the element name only with `serve --audit-names on`; never typed text), the per-app notes, the pop-up's settings and place in `%LOCALAPPDATA%\skyclimb\voice\settings.json` and `ui.json` (the chosen microphone by id and name, sounds, font), and with `serve --log` counts and timings in `runs/`.
 
