@@ -54,6 +54,10 @@
 //! `Send reply` button to that form, and a `Clipboard` button that opens a modal `Clipboard` dialog
 //! with a `Text:` edit and a default `Paste` button (it puts a fixed sentinel into the edit; it never
 //! reads the clipboard).
+//!
+//! With `SKYCLIMB_TEST_CANVAS=1` in its environment a separate "skyclimb test canvas" window opens
+//! beside it: a canvas that measures pointer strokes about a dot and a `Type here:` edit (for the
+//! gesture check, see `CanvasState`).
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 
@@ -1205,6 +1209,234 @@ pub fn select_draft(main: isize, index: usize) -> Result<(), String> {
     }
     Ok(())
 }
+// ---------------------------------------------------------------------------------------------
+// The stroke canvas (`SKYCLIMB_TEST_CANVAS=1`): a separate window "skyclimb test canvas" with a
+// 400 x 400 canvas and a dot at its centre. While the left button is down the canvas records every
+// pointer position it sees (WM_MOUSEMOVE, captured); on release it measures the stroke about the dot
+// (`skyclimb_input::gesture::stroke_stats`) and shows one line in the read-only `Stroke:` edit, e.g.
+// `stroke n=171 r=150.0 round=99.71 turn=366 gap=15.7 closed=yes ms=742`. A `Type here:` edit takes
+// typed text for the Unicode typing case. Nothing here reads input outside its own window.
+
+pub const CANVAS_TITLE: &str = "skyclimb test canvas";
+pub const CANVAS_CLASS: &str = "SkyclimbTestStrokeMain";
+/// Canvas size, and the dot at its centre (client coordinates of the canvas child).
+pub const CANVAS_SIDE: i32 = 400;
+const ID_CANVAS: i32 = 400;
+const ID_STROKE: i32 = 401;
+const ID_TYPE_HERE: i32 = 402;
+
+/// The stroke being drawn: client points and when the button went down.
+type Stroke = (Vec<(i32, i32)>, Option<std::time::Instant>);
+static STROKE: std::sync::Mutex<Stroke> = std::sync::Mutex::new((Vec::new(), None));
+
+fn stroke() -> std::sync::MutexGuard<'static, Stroke> {
+    STROKE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Client point of a mouse message (signed: captured moves can leave the canvas).
+fn lparam_point(lp: LPARAM) -> (i32, i32) {
+    ((lp.0 & 0xFFFF) as u16 as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32)
+}
+
+/// The canvas: records strokes, paints the dot and the last stroke.
+extern "system" fn stroke_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use windows::Win32::Graphics::Gdi::{InvalidateRect, LineTo, MoveToEx};
+    use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE;
+    unsafe {
+        match msg {
+            WM_LBUTTONDOWN => {
+                SetCapture(h);
+                let mut s = stroke();
+                s.0.clear();
+                s.0.push(lparam_point(lp));
+                s.1 = Some(std::time::Instant::now());
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE if GetCapture() == h => {
+                let p = lparam_point(lp);
+                let mut s = stroke();
+                if s.0.last() != Some(&p) {
+                    s.0.push(p);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP if GetCapture() == h => {
+                let _ = ReleaseCapture();
+                let line = {
+                    let mut s = stroke();
+                    let p = lparam_point(lp);
+                    if s.0.last() != Some(&p) {
+                        s.0.push(p);
+                    }
+                    let ms = s.1.take().map_or(0, |t| t.elapsed().as_millis() as u64);
+                    let pts: Vec<skyclimb_input::Pt> = s.0.iter().map(|&(x, y)| skyclimb_input::Pt::new(x as f64, y as f64)).collect();
+                    let c = (CANVAS_SIDE / 2) as f64;
+                    skyclimb_input::gesture::stroke_stats(&pts, skyclimb_input::Pt::new(c, c)).line(ms)
+                };
+                let t = wide(&line);
+                if let Ok(parent) = windows::Win32::UI::WindowsAndMessaging::GetParent(h) {
+                    let _ = SetDlgItemTextW(parent, ID_STROKE, PCWSTR(t.as_ptr()));
+                }
+                let _ = InvalidateRect(Some(h), None, true);
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(h, &mut ps);
+                let c = CANVAS_SIDE / 2;
+                let b = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x0020_2020));
+                FillRect(
+                    dc,
+                    &RECT {
+                        left: c - 3,
+                        top: c - 3,
+                        right: c + 4,
+                        bottom: c + 4,
+                    },
+                    b,
+                );
+                let _ = DeleteObject(HGDIOBJ(b.0));
+                let s = stroke();
+                for (i, &(x, y)) in s.0.iter().enumerate() {
+                    if i == 0 {
+                        let _ = MoveToEx(dc, x, y, None);
+                    } else {
+                        let _ = LineTo(dc, x, y);
+                    }
+                }
+                drop(s);
+                let _ = EndPaint(h, &ps);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(h, msg, wp, lp),
+        }
+    }
+}
+
+/// The canvas window itself: plain (it goes with the test window).
+extern "system" fn canvas_main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe { DefWindowProcW(h, msg, wp, lp) }
+}
+
+/// The canvas window beside the test window (only with `SKYCLIMB_TEST_CANVAS=1`).
+unsafe fn canvas_window(inst: windows::Win32::Foundation::HINSTANCE, main: HWND) -> Result<(), String> {
+    unsafe {
+        let class = wide(CANVAS_CLASS);
+        // COLOR_BTNFACE + 1 for the window, COLOR_WINDOW + 1 for the canvas.
+        for (name, proc_, brush) in [
+            (
+                PCWSTR(class.as_ptr()),
+                canvas_main_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+                16isize,
+            ),
+            (w!("SkyclimbTestStroke"), stroke_proc, 6),
+        ] {
+            let c = WNDCLASSW {
+                lpfnWndProc: Some(proc_),
+                hInstance: inst,
+                lpszClassName: name,
+                hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(brush as *mut core::ffi::c_void),
+                ..Default::default()
+            };
+            if RegisterClassW(&c) == 0 {
+                return Err("RegisterClassW (canvas) failed".into());
+            }
+        }
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(main, &mut rc);
+        let title = wide(CANVAS_TITLE);
+        let h = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_CAPTION | WS_SYSMENU,
+            rc.right + 8,
+            rc.top + 140,
+            CANVAS_SIDE + 60,
+            CANVAS_SIDE + 170,
+            None,
+            None,
+            Some(inst),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        label(h, "Draw a circle around the dot", 403, (20, 10, 300, 20));
+        child(
+            h,
+            w!("SkyclimbTestStroke"),
+            "Canvas",
+            WS_BORDER.0,
+            ID_CANVAS,
+            (20, 34, CANVAS_SIDE, CANVAS_SIDE),
+        );
+        label(h, "Stroke:", 404, (20, CANVAS_SIDE + 46, 50, 20));
+        child(
+            h,
+            w!("EDIT"),
+            "stroke none",
+            (ES_AUTOHSCROLL as u32) | (ES_READONLY as u32) | WS_BORDER.0,
+            ID_STROKE,
+            (72, CANVAS_SIDE + 44, CANVAS_SIDE - 52, 22),
+        );
+        label(h, "Type here:", 405, (20, CANVAS_SIDE + 80, 70, 20));
+        child(
+            h,
+            w!("EDIT"),
+            "",
+            (ES_AUTOHSCROLL as u32) | WS_BORDER.0,
+            ID_TYPE_HERE,
+            (92, CANVAS_SIDE + 78, CANVAS_SIDE - 72, 24),
+        );
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        Ok(())
+    }
+}
+
+/// What the canvas window of test process `pid` shows (read from another process): its window, the
+/// dot's screen point, the `Stroke:` line and the `Type here:` text. Read by `check_gesture`, which
+/// `check` runs once it is registered there (until then nothing in the build calls these).
+#[allow(dead_code)]
+pub struct CanvasState {
+    pub hwnd: isize,
+    pub dot: (i32, i32),
+    pub stroke: String,
+    pub typed: String,
+}
+
+#[allow(dead_code)]
+pub fn probe_canvas(pid: u32) -> Result<CanvasState, String> {
+    let w = super::win32::top_level_windows()
+        .into_iter()
+        .find(|&w| super::win32::window_pid(w) == pid && super::win32::class_name(w) == CANVAS_CLASS)
+        .ok_or("no canvas window for that process (start the test window with SKYCLIMB_TEST_CANVAS=1)")?;
+    let h = HWND(w as *mut core::ffi::c_void);
+    let text = |id: i32| -> String {
+        let Ok(c) = (unsafe { GetDlgItem(Some(h), id) }) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 512];
+        let n = unsafe {
+            SendMessageW(
+                c,
+                windows::Win32::UI::WindowsAndMessaging::WM_GETTEXT,
+                Some(WPARAM(buf.len())),
+                Some(LPARAM(buf.as_mut_ptr() as isize)),
+            )
+        }
+        .0
+        .clamp(0, buf.len() as isize) as usize;
+        String::from_utf16_lossy(&buf[..n])
+    };
+    let canvas = unsafe { GetDlgItem(Some(h), ID_CANVAS) }.map_err(|e| e.to_string())?;
+    let dot = super::win32::client_to_screen(canvas.0 as isize, CANVAS_SIDE / 2, CANVAS_SIDE / 2).ok_or("ClientToScreen failed")?;
+    Ok(CanvasState {
+        hwnd: w,
+        dot,
+        stroke: text(ID_STROKE),
+        typed: text(ID_TYPE_HERE),
+    })
+}
+
 /// The clipboard tools window: passes its buttons' clicks to the main window, which sets the status.
 extern "system" fn tools_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
@@ -1521,6 +1753,9 @@ pub fn run(title: &str, at: Option<(i32, i32)>, hang_ms: Option<u64>, topmost: b
             fixtures_r4(h, 624);
         }
         tools_window(inst.into(), h);
+        if std::env::var_os("SKYCLIMB_TEST_CANVAS").is_some_and(|v| v == "1") {
+            canvas_window(inst.into(), h)?;
+        }
         if let Some(ms) = hang_ms {
             HANG_MS.store(ms, Ordering::Relaxed);
             button(h, "Hang", ID_HANG, (372, 272, 70, 26));

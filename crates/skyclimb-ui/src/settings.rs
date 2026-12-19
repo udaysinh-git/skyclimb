@@ -203,6 +203,9 @@ pub struct Settings {
     pub parallel_tasks: u32,
     /// The model for a task started while another runs (same for the main model).
     pub quick_model: String,
+    /// Which model takes a task: "auto" sends short tasks that name the control to the quick model
+    /// and keeps the main model for the rest; "main" always uses the main model.
+    pub model_route: String,
 
     // Safety (engine flags).
     pub approvals: Approvals,
@@ -280,6 +283,7 @@ impl Default for Settings {
             // Off until it has been tried live: one task at a time, the proven path.
             parallel_tasks: 1,
             quick_model: "sonnet".into(),
+            model_route: "auto".into(),
             // The owner's decision: everything on, bypass included; each is a plain toggle.
             approvals: Approvals::Bypass,
             drag: true,
@@ -337,6 +341,7 @@ pub enum Field {
     QueueFile,
     ParallelTasks,
     QuickModel,
+    ModelRoute,
     Approvals,
     Drag,
     Images,
@@ -402,6 +407,7 @@ impl Field {
             QueueFile => "queue_file",
             ParallelTasks => "parallel_tasks",
             QuickModel => "quick_model",
+            ModelRoute => "model_route",
             Approvals => "approvals",
             Drag => "drag",
             Images => "images",
@@ -569,6 +575,10 @@ impl Settings {
         if self.quick_model.is_empty() {
             self.quick_model = "same".into();
         }
+        self.model_route = match self.model_route.trim().to_ascii_lowercase().as_str() {
+            "main" | "always" | "always opus" => "main".into(),
+            _ => "auto".into(),
+        };
         for h in [&mut self.hotkey_talk, &mut self.hotkey_type, &mut self.hotkey_stop] {
             if h.eq_ignore_ascii_case("none") {
                 *h = "none".into();
@@ -672,6 +682,7 @@ pub const ALL_FIELDS: &[Field] = {
         QueueFile,
         ParallelTasks,
         QuickModel,
+        ModelRoute,
         Approvals,
         Drag,
         Images,

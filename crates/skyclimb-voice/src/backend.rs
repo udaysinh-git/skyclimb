@@ -47,6 +47,8 @@ pub trait SpeechBackend {
     }
     /// Keeps the open clause open for at least this much silence (0 = the normal pause).
     fn hold_open(&mut self, _ms: u64) {}
+    /// The open clause already reads as a whole one-step command: a shorter pause ends it.
+    fn complete(&mut self, _on: bool) {}
     /// The id of the open segment, moved on by every cut. Backends that cannot tell which segment
     /// a final clause came from return None, and spoken approval answers are off with them.
     fn segment(&self) -> Option<u64> {
@@ -150,6 +152,10 @@ impl SpeechBackend for LocalBackend {
 
     fn hold_open(&mut self, ms: u64) {
         self.l.hold_open(ms);
+    }
+
+    fn complete(&mut self, on: bool) {
+        self.l.complete(on);
     }
 
     fn segment(&self) -> Option<u64> {

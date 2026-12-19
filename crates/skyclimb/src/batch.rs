@@ -2055,7 +2055,14 @@ impl Engine {
                     }
                     _ => {
                         full_outline = true;
-                        body.push_str(&outline::render_refs(&f.lines, &f.refs));
+                        let (text, left) = outline::render_refs_capped(&f.lines, &f.refs, outline::RESULT_CAP);
+                        body.push_str(&text);
+                        if left > 0 {
+                            let _ = writeln!(
+                                body,
+                                "\u{2026} {left} more lines (text and layout); snapshot w{wn} only if you need them"
+                            );
+                        }
                     }
                 }
             }
@@ -2095,7 +2102,7 @@ impl Engine {
             win.last = None;
             let _ = writeln!(out, "note: the user took over w{wn}; it is marked stale");
         }
-        for (nh, info) in new_windows {
+        for (k, (nh, info)) in new_windows.into_iter().enumerate() {
             let n = session.register(WinId::of(nh));
             let _ = writeln!(
                 out,
@@ -2103,6 +2110,10 @@ impl Engine {
                 quote(&win32::title(nh)),
                 win32::app_process(&info)
             );
+            // The first new window comes with its controls, so the next step needs no snapshot.
+            if k == 0 {
+                out.push_str(&crate::act::new_window_outline(worker, session, n));
+            }
         }
 
         let status = head.split(' ').next().unwrap_or("").to_string();

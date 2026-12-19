@@ -177,10 +177,83 @@ pub fn route(text: &str, fg: isize, running: &[Running], apps: &[String]) -> Rou
 }
 
 /// Whether a request is short and self-contained enough for the quick-tasks model.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn quick(text: &str) -> bool {
     let n = words(text).len();
     (1..=10).contains(&n) && !text.contains('?')
+}
+
+/// Verbs a one-step request starts with when it names what to act on.
+const ONE_STEP: &[&str] = &[
+    "click", "press", "tap", "open", "close", "scroll", "type", "select", "check", "uncheck", "tick", "untick", "minimise", "minimize",
+    "maximise", "maximize", "switch", "go", "focus", "expand", "collapse", "toggle", "hit",
+];
+
+/// Words that make a request visual, open ended or several steps: the main model takes those.
+const HARD: &[&str] = &[
+    "this",
+    "that",
+    "these",
+    "those",
+    "here",
+    "there",
+    "it",
+    "picture",
+    "image",
+    "photo",
+    "icon",
+    "logo",
+    "colour",
+    "color",
+    "see",
+    "look",
+    "looks",
+    "what",
+    "where",
+    "why",
+    "how",
+    "which",
+    "screen",
+    "find",
+    "search",
+    "write",
+    "draft",
+    "reply",
+    "summarise",
+    "summarize",
+    "explain",
+    "show",
+    "then",
+    "and",
+    "also",
+    "after",
+    "every",
+    "all",
+    "each",
+    "compare",
+    "fix",
+    "drag",
+    "draw",
+    "move",
+    "copy",
+    "paste",
+    "delete",
+    "remove",
+    "send",
+    "buy",
+    "pay",
+    "submit",
+    "post",
+];
+
+/// Model routing ("auto"): a short request that starts with a one-step verb and names its target,
+/// with nothing visual, open ended or multi-step about it. Conservative: anything unclear stays
+/// with the main model.
+pub fn simple(text: &str) -> bool {
+    let w = words(text);
+    if !quick(text) || w.len() < 2 || text.contains(['?', ',', ';']) {
+        return false;
+    }
+    ONE_STEP.contains(&w[0].as_str()) && !w.iter().any(|x| HARD.contains(&x.as_str()))
 }
 
 /// One session beside the first.
@@ -271,6 +344,34 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_one_step_requests_go_to_the_quick_model() {
+        for t in [
+            "click the save button",
+            "press enter",
+            "close the downloads tab",
+            "scroll down",
+            "open settings",
+            "check remember me",
+        ] {
+            assert!(simple(t), "{t}");
+        }
+        for t in [
+            "click that",
+            "what is this button",
+            "open notepad and type hello",
+            "delete the draft",
+            "send the email",
+            "click the blue icon on the left",
+            "find the latest invoice",
+            "click",
+            "move the window to the left please now quickly then save it",
+            "is the save button there?",
+        ] {
+            assert!(!simple(t), "{t}");
+        }
+    }
 
     fn apps() -> Vec<String> {
         ["word", "excel", "outlook", "calculator", "notepad", "file explorer", "whatsapp"]

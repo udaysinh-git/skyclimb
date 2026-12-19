@@ -20,6 +20,10 @@ use crate::marks::{OnArg, Spec};
 use crate::png::{self, Bitmap};
 use crate::sys::win32::{self, Hwnd};
 
+/// Gestures drawn on a picture (`act` cN with op drag, or click with a gesture value).
+#[path = "gesture.rs"]
+pub mod gesture;
+
 /// Long side of a picture by default: 1280x720 for a 16:9 display, about 1229 model tokens.
 pub const DEFAULT_SIDE: u32 = 1280;
 /// Largest long side a call or `SKYCLIMB_IMAGE_SIDE` may ask for (the model's own limit).
@@ -499,6 +503,10 @@ impl Engine {
     /// element under the point is read, and the click goes through the batch's mouse path at that
     /// exact point: the owner rules, the approval gate, the hit check at button-down).
     pub fn click_picture(&mut self, cap: &str, at: &str, how: Option<&str>, approval: Option<String>) -> Result<String, String> {
+        // A gesture in the value ("circle r200", "path ...", "hold 800", "x,y"): drawn, not clicked.
+        if let Some(v) = how.filter(|v| gesture::is_gesture(v)) {
+            return self.gesture_picture(cap, Some(at), v, approval);
+        }
         crate::keys::ClickHow::parse(how)?;
         let c = lookup(cap)?;
         let age = c.at.elapsed();

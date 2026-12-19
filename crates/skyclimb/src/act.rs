@@ -33,6 +33,32 @@ pub const JOB_TIMEOUT: Duration = Duration::from_secs(5);
 /// Full re-read offsets after a dispatch with nothing to read back (a click), in ms. Stop at two equal
 /// consecutive reads or the last offset.
 const SETTLE_MS: &[u64] = &[15, 40, 80, 150, 300, 600, 1000];
+/// Event-driven settle after a dispatch with nothing to read back: the window is read once its
+/// process has sent no accessibility event for `SETTLE_QUIET` (and at least `SETTLE_MIN` after the
+/// dispatch), and read again only when events came during that read. `SETTLE_CAP` bounds it for
+/// apps that never go quiet (an animation).
+const SETTLE_MIN: Duration = Duration::from_millis(15);
+const SETTLE_QUIET: Duration = Duration::from_millis(30);
+const SETTLE_CAP: Duration = Duration::from_millis(250);
+const SETTLE_MAX_READS: u64 = 3;
+
+/// Waits until no event has come for `SETTLE_QUIET` since `since` (events counted from `seen`),
+/// at least until `min`, at most until `cap`. Returns the event count it ended on.
+fn quiet_after(mut seen: u64, since: Instant, min: Instant, cap: Instant) -> u64 {
+    let mut last = since;
+    loop {
+        let now = Instant::now();
+        let c = crate::sys::winevent::count();
+        if c != seen {
+            seen = c;
+            last = now;
+        }
+        if (now >= min && now.duration_since(last) >= SETTLE_QUIET) || now >= cap {
+            return seen;
+        }
+        thread::sleep(Duration::from_millis(3));
+    }
+}
 /// Targeted re-reads of the acted-on element while its postcondition does not hold yet, in ms after dispatch.
 pub const VERIFY_MS: &[u64] = &[0, 15, 30, 60, 100, 160, 250, 400, 600, 800, 1000];
 /// More changed lines than this and the act result is a full outline.
@@ -210,6 +236,8 @@ pub struct Engine {
     /// The running operation is an instant voice command the user just spoke (control pipe
     /// `key`, `scroll`, `launch`): its scroll and desk change skip the quiet wait (R4-17).
     pub(crate) voice_direct: bool,
+    /// The WinEvent hook on the process acted on last (its pid), for the event-driven settle.
+    pub(crate) settle_watch: Option<(u32, crate::sys::winevent::Watch)>,
     /// R5-10: how the last batch ended, typed (`begin` clears it).
     pub(crate) last_outcome: Option<crate::steps::Outcome>,
     /// The last `draw` that put marks up (window and marks), for "show that again".
@@ -334,6 +362,30 @@ pub fn read_ready(worker: &mut Link, h: Hwnd, pid: u32) -> Result<(Acquired, Opt
         }
     }
     Ok((acq, why))
+}
+
+/// A window the action opened (a dialog, a new top-level window of the app): read at once so the
+/// result carries its controls, and the agent can act on them without asking for a snapshot.
+/// Empty when it cannot be read.
+pub(crate) fn new_window_outline(worker: &mut Link, session: &mut Session, n: u32) -> String {
+    let Ok(win) = session.win(&format!("w{n}")) else {
+        return String::new();
+    };
+    let (h, pid) = (win.id.hwnd, win.id.pid);
+    let Ok(acq) = read(worker, h, surfaces(h, pid, None)) else {
+        return String::new();
+    };
+    let lines = outline::lines(&acq.nodes);
+    let (refs, _) = win.refs.assign(&lines, !acq.partial);
+    win.rev += 1;
+    win.last = Some(ref_lines(&lines, &refs));
+    win.revalidate = false;
+    let (text, left) = outline::render_refs_capped(&lines, &refs, outline::RESULT_CAP / 2);
+    let mut out = format!("w{n} r{}{}\n{text}", win.rev, if acq.partial { " partial" } else { "" });
+    if left > 0 {
+        let _ = writeln!(out, "\u{2026} {left} more lines; snapshot w{n} only if you need them");
+    }
+    out
 }
 
 /// Targeted re-read of one element remembered by an earlier read.
@@ -539,6 +591,7 @@ impl Engine {
             cursor: Arc::new(crate::cursor::Ring::default()),
             guides,
             voice_direct: false,
+            settle_watch: None,
             last_outcome: None,
             last_draw: None,
             ov_slot: slot.clone(),
@@ -708,6 +761,7 @@ impl Engine {
             pointer,
             safety,
             gcfg,
+            settle_watch,
             ..
         } = self;
         let win = session.win(window)?;
@@ -715,6 +769,12 @@ impl Engine {
         if !win.id.alive() {
             return Err(format!("w{wn} is gone"));
         }
+        // Events from the window's process tell when it has settled after the action (one hook,
+        // kept while the same process is acted on).
+        if settle_watch.as_ref().is_none_or(|(p, _)| *p != win.id.pid) {
+            *settle_watch = crate::sys::winevent::watch(win.id.pid).map(|w| (win.id.pid, w));
+        }
+        let events_before = settle_watch.is_some().then(crate::sys::winevent::count);
         if win.revalidate {
             return Err(format!(
                 "refs in w{wn} need re-validation after a timed-out act: snapshot w{wn} first"
@@ -905,6 +965,31 @@ impl Engine {
                     Err(e) => notes.push(format!("read after dispatch failed: {e}")),
                 }
             }
+        } else if let Some(mut seen) = events_before {
+            // Read once the process is quiet; again only if it changed during the read.
+            let cap = t_dispatch + SETTLE_CAP;
+            let mut since = t_dispatch;
+            while reads < SETTLE_MAX_READS {
+                seen = quiet_after(seen, since, t_dispatch + SETTLE_MIN, cap);
+                if !win32::is_window(h) {
+                    break;
+                }
+                match read(worker, h, surfaces(h, pid, None)) {
+                    Ok(acq) => {
+                        reads += 1;
+                        let lines = outline::lines(&acq.nodes);
+                        last = Some((acq, lines));
+                    }
+                    Err(e) => {
+                        notes.push(format!("settle read failed: {e}"));
+                        break;
+                    }
+                }
+                if crate::sys::winevent::count() == seen || Instant::now() >= cap {
+                    break;
+                }
+                since = Instant::now();
+            }
         } else {
             let mut prev_sig = None;
             for &off in SETTLE_MS {
@@ -997,10 +1082,20 @@ impl Engine {
                     let _ = writeln!(out, "- {}", refs.join(" "));
                 }
             }
-            _ => out.push_str(&outline::render_refs(&lines, &refs)),
+            _ => {
+                let (text, left) = outline::render_refs_capped(&lines, &refs, outline::RESULT_CAP);
+                out.push_str(&text);
+                if left > 0 {
+                    let _ = writeln!(
+                        out,
+                        "\u{2026} {left} more lines (text and layout); snapshot w{wn} only if you need them"
+                    );
+                }
+            }
         }
         // New top-level windows of the same process (a dialog opened by the action). Owned ones are in the read.
         let owned = surfaces(h, pid, None);
+        let mut opened_one = false;
         for nh in win32::top_level_windows() {
             if windows_before.contains(&nh) || win32::window_pid(nh) != pid || owned.contains(&nh) {
                 continue;
@@ -1013,6 +1108,10 @@ impl Engine {
             let process = win32::app_process(&info);
             let n = session.register(WinId::of(nh));
             let _ = writeln!(out, "+ w{n} {} {process} (new window)", quote(&title));
+            if !opened_one {
+                opened_one = true;
+                out.push_str(&new_window_outline(worker, session, n));
+            }
         }
         if let Some(q) = quiet_note {
             notes.push(q);

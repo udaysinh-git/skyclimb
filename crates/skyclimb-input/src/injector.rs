@@ -3,6 +3,7 @@
 use crate::backend::{Backend, DryRun, DryRunLog, Live};
 use crate::chord::{self, Chord, Consequence, KeySpec, Modifier, parse_chord};
 use crate::event::InputEvent;
+use crate::gesture::{self, GestureSpec, Shape};
 use crate::guard::{self, GuardConfig, GuardKind, RefuseReason, Target};
 use crate::mouse::{self, Button, Point};
 use crate::stop::StopSignal;
@@ -180,6 +181,19 @@ pub enum Action<'a> {
     },
     /// A relative mouse move of zero: no motion, no button, no key (see `Injector::nudge`).
     Nudge,
+    /// A timed path with a button held (see `Injector::gesture`).
+    Gesture {
+        from: Point,
+        to: Point,
+        points: usize,
+        duration_ms: u64,
+    },
+    /// Caret keys in the focused field: to `index` grapheme steps from its start, then `select`
+    /// steps with shift held (see `Injector::caret`).
+    Caret {
+        index: usize,
+        select: usize,
+    },
 }
 
 impl Action<'_> {
@@ -888,6 +902,160 @@ impl Injector {
             Err(r) => Self::refused(t0, r, total, total),
         }
     }
+
+    /// Draw `spec`: move to its start, press, follow the path on its schedule (each point at its
+    /// time, waited out with the backend's high-resolution pace), release at the end. Every point
+    /// must be on the desktop. The guard runs before the press (with the start point, so it must be
+    /// over the target window) and again every 20 ms along the way (foreground, secure desktop, user
+    /// input); the stop is checked before every point, and the stop hotkey's own release lets go of
+    /// the button at once from its thread. A stop or refusal after the press lets go where the pointer
+    /// is (a gesture has no drop target to cancel). `sent` counts points.
+    pub fn gesture(&mut self, spec: &GestureSpec) -> Outcome {
+        let t0 = Instant::now();
+        let gen0 = self.gen0();
+        self.progress.store(0, Ordering::SeqCst);
+        let pts = spec.pixels();
+        let total = pts.len().max(1);
+        let (Some(&(_, from)), Some(&(_, to))) = (pts.first(), pts.last()) else {
+            let message = "the gesture has no points".to_string();
+            return Self::refused(t0, RefuseReason::Invalid { message }, 0, total);
+        };
+        let all: Vec<Point> = pts.iter().map(|p| p.1).collect();
+        let action = Action::Gesture {
+            from,
+            to,
+            points: pts.len(),
+            duration_ms: spec.duration_ms,
+        };
+        if let Err(mut o) = self.mouse_pre(t0, &action, &all, Some(from)) {
+            o.total = total;
+            return o;
+        }
+        let saved = if self.restore_pointer { self.backend.cursor() } else { None };
+        let env = self.backend.mouse_env();
+        if let Err(r) = self.send(&[mouse::move_event(from, &env)]) {
+            return Self::refused(t0, r, 0, total);
+        }
+        self.backend.sleep(Duration::from_millis(15));
+        if let Err(r) = self.point_ok(from, false).and_then(|_| self.check(GuardKind::Mouse, Some(from))) {
+            return Self::refused(t0, r, 0, total);
+        }
+        if !self.stop.current(gen0) {
+            return self.stopped(t0, 0, total);
+        }
+        if let Err(r) = self.send(&[mouse::button_down(spec.button, &env)]) {
+            return Self::refused(t0, r, 0, total);
+        }
+        let abort = |me: &mut Self, sent: usize, why: Option<RefuseReason>| -> Outcome {
+            me.backend.release_all();
+            me.restore_cursor(saved);
+            Outcome {
+                status: match why {
+                    None => Status::Stopped,
+                    Some(reason) => Status::Partial { sent, total, reason },
+                },
+                sent,
+                total,
+                elapsed_us: us(t0),
+                note: Some("the button went down before the gesture ended; it was let go where the pointer was".into()),
+            }
+        };
+        let hold = match spec.shape {
+            Shape::Hold(_) => Duration::from_millis(spec.duration_ms.min(gesture::MAX_DURATION_MS)),
+            _ => Duration::from_millis(spec.hold_ms),
+        };
+        if self.pause(hold) || !self.stop.current(gen0) {
+            return abort(self, 1, None);
+        }
+        let start = Instant::now();
+        let mut checked = Instant::now();
+        for (i, &(at, p)) in pts.iter().enumerate().skip(1) {
+            self.backend.pace(start, at);
+            if !self.stop.current(gen0) {
+                return abort(self, i, None);
+            }
+            if checked.elapsed() >= Duration::from_millis(20) {
+                if let Err(r) = self.check(GuardKind::Mouse, None) {
+                    return abort(self, i, Some(r));
+                }
+                checked = Instant::now();
+            }
+            if let Err(e) = self.backend.send(&[mouse::move_event(p, &env)]) {
+                let reason = RefuseReason::Blocked {
+                    requested: 1,
+                    inserted: 0,
+                    error: e,
+                };
+                return abort(self, i, Some(reason));
+            }
+            self.progress.store(i + 1, Ordering::SeqCst);
+        }
+        if self.pause(Duration::from_millis(spec.settle_ms)) || !self.stop.current(gen0) {
+            return abort(self, total, None);
+        }
+        if let Err(r) = self.point_ok(to, true).and_then(|_| self.check(GuardKind::Mouse, None)) {
+            return abort(self, total, Some(r));
+        }
+        // Someone moving the mouse during the stroke pulls the path off: report it, still let go.
+        let note = match self.backend.cursor() {
+            Some(at) if (at.x - to.x).abs() > 2 || (at.y - to.y).abs() > 2 => Some(format!(
+                "the pointer was at {},{} instead of {},{} at the release (the mouse moved during the gesture)",
+                at.x, at.y, to.x, to.y
+            )),
+            _ => None,
+        };
+        let r = self.send(&[mouse::button_up(spec.button, &env)]);
+        self.restore_cursor(saved);
+        match r {
+            Ok(()) => {
+                let mut o = Self::done(t0, total, total);
+                o.note = note;
+                o
+            }
+            Err(r) => Self::refused(t0, r, total, total),
+        }
+    }
+
+    /// Moves the caret of the focused text field to `index` steps from its start (ctrl+home, then
+    /// right arrow `index` times) and selects the next `select` steps (shift+right). One step is one
+    /// user-perceived character in most editors: count with `text::clusters`. Keys go out in chunks,
+    /// with the focus check and the guard before each, like typing. `sent` counts key presses.
+    pub fn caret(&mut self, index: usize, select: usize) -> Outcome {
+        let t0 = Instant::now();
+        let gen0 = self.gen0();
+        let plan = text::caret_plan(index, select);
+        let total = plan.len();
+        self.progress.store(0, Ordering::SeqCst);
+        if !self.stop.current(gen0) {
+            return self.stopped(t0, 0, total);
+        }
+        if let Err(r) = self.ask(&Action::Caret { index, select }) {
+            return Self::refused(t0, r, 0, total);
+        }
+        let layout = self.backend.layout();
+        let mut sent = 0;
+        for chunk in plan.chunks(16) {
+            let mut events = Vec::new();
+            for c in chunk {
+                let strokes = match parse_chord(c).and_then(|c| chord::resolve(&c, layout.as_ref())) {
+                    Ok(s) => s,
+                    Err(message) => return Self::refused(t0, RefuseReason::Invalid { message }, sent, total),
+                };
+                events.extend(chord::press_events(&strokes));
+            }
+            match self.pre_send(gen0) {
+                Ok(()) => {}
+                Err(None) => return self.stopped(t0, sent, total),
+                Err(Some(r)) => return Self::refused(t0, r, sent, total),
+            }
+            if let Err(r) = self.send(&events) {
+                return Self::refused(t0, r, sent, total);
+            }
+            sent += chunk.len();
+            self.progress.store(sent, Ordering::SeqCst);
+        }
+        Self::done(t0, sent, total)
+    }
 }
 
 impl Drop for Injector {
@@ -1512,6 +1680,124 @@ mod tests {
         // New work after the resume runs.
         i.set_focus_check(None);
         assert_eq!(i.type_text("xy", &TypeOptions::default()).status, Status::Done);
+    }
+
+    fn arc(c: (f64, f64), r: f64, ms: u64) -> GestureSpec {
+        GestureSpec::new(
+            Shape::Arc {
+                c: gesture::Pt::new(c.0, c.1),
+                rx: r,
+                ry: r,
+                start_deg: 0.0,
+                sweep_deg: 366.0,
+            },
+            ms,
+        )
+    }
+
+    #[test]
+    fn a_gesture_presses_follows_its_schedule_and_releases() {
+        let (mut i, log) = inj();
+        i.set_target(Target::Window(1)).set_restore_pointer(true);
+        let spec = arc((960.0, 540.0), 200.0, 700);
+        let px = spec.pixels();
+        let o = i.gesture(&spec);
+        assert_eq!(o.status, Status::Done, "{o:?}");
+        assert_eq!((o.sent, o.total), (px.len(), px.len()));
+        let l = log.lock().unwrap();
+        let ev = l.all_events();
+        let env = crate::backend::DRY_ENV;
+        // Move to the start, press, every later point in order, release.
+        assert_eq!(ev[0], crate::mouse::move_event(px[0].1, &env));
+        assert!(matches!(ev[1], InputEvent::Mouse { flags, .. } if flags == mf::LEFTDOWN));
+        let moves: Vec<Point> = ev[2..ev.len() - 1]
+            .iter()
+            .map(|e| match e {
+                InputEvent::Mouse { dx, dy, flags, .. } if flags & mf::ABSOLUTE != 0 => crate::mouse::denormalize((*dx, *dy), &env),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(moves, px[1..].iter().map(|p| p.1).collect::<Vec<_>>());
+        assert!(matches!(ev.last(), Some(InputEvent::Mouse { flags, .. }) if *flags == mf::LEFTUP));
+        // Each point waited for its own time on the schedule.
+        assert_eq!(l.paced, px[1..].iter().map(|p| p.0).collect::<Vec<_>>());
+        assert!(l.held.is_empty());
+        assert_eq!(l.cursor, Point::new(10, 10), "pointer restored");
+        // 240 Hz over 700 ms, repeats dropped: well over 120 points a second.
+        assert!(px.len() > 120, "{}", px.len());
+    }
+
+    #[test]
+    fn a_stop_during_a_gesture_lets_go_at_once() {
+        let (mut i, log) = inj();
+        i.set_target(Target::Window(1));
+        let stop = i.stop_signal();
+        // move, down, then 20 points; the stop trips after the 22nd batch.
+        log.lock().unwrap().trip_after = Some((22, stop.clone()));
+        let o = i.gesture(&arc((500.0, 500.0), 150.0, 700));
+        assert_eq!(o.status, Status::Stopped);
+        let l = log.lock().unwrap();
+        assert!(l.held.is_empty(), "the button is up");
+        assert_eq!(l.batches.len(), 23, "nothing moved after the stop but the release");
+        assert_eq!(l.batches.last().unwrap(), &vec![InputEvent::mouse(0, 0, 0, mf::LEFTUP)]);
+        drop(l);
+        stop.reset();
+    }
+
+    #[test]
+    fn a_gesture_off_screen_or_off_target_never_presses() {
+        let (mut i, log) = inj();
+        i.set_target(Target::Window(1));
+        assert!(matches!(
+            i.gesture(&arc((1900.0, 500.0), 150.0, 300)).status,
+            Status::Refused(RefuseReason::PointOffScreen { .. })
+        ));
+        log.lock().unwrap().snapshot.point_owner = Some(5);
+        assert!(matches!(
+            i.gesture(&arc((900.0, 500.0), 150.0, 300)).status,
+            Status::Refused(RefuseReason::PointNotOnTarget { .. })
+        ));
+        assert!(
+            log.lock()
+                .unwrap()
+                .all_events()
+                .iter()
+                .all(|e| !matches!(e, InputEvent::Mouse { flags, .. } if flags & mf::LEFTDOWN != 0))
+        );
+    }
+
+    #[test]
+    fn a_hold_presses_in_place_for_its_time() {
+        let (mut i, log) = inj();
+        i.set_target(Target::Window(1));
+        let o = i.gesture(&GestureSpec::new(Shape::Hold(gesture::Pt::new(300.0, 200.0)), 800));
+        assert_eq!(o.status, Status::Done);
+        let l = log.lock().unwrap();
+        assert_eq!(l.all_events().len(), 3);
+        assert!(l.slept >= Duration::from_millis(800));
+    }
+
+    #[test]
+    fn the_caret_moves_and_selects_by_keys() {
+        let (mut i, log) = inj();
+        let o = i.caret(20, 3);
+        assert_eq!(o.status, Status::Done);
+        assert_eq!(o.sent, 24);
+        let l = log.lock().unwrap();
+        // Two chunks (16 + 8), each checked before it went out.
+        assert_eq!(l.batches.len(), 2);
+        let downs: Vec<u16> = l
+            .all_events()
+            .iter()
+            .filter_map(|e| match e {
+                InputEvent::Keyboard { vk, flags, .. } if flags & kf::KEYUP == 0 => Some(*vk),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(&downs[..2], &[0x11, 0x24]);
+        assert_eq!(downs.iter().filter(|v| **v == 0x27).count(), 23);
+        assert_eq!(downs.iter().filter(|v| **v == 0x10).count(), 3);
+        assert!(l.held.is_empty());
     }
 
     #[test]

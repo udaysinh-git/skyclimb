@@ -36,6 +36,7 @@ pub mod clip;
 pub mod hotkey;
 pub mod raw;
 pub mod testwin;
+pub mod timer;
 
 pub(crate) fn hwnd(h: Hwnd) -> HWND {
     HWND(h as *mut _)

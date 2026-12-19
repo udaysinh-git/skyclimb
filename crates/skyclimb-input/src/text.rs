@@ -67,6 +67,44 @@ pub fn is_joiner(c: char) -> bool {
         | 0xE0100..=0xE01EF)
 }
 
+/// Regional indicator letters: two of them make one flag.
+pub fn is_regional_indicator(c: char) -> bool {
+    matches!(c as u32, 0x1F1E6..=0x1F1FF)
+}
+
+/// The user-perceived characters of `text` as ranges of char indices: a base character with the
+/// marks, joiners, variation selectors, skin tones and ZWJ-joined emoji after it, and flag pairs.
+/// An approximation of Unicode grapheme clusters, close enough for caret steps in text fields
+/// (Hangul syllables typed as jamo and other rare cases may differ). "\r\n" is one.
+pub fn clusters(text: &str) -> Vec<std::ops::Range<usize>> {
+    let pieces = plan(text, Newline::Enter, false, &crate::chord::UsLayout);
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut at = 0;
+    for p in &pieces {
+        match out.last_mut() {
+            Some(r) if p.joins_previous => r.end = at + p.chars,
+            _ => out.push(at..at + p.chars),
+        }
+        at += p.chars;
+    }
+    out
+}
+
+/// The key presses that put the caret `index` caret steps from the start of a field and select
+/// the next `select`: ctrl+home, `index` right arrows, `select` shift+right. Each is one chord.
+pub fn caret_plan(index: usize, select: usize) -> Vec<&'static str> {
+    let mut v = Vec::with_capacity(1 + index + select);
+    v.push("ctrl+home");
+    v.extend(std::iter::repeat_n("right", index));
+    v.extend(std::iter::repeat_n("shift+right", select));
+    v
+}
+
+/// Caret steps before char index `char_index` of `text` (the index `caret_plan` takes).
+pub fn caret_index(text: &str, char_index: usize) -> usize {
+    clusters(text).iter().take_while(|r| r.end <= char_index).count()
+}
+
 fn unicode_events(c: char) -> Vec<InputEvent> {
     let mut buf = [0u16; 2];
     let units = c.encode_utf16(&mut buf);
@@ -100,8 +138,13 @@ pub fn plan(text: &str, newline: Newline, tab_as_key: bool, layout: &dyn Layout)
     let mut out = Vec::new();
     let mut it = text.chars().peekable();
     let mut prev_zwj = false;
+    // Regional indicators pair up into flags: the second of each pair joins the first.
+    let mut ri_open = false;
     while let Some(c) = it.next() {
-        let joins_previous = !out.is_empty() && (is_joiner(c) || prev_zwj);
+        let ri = is_regional_indicator(c);
+        let ri_joins = ri && ri_open;
+        ri_open = ri && !ri_open;
+        let joins_previous = !out.is_empty() && (is_joiner(c) || prev_zwj || ri_joins);
         // After a ZWJ or an Indic virama the next character is part of the same cluster.
         prev_zwj = matches!(
             c as u32,
@@ -232,6 +275,50 @@ mod tests {
         let p = plan("👨\u{200D}👩", Newline::Enter, true, &UsLayout);
         assert!(p[1].joins_previous && p[2].joins_previous);
         assert_eq!(chunk(&p, 1), vec![0..3]);
+    }
+
+    #[test]
+    fn flags_keycaps_and_emoji_sequences_stay_whole() {
+        // Two flags back to back: each pair joins, the second flag starts a new cluster.
+        let p = plan("🇮🇳🇯🇵", Newline::Enter, true, &UsLayout);
+        assert_eq!(
+            p.iter().map(|x| x.joins_previous).collect::<Vec<_>>(),
+            vec![false, true, false, true]
+        );
+        assert_eq!(chunk(&p, 1), vec![0..2, 2..4]);
+        let s = "a🇮🇳1\u{FE0F}\u{20E3}👨\u{200D}👩\u{200D}👧🏋\u{FE0F}\u{200D}\u{2642}\u{FE0F}e\u{301}🐛🥚\r\nz";
+        let c = clusters(s);
+        let shown: Vec<String> = c.iter().map(|r| s.chars().skip(r.start).take(r.len()).collect()).collect();
+        assert_eq!(
+            shown,
+            vec![
+                "a",
+                "🇮🇳",
+                "1\u{FE0F}\u{20E3}",
+                "👨\u{200D}👩\u{200D}👧",
+                "🏋\u{FE0F}\u{200D}\u{2642}\u{FE0F}",
+                "e\u{301}",
+                "🐛",
+                "🥚",
+                "\r\n",
+                "z"
+            ]
+        );
+        // Every surrogate pair stays in one piece and the text round-trips through the packets.
+        let p = plan(s, Newline::Unicode, false, &UsLayout);
+        let units: Vec<u16> = p
+            .iter()
+            .flat_map(|x| x.events.iter())
+            .filter_map(|e| match e {
+                InputEvent::Keyboard { scan, flags, .. } if flags & kf::KEYUP == 0 => Some(*scan),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), s);
+        assert_eq!(caret_index(s, 0), 0);
+        assert_eq!(caret_index(s, 3), 2);
+        assert_eq!(caret_index(s, s.chars().count()), c.len());
+        assert_eq!(caret_plan(2, 1), vec!["ctrl+home", "right", "right", "shift+right"]);
     }
 
     #[test]

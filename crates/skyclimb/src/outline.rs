@@ -244,6 +244,96 @@ pub fn render_refs(lines: &[Line], refs: &[u64]) -> String {
     text
 }
 
+/// An action result's whole-window outline is kept to about this many bytes: a large result costs
+/// the next model request more than the lines are worth (measured: about 40 ms per KB on Opus).
+pub const RESULT_CAP: usize = 2500;
+
+/// Roles the agent acts on: kept first when a result outline is cut.
+const ACTIONABLE: &[&str] = &[
+    "button",
+    "edit",
+    "link",
+    "hyperlink",
+    "menuitem",
+    "checkbox",
+    "radio",
+    "combobox",
+    "listitem",
+    "tab",
+    "tabitem",
+    "treeitem",
+    "splitbutton",
+    "slider",
+    "spinner",
+    "dataitem",
+    "document",
+];
+
+/// `render_refs`, cut to about `cap` bytes when longer: every line that can be acted on with its
+/// parents (so the structure still reads), then the rest in order while room is left. The second
+/// value is how many lines were left out (0 when nothing was cut).
+pub fn render_refs_capped(lines: &[Line], refs: &[u64], cap: usize) -> (String, usize) {
+    let all = render_refs(lines, refs);
+    if all.len() <= cap {
+        return (all, 0);
+    }
+    let len = |l: &Line, r: u64| 2 * l.depth + 3 + r.to_string().len() + l.shown.len();
+    let mut keep = vec![false; lines.len()];
+    let mut used = 0usize;
+    let take = |i: usize, keep: &mut Vec<bool>, used: &mut usize| -> bool {
+        if keep[i] {
+            return true;
+        }
+        let n = len(&lines[i], refs[i]);
+        if *used + n > cap {
+            return false;
+        }
+        keep[i] = true;
+        *used += n;
+        true
+    };
+    // Actionable lines first, each with the parents that place it.
+    'lines: for (i, l) in lines.iter().enumerate() {
+        let role = l.shown.split_whitespace().next().unwrap_or("");
+        if !ACTIONABLE.contains(&role) {
+            continue;
+        }
+        let mut chain = vec![i];
+        let mut p = l.parent;
+        while let Some(j) = p {
+            chain.push(j);
+            p = lines[j].parent;
+        }
+        for &j in chain.iter().rev() {
+            if !take(j, &mut keep, &mut used) {
+                break 'lines;
+            }
+        }
+    }
+    for i in 0..lines.len() {
+        if !take(i, &mut keep, &mut used) {
+            break;
+        }
+    }
+    let mut text = String::with_capacity(cap + 64);
+    let mut left = 0;
+    for (i, (l, r)) in lines.iter().zip(refs).enumerate() {
+        if !keep[i] {
+            left += 1;
+            continue;
+        }
+        for _ in 0..l.depth {
+            text.push_str("  ");
+        }
+        text.push('e');
+        text.push_str(&r.to_string());
+        text.push(' ');
+        text.push_str(&l.shown);
+        text.push('\n');
+    }
+    (text, left)
+}
+
 /// CLI outline: refs numbered from 1 in document order for this render only.
 pub fn render(nodes: &[Node]) -> Outline {
     let ls = lines(nodes);
@@ -287,6 +377,26 @@ mod tests {
             o.text,
             "e1 window \"Win\"\n  e2 button \"Say \\\"hi\\\"\\nnow\"\n  e3 edit \"pw\" [password]\n  e4 text \"label\"\n"
         );
+    }
+
+    #[test]
+    fn a_long_result_outline_keeps_what_can_be_acted_on() {
+        // A page: a window, a document with 200 text lines and a button at the end.
+        let mut nodes = vec![node(0, 50032, "Win"), node(1, 50030, "Page")];
+        for i in 0..200 {
+            nodes.push(node(2, TEXT, &format!("paragraph {i} with some words in it")));
+        }
+        nodes.push(node(2, 50000, "Submit"));
+        let ls = lines(&nodes);
+        let refs: Vec<u64> = (1..=ls.len() as u64).collect();
+        let (small, left) = render_refs_capped(&ls[..3], &refs[..3], RESULT_CAP);
+        assert_eq!((small, left), (render_refs(&ls[..3], &refs[..3]), 0), "short outlines are whole");
+        let (text, left) = render_refs_capped(&ls, &refs, RESULT_CAP);
+        assert!(text.len() <= RESULT_CAP, "{}", text.len());
+        assert!(left > 100);
+        assert!(text.contains("button \"Submit\""), "the button at the end is kept");
+        assert!(text.starts_with("e1 window \"Win\"\n  e2 document \"Page\""), "with its parents");
+        assert_eq!(text.lines().count() + left, ls.len());
     }
 
     #[test]

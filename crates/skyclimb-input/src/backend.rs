@@ -7,8 +7,14 @@ use crate::mouse::{MouseEnv, Point};
 use crate::stop::StopSignal;
 use crate::{sys, takeover};
 use serde::Serialize;
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+thread_local! {
+    /// The live backend's gesture timer, one per sending thread.
+    static TIMER: RefCell<Option<sys::timer::HiResTimer>> = const { RefCell::new(None) };
+}
 
 /// Clipboard contents captured before a paste. Only formats backed by plain memory are kept;
 /// GDI handle formats (bitmaps, metafiles, palettes) and owner-drawn formats are listed in
@@ -36,6 +42,14 @@ pub trait Backend: Send {
     fn cursor(&mut self) -> Option<Point>;
     fn set_cursor(&mut self, p: Point);
     fn sleep(&mut self, d: Duration);
+    /// Waits until `start + at`: one step of a gesture's schedule. The live backend uses a
+    /// high-resolution waitable timer; `sleep` would round up to the system tick.
+    fn pace(&mut self, start: Instant, at: Duration) {
+        let now = Instant::now();
+        if start + at > now {
+            self.sleep(start + at - now);
+        }
+    }
     fn clip_save(&mut self) -> Result<ClipSaved, String>;
     /// Put text on the clipboard; returns the clipboard sequence number afterwards.
     fn clip_set_text(&mut self, text: &str, exclude_from_history: bool) -> Result<u32, String>;
@@ -157,6 +171,13 @@ impl Backend for Live {
     fn sleep(&mut self, d: Duration) {
         std::thread::sleep(d);
     }
+    fn pace(&mut self, start: Instant, at: Duration) {
+        TIMER.with(|t| {
+            t.borrow_mut()
+                .get_or_insert_with(sys::timer::HiResTimer::new)
+                .wait_until(start + at)
+        });
+    }
     fn clip_save(&mut self) -> Result<ClipSaved, String> {
         sys::clip::save()
     }
@@ -210,6 +231,8 @@ pub struct DryRunLog {
     pub env: Option<MouseEnv>,
     /// Really sleep for paced delays (default: only add them to `slept`).
     pub real_time: bool,
+    /// Each gesture step's scheduled time, in order (`Backend::pace`).
+    pub paced: Vec<Duration>,
 }
 
 pub(crate) const DRY_ENV: MouseEnv = MouseEnv {
@@ -345,6 +368,16 @@ impl Backend for DryRun {
         };
         if real {
             std::thread::sleep(d);
+        }
+    }
+    fn pace(&mut self, start: Instant, at: Duration) {
+        let real = {
+            let mut l = self.lock();
+            l.paced.push(at);
+            l.real_time
+        };
+        if real {
+            sys::timer::HiResTimer::new().wait_until(start + at);
         }
     }
     fn clip_save(&mut self) -> Result<ClipSaved, String> {

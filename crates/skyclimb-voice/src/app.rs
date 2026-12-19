@@ -344,6 +344,14 @@ struct SideTask {
     fg: isize,
     since: Instant,
     clauses: Vec<Clause>,
+    /// Sent to the quick model by model routing while nothing else ran: shown as the one task,
+    /// with no task number.
+    routed: bool,
+}
+
+/// What a side task's status lines start with: "Task 2: ", or nothing for a routed task.
+fn task_prefix(k: u8, routed: bool) -> String {
+    if routed { String::new() } else { format!("Task {k}: ") }
 }
 
 /// Sessions beside the first and the tasks they run (see `pool`).
@@ -591,6 +599,8 @@ struct Core {
     cur: Rec,
     /// The open clause is held open longer (it reads as a window command).
     holding: bool,
+    /// The open clause reads as a whole one-step command (a shorter pause ends it).
+    complete_clause: bool,
     /// When each word of the open clause's hypothesis first appeared.
     word_seen: Vec<(String, Instant)>,
     /// Records of clauses offered to the gate, in order.
@@ -792,6 +802,7 @@ impl Core {
             voice,
             cur: Rec::default(),
             holding: false,
+            complete_clause: false,
             word_seen: Vec::new(),
             gated: VecDeque::new(),
             point_at: Vec::new(),
@@ -958,7 +969,10 @@ pub fn run(o: CoreOpts, tx: Sender<Ev>, rx: Receiver<Ev>, popup: Option<PopupHan
     match c.o.brain.clone() {
         BrainChoice::Claude(mut cfg) => {
             // Tasks side by side (off by default): the engine lets the further sessions join it.
-            if c.ui_set.parallel_tasks > 1 && matches!(cfg.server, crate::brain::McpServer::Skyclimb { .. }) {
+            // Model routing ("auto" with Opus) keeps one quick-model session beside it, which joins the
+            // same engine.
+            let routing = c.ui_set.model_route == "auto" && cfg.model.to_ascii_lowercase().contains("opus");
+            if (c.ui_set.parallel_tasks > 1 || routing) && matches!(cfg.server, crate::brain::McpServer::Skyclimb { .. }) {
                 cfg.server_args.extend(["--sessions".to_string(), "on".to_string()]);
             }
             let t = Instant::now();
@@ -2759,6 +2773,15 @@ impl Core {
             self.perceiving = true;
             timing::event("perceive_sent", Instant::now(), json!({}));
         }
+        // The warm quick-model session reads the screen too, so a request routed to it can act
+        // at once (its reply to this turn is ignored: it has no task).
+        if self.route_on()
+            && let Some(slot) = self.side.pool.free(&self.side_model())
+            && let Some(l) = self.side.links.get_mut(&slot)
+            && l.send(PERCEIVE).is_ok()
+        {
+            timing::event("perceive_sent", Instant::now(), json!({ "slot": slot }));
+        }
     }
 
     fn on_audio(&mut self, samples: Vec<f32>, at: Instant) {
@@ -2946,6 +2969,16 @@ impl Core {
                 self.control.send(peek);
             }
             self.sync_hold();
+            // A clause that already reads as a whole one-step command ends after a shorter pause.
+            let complete = crate::pool::simple(&words);
+            if complete != self.complete_clause {
+                self.complete_clause = complete;
+                timing::event("complete_clause", Instant::now(), json!({ "on": complete }));
+            }
+            // Every partial: the listener forgets it when a clause ends.
+            if let Some(b) = self.backend.as_mut() {
+                b.complete(complete);
+            }
             if let Some(e) = early {
                 self.on_early(e);
             }
@@ -4863,6 +4896,10 @@ impl Core {
         if !direct && self.route_apart(&text, &mut rec) {
             return;
         }
+        // Model routing: a plain one-step request goes to the warm quick-model session.
+        if !direct && self.route_quick(&text, &mut rec) {
+            return;
+        }
         let running_since = self.clauses.iter().filter(|c| !c.done).filter_map(|c| c.sent).max();
         let new_task = !direct
             && self.task_running()
@@ -5335,7 +5372,7 @@ impl Core {
 
     /// Keeps one warm spare while there is room, closes extras idle too long, logs their memory.
     fn pool_tick(&mut self, now: Instant) {
-        let cap = self.cap();
+        let cap = self.spare_cap();
         for id in self.side.pool.to_unload(cap, now, crate::pool::IDLE_UNLOAD) {
             self.close_side(id, "idle");
         }
@@ -5363,7 +5400,7 @@ impl Core {
     }
 
     /// Starts `text` as a task of its own in session `slot`. False when that session is gone.
-    fn start_side(&mut self, slot: u32, text: String, mut rec: Rec, qid: Option<u32>, fg: isize) -> bool {
+    fn start_side(&mut self, slot: u32, text: String, mut rec: Rec, qid: Option<u32>, fg: isize, routed: bool) -> bool {
         let Some(link) = self.side.links.get_mut(&slot) else { return false };
         if let Err(e) = link.send(&text) {
             timing::event("side_send_failed", Instant::now(), json!({ "slot": slot, "detail": e }));
@@ -5388,14 +5425,20 @@ impl Core {
         rec.clause = Some(id);
         let words: String = text.chars().take(300).collect();
         self.control.send(format!("request {}", crate::commands::pipe_text(&words)));
-        self.caption_for("status", n, &format!("Task {n}: starting\u{2026}"));
-        self.set_status(&format!("Task {n} started alongside"));
+        if routed {
+            self.caption_for("status", n, "Starting\u{2026}");
+            self.set_status(if rec.preparsed { "Doing it" } else { "Thinking" });
+        } else {
+            self.caption_for("status", n, &format!("Task {n}: starting\u{2026}"));
+            self.set_status(&format!("Task {n} started alongside"));
+        }
         self.side.tasks.push(SideTask {
             slot,
             n,
             text: text.clone(),
             fg,
             since: now,
+            routed,
             clauses: vec![Clause {
                 id,
                 text,
@@ -5549,12 +5592,58 @@ impl Core {
                     Some(slot) => {
                         let mut r = std::mem::take(rec);
                         r.path = "parallel";
-                        self.start_side(slot, text.to_string(), r, None, fg)
+                        self.start_side(slot, text.to_string(), r, None, fg, false)
                     }
                     None => false,
                 }
             }
         }
+    }
+
+    /// Model routing ("auto", main model Opus): sends a request to the quick model when nothing
+    /// else runs and it is a plain one-step request (`pool::simple`) or already pre-parsed.
+    fn route_quick(&mut self, text: &str, rec: &mut Rec) -> bool {
+        if !self.route_on() || self.task_running() || !self.side.tasks.is_empty() || self.stopped.is_some() || self.guide {
+            return false;
+        }
+        let pre = text.starts_with("Pre-parsed:");
+        if !pre && !crate::pool::simple(text) {
+            return false;
+        }
+        let model = self.side_model();
+        let Some(slot) = self
+            .side
+            .pool
+            .free(&model)
+            .filter(|s| self.side.pool.slots.iter().any(|x| x.id == *s && x.model == model))
+        else {
+            timing::event(
+                "model_route",
+                Instant::now(),
+                json!({ "to": "main", "why": "no warm quick session" }),
+            );
+            return false;
+        };
+        timing::event("model_route", Instant::now(), json!({ "to": model, "pre_parsed": pre }));
+        let mut r = std::mem::take(rec);
+        r.path = "quick_model";
+        self.start_side(slot, text.to_string(), r, None, crate::sys::foreground(), true)
+    }
+
+    /// Model routing is on: the setting is "auto", the main model is Opus and the quick model is
+    /// another one.
+    fn route_on(&self) -> bool {
+        let main = self.side.cfg.as_ref().map(|c| c.model.to_ascii_lowercase());
+        self.ui_set.model_route == "auto"
+            && main.as_deref().is_some_and(|m| m.contains("opus"))
+            && main.as_deref() != Some(self.side_model().to_ascii_lowercase().as_str())
+    }
+
+    /// Sessions kept beside the first: the parallel tasks setting, or one warm quick-model
+    /// session for model routing.
+    fn spare_cap(&self) -> usize {
+        let c = self.cap();
+        if c < 2 && self.route_on() { 2 } else { c }
     }
 
     /// Queued tasks the router now sends apart start in free sessions beside the first, in order;
@@ -5580,7 +5669,7 @@ impl Core {
                 ..Rec::default()
             };
             let fg = crate::sys::foreground();
-            if !self.start_side(slot, text, rec, qid, fg) {
+            if !self.start_side(slot, text, rec, qid, fg, false) {
                 return;
             }
         }
@@ -5670,6 +5759,7 @@ impl Core {
                 }
                 let t = self.side.tasks.remove(i);
                 let k = t.n;
+                let pre = task_prefix(k, t.routed);
                 self.end_side_task(t, if cancelled { "cancelled" } else { "" }, cancelled, at);
                 if !cancelled && !text.trim().is_empty() {
                     self.caption_for(reply_kind(&text, is_error), k, &text);
@@ -5677,9 +5767,13 @@ impl Core {
                 if !cancelled {
                     let line = one_line(&text);
                     self.set_status(&if line.is_empty() {
-                        format!("Task {k} done")
+                        if pre.is_empty() {
+                            "Done".to_string()
+                        } else {
+                            format!("Task {k} done")
+                        }
                     } else {
-                        format!("Task {k}: {line}")
+                        format!("{pre}{line}")
                     });
                     if is_error {
                         self.voice.error(if line.is_empty() { SPOKEN_FAILED } else { &line });
@@ -5715,7 +5809,8 @@ impl Core {
             BrainEvent::ToolCall { name, summary } => {
                 timing::event("tool_call", at, json!({ "tool": name, "slot": slot, "text": summary }));
                 if let Some(k) = n {
-                    self.caption_for("status", k, &format!("Task {k}: {summary}\u{2026}"));
+                    let routed = self.side.tasks.iter().any(|t| t.slot == slot && t.routed);
+                    self.caption_for("status", k, &format!("{}{summary}\u{2026}", task_prefix(k, routed)));
                 }
             }
             BrainEvent::NeedsApproval(id) => {

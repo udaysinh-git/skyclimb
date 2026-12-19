@@ -15,6 +15,8 @@ pub struct ListenOpts {
     pub pause_ms: u64,
     /// Silence that ends a clause whose words so far are exactly a stop phrase.
     pub stop_pause_ms: u64,
+    /// Silence that ends a clause that already reads as a whole one-step command.
+    pub complete_pause_ms: u64,
     /// Interval between preview decodes while speaking; 0 disables previews.
     pub preview_ms: u64,
     /// No previews for segments longer than this (cost grows with length).
@@ -26,9 +28,38 @@ impl Default for ListenOpts {
         Self {
             pause_ms: 350,
             stop_pause_ms: 150,
+            complete_pause_ms: 200,
             preview_ms: 250,
             preview_max_secs: 4.0,
         }
+    }
+}
+
+/// The silence that ends the open clause: short for a stop phrase, shorter than usual for a whole
+/// one-step command, the usual pause otherwise (or longer while the clause is held open).
+pub fn clause_pause(o: &ListenOpts, stop: bool, complete: bool, hold_ms: u64) -> u64 {
+    if stop {
+        o.stop_pause_ms
+    } else if complete && hold_ms == 0 {
+        o.complete_pause_ms.min(o.pause_ms)
+    } else {
+        o.pause_ms.max(hold_ms)
+    }
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+
+    #[test]
+    fn a_whole_command_ends_sooner_and_open_speech_keeps_its_pause() {
+        let o = ListenOpts::default();
+        assert_eq!(clause_pause(&o, false, false, 0), 350);
+        assert_eq!(clause_pause(&o, false, true, 0), 200);
+        assert_eq!(clause_pause(&o, true, true, 0), 150, "a stop is quicker still");
+        assert_eq!(clause_pause(&o, false, true, 700), 700, "held open wins over complete");
+        let slow = ListenOpts { pause_ms: 150, ..o };
+        assert_eq!(clause_pause(&slow, false, true, 0), 150, "never longer than the usual pause");
     }
 }
 
@@ -100,6 +131,8 @@ pub struct Listener {
     /// (the action is done, so waiting costs nothing and lets "... and indigo on the right"
     /// extend it).
     hold_open_ms: u64,
+    /// The open clause reads as a whole command (`complete`).
+    complete: bool,
     /// The last 10 s of audio fed, for voice recognition (never written anywhere).
     ring: std::collections::VecDeque<f32>,
     /// Sample index where speech started in the open segment.
@@ -127,6 +160,7 @@ impl Listener {
             shown_changed: Instant::now(),
             preview_covered: 0,
             hold_open_ms: 0,
+            complete: false,
             ring: std::collections::VecDeque::with_capacity(RING),
             speech_from: None,
             clause_audio: None,
@@ -174,6 +208,12 @@ impl Listener {
     /// Sets the extra wait before the open clause ends (0 = the normal pause).
     pub fn hold_open(&mut self, ms: u64) {
         self.hold_open_ms = ms;
+    }
+
+    /// The open clause reads as a whole one-step command: `complete_pause_ms` ends it, unless it
+    /// is held open.
+    pub fn complete(&mut self, on: bool) {
+        self.complete = on;
     }
 
     pub fn seg_id(&self) -> u64 {
@@ -285,11 +325,12 @@ impl Listener {
             out.push(Heard::Partial(self.seg.pending(&text)));
         }
         let silence = self.vad.silence_ms().unwrap_or(0);
-        let need = if intent::is_stop(&self.display_pending()) {
-            self.opts.stop_pause_ms
-        } else {
-            self.opts.pause_ms.max(self.hold_open_ms)
-        };
+        let need = clause_pause(
+            &self.opts,
+            intent::is_stop(&self.display_pending()),
+            self.complete,
+            self.hold_open_ms,
+        );
         if self.seg_has_speech && silence >= need {
             out.extend(self.cut(Cut::Pause));
         } else if self.stt.is_endpoint() {
@@ -319,6 +360,7 @@ impl Listener {
         self.preview_pending.clear();
         self.last_preview = None;
         self.hold_open_ms = 0;
+        self.complete = false;
         self.seg.on_segment_end(&text).map(|text| Heard::Clause {
             text,
             cut,
